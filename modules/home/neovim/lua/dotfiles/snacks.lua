@@ -150,7 +150,26 @@ table.insert(require("snacks.image.terminal").envs(), {
 
 Snacks.setup({
 	explorer = { enabled = true, replace_netrw = true },
-	image = { enabled = true },
+	image = {
+		enabled = true,
+		doc = {
+			max_width = 200,
+			max_height = 80,
+			-- Hide the source (mermaid code, image links) behind the rendered
+			-- image; render-markdown's concealcursor keeps it hidden on the
+			-- cursor line outside insert mode.
+			conceal = true,
+		},
+		convert = {
+			-- mmdc renders at the terminal scale by default, which comes out
+			-- small; render at twice that so diagrams are readable inline.
+			mermaid = function()
+				local theme = vim.o.background == "light" and "neutral" or "dark"
+				local scale = (require("snacks.image.terminal").size().scale or 1) * 2
+				return { "-i", "{src}", "-o", "{file}", "-b", "transparent", "-t", theme, "-s", tostring(scale) }
+			end,
+		},
+	},
 	input = { enabled = true },
 	notifier = { enabled = true, timeout = 3000 },
 	picker = {

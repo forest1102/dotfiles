@@ -104,10 +104,24 @@ util.map("n", "<leader>xX", "<cmd>Trouble diagnostics toggle filter.buf=0<cr>", 
 
 require("render-markdown").setup({
 	file_types = { "markdown" },
+	win_options = {
+		-- Keep concealed text (and snacks.image sources) hidden on the cursor
+		-- line in normal/command mode; insert mode stops rendering and shows it.
+		concealcursor = { rendered = "nc" },
+	},
 })
 
 util.map("n", "<leader>mr", "<cmd>RenderMarkdown buf_toggle<cr>", "Markdown render")
 util.map("n", "<leader>ms", "<cmd>RenderMarkdown preview<cr>", "Markdown side preview")
+-- Document symbols double as a TOC (marksman reports markdown headings).
+util.map("n", "<leader>lo", "<cmd>Trouble symbols toggle<cr>", "Symbol outline")
+util.map("n", "<leader>ls", function()
+	if #vim.lsp.get_clients({ bufnr = 0, method = "textDocument/documentSymbol" }) > 0 then
+		Snacks.picker.lsp_symbols()
+	else
+		Snacks.picker.treesitter()
+	end
+end, "Document symbols")
 
 local function leaf_preview()
 	if vim.bo.filetype ~= "markdown" then
