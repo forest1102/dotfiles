@@ -97,7 +97,7 @@ vim.api.nvim_create_autocmd("LspAttach", {
 		map("gd", vim.lsp.buf.definition, "Go to definition")
 		map("gD", vim.lsp.buf.declaration, "Go to declaration")
 		map("gi", vim.lsp.buf.implementation, "Go to implementation")
-		map("gr", vim.lsp.buf.references, "References")
+		map("gr", "<cmd>Trouble lsp_references open<cr>", "References")
 		map("K", vim.lsp.buf.hover, "Hover")
 		map("<leader>la", vim.lsp.buf.code_action, "Code action")
 		map("<leader>lr", vim.lsp.buf.rename, "Rename")

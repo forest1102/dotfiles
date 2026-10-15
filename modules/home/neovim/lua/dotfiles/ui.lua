@@ -115,6 +115,7 @@ util.map("n", "<leader>mr", "<cmd>RenderMarkdown buf_toggle<cr>", "Markdown rend
 util.map("n", "<leader>ms", "<cmd>RenderMarkdown preview<cr>", "Markdown side preview")
 -- Document symbols double as a TOC (marksman reports markdown headings).
 util.map("n", "<leader>lo", "<cmd>Trouble symbols toggle<cr>", "Symbol outline")
+util.map("n", "<leader>lc", "<cmd>Trouble lsp_references close<cr>", "Close references")
 util.map("n", "<leader>ls", function()
 	if #vim.lsp.get_clients({ bufnr = 0, method = "textDocument/documentSymbol" }) > 0 then
 		Snacks.picker.lsp_symbols()

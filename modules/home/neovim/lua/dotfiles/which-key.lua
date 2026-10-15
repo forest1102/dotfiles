@@ -15,6 +15,7 @@ which_key.add({
 	{ "<leader>gs", desc = "Git status" },
 	{ "<leader>l", group = "LSP" },
 	{ "<leader>la", desc = "Code action" },
+	{ "<leader>lc", desc = "Close references" },
 	{ "<leader>lf", desc = "Format" },
 	{ "<leader>lo", desc = "Symbol outline" },
 	{ "<leader>lr", desc = "Rename" },
