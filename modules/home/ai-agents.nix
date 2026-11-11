@@ -90,8 +90,6 @@ let
 in
 {
   home.file.".claude/agents/executor.md".source = ./ai-agents/claude/agents/executor.md;
-  home.file.".claude/skills/coordinator-driven-development/SKILL.md".source =
-    ./ai-agents/claude/skills/coordinator-driven-development/SKILL.md;
   home.file.".claude/CLAUDE.md".text = claudeAgents;
   home.file.".codex/AGENTS.md".text = codexAgents;
 

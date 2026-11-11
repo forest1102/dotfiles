@@ -76,7 +76,6 @@ symlink として自動配布し、以後も nix 側の変更が switch のた�
 - `~/.codex/AGENTS.md`(共通メモリを含む Codex 向け生成テキスト)
 - `~/.config/ai-agents/shared-memory.md`(`modules/home/ai-agents/shared-memory.md` の実体)
 - `~/.claude/agents/executor.md`
-- `~/.claude/skills/coordinator-driven-development/SKILL.md`
 
 既存の実ファイルと衝突する場合は、`flake.nix` の `home-manager.backupFileExtension = "backup"` の設定により `<ファイル名>.backup` に退避してから symlink に置き換わるため、事前に手動で消したりリネームしたりする必要はありません。
 
