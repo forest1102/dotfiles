@@ -1,6 +1,5 @@
 local M = {}
 
-M.ascii_border = { "+", "-", "+", "|", "+", "-", "+", "|" }
 M.keymap_opts = { noremap = true, silent = true }
 
 function M.map(mode, lhs, rhs, desc, extra)

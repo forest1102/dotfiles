@@ -23,6 +23,7 @@ vim.opt.tabstop = 2
 vim.opt.termguicolors = true
 vim.opt.title = true
 vim.opt.updatetime = 250
+vim.opt.winborder = "rounded"
 vim.opt.fillchars = {
 	eob = " ",
 	fold = " ",

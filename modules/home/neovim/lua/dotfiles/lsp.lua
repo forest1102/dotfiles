@@ -7,7 +7,7 @@ vim.diagnostic.config({
 		source = "if_many",
 	},
 	float = {
-		border = util.ascii_border,
+		border = "rounded",
 		source = true,
 	},
 })
