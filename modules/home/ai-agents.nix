@@ -73,6 +73,13 @@ let
       "superpowers@claude-plugins-official" = true;
       "typescript-lsp@claude-plugins-official" = true;
       "playwright@claude-plugins-official" = true;
+      "coordinator-driven-development@agent-toolkit" = true;
+    };
+    extraKnownMarketplaces = {
+      agent-toolkit.source = {
+        source = "git";
+        url = "git@github.com:forest1102/agent-toolkit.git";
+      };
     };
   };
   codexAgents = ''
@@ -89,7 +96,6 @@ let
   claudeSettingsFile = pkgs.writeText "claude-settings.json" (builtins.toJSON claudeSettings);
 in
 {
-  home.file.".claude/agents/executor.md".source = ./ai-agents/claude/agents/executor.md;
   home.file.".claude/CLAUDE.md".text = claudeAgents;
   home.file.".codex/AGENTS.md".text = codexAgents;
 

@@ -75,13 +75,19 @@ symlink として自動配布し、以後も nix 側の変更が switch のた�
 - `~/.claude/CLAUDE.md`(共通メモリを含む Claude 向け生成テキスト)
 - `~/.codex/AGENTS.md`(共通メモリを含む Codex 向け生成テキスト)
 - `~/.config/ai-agents/shared-memory.md`(`modules/home/ai-agents/shared-memory.md` の実体)
-- `~/.claude/agents/executor.md`
 
 既存の実ファイルと衝突する場合は、`flake.nix` の `home-manager.backupFileExtension = "backup"` の設定により `<ファイル名>.backup` に退避してから symlink に置き換わるため、事前に手動で消したりリネームしたりする必要はありません。
 
 一方、`~/.claude/settings.json` と `~/.codex/config.toml` はツール自身が実行時に書き換えるファイルのため symlink 管理できません。これらはファイルがまだ存在しない場合にだけ mode 600 で初期コピー(seed)されます。一度ファイルが存在すれば、それ以降 Home Manager は一切変更しません。nix 側の定義を再度反映したい場合は、対象ファイルを削除してから switch し直してください。
 
 共有するのはモデル、権限、プラグイン有効化、共通指示などの再生成できる設定だけです。認証情報、履歴、セッション、キャッシュ、SQLite DB、自動生成メモリは各 Mac のローカル状態として残します。
+
+`coordinator-driven-development` スキルと Executor は、`forest1102/agent-toolkit` マーケットプレイス（`git@github.com:forest1102/agent-toolkit.git`）のプラグインとして導入します。seed される `settings.json` にマーケットプレイスとプラグインの有効化を含めています。既存の `settings.json` がある Mac では次のコマンドで追加します。
+
+```sh
+claude plugin marketplace add git@github.com:forest1102/agent-toolkit.git --scope user
+claude plugin install coordinator-driven-development@agent-toolkit --scope user
+```
 
 プラグイン本体の初回インストールや Google / GitHub / Gmail / Slack などの外部サービス認証は各 Mac で実行します。
 
