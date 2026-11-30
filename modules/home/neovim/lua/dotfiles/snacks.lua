@@ -171,6 +171,7 @@ Snacks.setup({
 		},
 	},
 	input = { enabled = true },
+	scroll = { enabled = true },
 	notifier = { enabled = true, timeout = 3000 },
 	picker = {
 		enabled = true,
