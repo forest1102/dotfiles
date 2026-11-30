@@ -28,6 +28,9 @@ in
   };
   nix.optimise.automatic = true;
 
+  # 定期実行の間にディスクが埋まらないよう、ビルド中に空きが 10 GiB を切ったら GC する。
+  nix.settings.min-free = 10 * 1024 * 1024 * 1024;
+
   environment.systemPackages = with pkgs; [
     git
     home-manager
