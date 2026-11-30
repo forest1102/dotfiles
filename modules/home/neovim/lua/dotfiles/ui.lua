@@ -88,8 +88,10 @@ vim.api.nvim_create_autocmd("ColorScheme", {
 
 apply_transparency()
 
+-- Ghostty と herdr も rose-pine（main）に揃えている
+require("rose-pine").setup({ variant = "main" })
 vim.o.background = "dark"
-vim.cmd.colorscheme("solarized8")
+vim.cmd.colorscheme("rose-pine")
 
 require("lualine").setup({
 	options = {

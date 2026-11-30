@@ -180,10 +180,10 @@ in
       lualine-nvim
       nvim-web-devicons
       render-markdown-nvim
+      rose-pine
       snacks-nvim
       todo-comments-nvim
       trouble-nvim
-      vim-solarized8
       which-key-nvim
       nvim-lspconfig
       nvimGitChangesNeovimPlugin

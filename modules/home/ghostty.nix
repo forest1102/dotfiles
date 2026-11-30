@@ -15,6 +15,8 @@
       window-padding-balance = true;
       font-thicken = true;
       minimum-contrast = 1.1;
+      # Neovim（背景透過）と herdr も rose-pine に揃えている
+      theme = "Rose Pine";
     };
   };
 }
