@@ -20,6 +20,14 @@ in
     "flakes"
   ];
 
+  # macOS では auto-optimise-store に既知の不具合があるため、launchd で定期実行する。
+  # 既定の実行時刻は gc が日曜 3:15、optimise が日曜 4:15。
+  nix.gc = {
+    automatic = true;
+    options = "--delete-older-than 30d";
+  };
+  nix.optimise.automatic = true;
+
   environment.systemPackages = with pkgs; [
     git
     home-manager

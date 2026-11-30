@@ -6,7 +6,6 @@
     ./ghostty.nix
     ./neovim.nix
     ./terminal-browser.nix
-    ./tmux.nix
   ];
 
   home.stateVersion = "26.05";
