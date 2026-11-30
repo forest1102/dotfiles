@@ -173,11 +173,12 @@ mermaid をターミナル上で ASCII 表示したい場合は `leaf`（Rust �
 
 ## フォント設定
 
-フォントは `modules/darwin/default.nix` の `fonts.packages` で管理します。現在は FiraCode Nerd Font を入れています。
+フォントは `modules/darwin/default.nix` の `fonts.packages` で管理します。現在は FiraCode Nerd Font と JetBrainsMono Nerd Font を入れています。
 
 ```nix
 fonts.packages = with pkgs; [
   nerd-fonts.fira-code
+  nerd-fonts.jetbrains-mono
 ];
 ```
 
@@ -197,7 +198,7 @@ Settings > Editor: Font Family に 'FiraCode Nerd Font' を追加
 
 Ghostty:
 programs.ghostty.settings の font-family / font-size で管理（modules/home/ghostty.nix）
-Terminal.app と同じ FiraCode Nerd Font 12pt
+JetBrainsMono Nerd Font 13.5pt。行間（adjust-cell-height）と余白を広げて GUI エディタに近い見た目にしている
 ```
 
 ## 参考
