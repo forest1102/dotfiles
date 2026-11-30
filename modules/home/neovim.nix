@@ -152,7 +152,6 @@ in
       prettierd
       prisma
       prisma-engines
-      proto
       ripgrep
       shellcheck
       shfmt

@@ -24,9 +24,6 @@
     enable = true;
     initContent = ''
       if [[ -o interactive ]]; then
-        export PROTO_HOME="''${PROTO_HOME:-$HOME/.proto}"
-        path=("$PROTO_HOME/shims" "$PROTO_HOME/bin" ''${path:#$PROTO_HOME/(shims|bin)})
-
         typeset -g __last_dir_file="''${XDG_STATE_HOME:-$HOME/.local/state}/zsh/last-dir"
 
         __save_last_dir() {
