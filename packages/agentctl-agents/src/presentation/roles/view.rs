@@ -1,0 +1,130 @@
+use agentctl_types::{AgentState, Observation};
+use zellij_plugin_kit::presentation::list::{draw_list, Line};
+use zellij_plugin_kit::presentation::text::{Seg, Style};
+use zellij_plugin_kit::presentation::Draw;
+
+use crate::core::model::{work_title, Order};
+use crate::core::roles::view::{Picker, Screen, View};
+
+fn state_color(state: AgentState) -> &'static str {
+    match state {
+        AgentState::Working => "32",
+        AgentState::Blocked => "31;1",
+        AgentState::Idle => "33",
+        AgentState::Unknown => "90",
+    }
+}
+
+fn text_line(text: &str, style: Style) -> Line {
+    Line { segs: vec![Seg::new(text, style)], selected: false }
+}
+
+fn order_line(order: Order) -> Line {
+    let name = match order {
+        Order::Grouped => "grouped",
+        Order::Priority => "priority",
+    };
+    text_line(&format!("order: {name} ⇅"), Style::Dim)
+}
+
+/// `current` は今のセッションの Claude か。
+fn agent_line(agent: &Observation, current: bool, selected: bool) -> Line {
+    let branch = agent.branch.as_deref().filter(|branch| !branch.is_empty());
+    let place = agent.cwd.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut segs = vec![Seg::new(agent.state.glyph(), Style::Color(state_color(agent.state)))];
+    // 幅が足りないときは右から切れるので、タイトルが最後まで残る
+    match work_title(&agent.title) {
+        Some(title) => {
+            segs.push(Seg::new(format!(" {title}"), Style::Plain));
+            segs.extend(branch.map(|branch| Seg::new(format!(" {branch}"), Style::Dim)));
+        }
+        None => segs.push(Seg::new(format!(" {}", branch.unwrap_or("-")), Style::Plain)),
+    }
+    if !place.is_empty() {
+        segs.push(Seg::new(format!(" {place}"), Style::Dim));
+    }
+    if !current {
+        segs.push(Seg::new(format!(" {}", agent.zellij_session), Style::Dim));
+    }
+    Line { segs, selected }
+}
+
+fn picker_lines(picker: &Picker) -> Vec<Line> {
+    let mut lines = vec![text_line("New workspace", Style::Bold)];
+    if picker.loading {
+        lines.push(text_line("(loading...)", Style::Dim));
+    }
+    for (i, project) in picker.projects.iter().enumerate() {
+        let segs = vec![Seg::new(project.name.as_str(), Style::Plain), Seg::new(format!(" {}", project.path.display()), Style::Dim)];
+        lines.push(Line { segs, selected: i == picker.selected });
+    }
+    lines
+}
+
+impl Draw for View {
+    fn draw(&self, rows: usize, cols: usize) -> Vec<String> {
+        match self.screen() {
+            Screen::Collapsed => Vec::new(),
+            Screen::Picker { hint, picker } => {
+                let header: Vec<Line> = hint.map(|hint| text_line(hint, Style::Dim)).into_iter().collect();
+                let body = picker_lines(picker);
+                // 選択中のプロジェクトは、題名と読み込み中の行のあとに並ぶ
+                let selected = (!picker.projects.is_empty()).then(|| picker.selected + body.len() - picker.projects.len());
+                draw_list(&header, &body, selected, rows, cols)
+            }
+            Screen::List { hint, order, agents, selected } => {
+                let mut header: Vec<Line> = hint.map(|hint| text_line(hint, Style::Dim)).into_iter().collect();
+                header.push(order_line(order));
+                let mut body: Vec<Line> =
+                    agents.iter().enumerate().map(|(i, (agent, current))| agent_line(agent, *current, selected == Some(i))).collect();
+                if body.is_empty() {
+                    body.push(text_line("(no agents)", Style::Dim));
+                }
+                draw_list(&header, &body, selected, rows, cols)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::agent;
+
+    fn text(line: &Line) -> String {
+        line.segs.iter().map(|seg| seg.text.clone()).collect()
+    }
+
+    #[test]
+    fn a_line_shows_the_state_the_branch_the_end_of_the_path_and_the_session_unless_it_is_the_current_one() {
+        let mut a = agent("far", 1, 7, AgentState::Blocked);
+        a.branch = None;
+        a.cwd = "/work/some/proj".into();
+        assert_eq!(text(&agent_line(&a, true, false)), "! - proj");
+        assert_eq!(text(&agent_line(&a, false, false)), "! - proj far");
+        a.branch = Some(String::new());
+        assert_eq!(text(&agent_line(&a, true, false)), "! - proj", "an empty branch is shown as `-` too");
+        a.cwd = "/".into();
+        assert_eq!(text(&agent_line(&a, true, false)), "! -", "a path with no name adds nothing");
+    }
+
+    #[test]
+    fn the_title_comes_first_and_the_branch_and_the_place_follow_it_dimly() {
+        let mut a = agent("g", 1, 7, AgentState::Working);
+        a.title = "⠋ Fix the login bug".into();
+        let line = agent_line(&a, true, false);
+        assert_eq!(text(&line), "● Fix the login bug wt/7 proj7");
+        assert!(line.segs[2..].iter().all(|seg| seg.style == Style::Dim));
+        a.title = "claude".into();
+        assert_eq!(text(&agent_line(&a, true, false)), "● wt/7 proj7", "a command string is not a title");
+        a.title = "✳ Fix".into();
+        a.branch = None;
+        assert_eq!(text(&agent_line(&a, true, false)), "● Fix proj7");
+    }
+
+    #[test]
+    fn the_order_line_names_the_order() {
+        assert_eq!(text(&order_line(Order::Priority)), "order: priority ⇅");
+        assert_eq!(text(&order_line(Order::Grouped)), "order: grouped ⇅");
+    }
+}

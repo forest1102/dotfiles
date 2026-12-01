@@ -1,0 +1,202 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use anodized::spec;
+
+use crate::core::keys::RowKey;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupLine {
+    pub name: String,
+    pub current: bool,
+    pub expanded: bool,
+    pub exited: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabLine {
+    pub position: usize,
+    pub tab_id: u64,
+    pub name: String,
+    pub active: bool,
+    pub session: Option<String>,
+    pub repo: Option<PathBuf>,
+    pub badge: String,
+}
+
+impl TabLine {
+    pub fn key(&self) -> RowKey {
+        RowKey::Tab { session: self.session.clone(), id: self.tab_id }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum RowKind<'a> {
+    GroupsHeader,
+    Group(GroupLine),
+    ExitedNote(usize),
+    Repo(String),
+    Tab(&'a TabLine),
+    OtherHeader,
+}
+
+#[derive(Debug, Clone)]
+pub struct Row<'a> {
+    pub kind: RowKind<'a>,
+    pub depth: usize,
+    pub key: Option<RowKey>,
+    pub selectable: bool,
+}
+
+fn row(kind: RowKind<'_>, depth: usize, key: Option<RowKey>, selectable: bool) -> Row<'_> {
+    Row { kind, depth, key, selectable }
+}
+
+/// 同じ basename のリポジトリがあるときは親ディレクトリ名を添える。
+fn repo_label(root: &Path, duplicated: bool) -> String {
+    let name = root.file_name().map_or_else(|| root.display().to_string(), |n| n.to_string_lossy().into_owned());
+    match root.parent().and_then(Path::file_name) {
+        Some(parent) if duplicated => format!("{name} ({})", parent.to_string_lossy()),
+        _ => name,
+    }
+}
+
+/// タブをリポジトリごとにまとめる。リポジトリのないタブは、リポジトリがあるときだけ `other` の下に置く。
+fn tab_rows<'a>(tabs: &'a [TabLine], base: usize, out: &mut Vec<Row<'a>>) {
+    let mut order: Vec<&Path> = Vec::new();
+    let mut by_repo: HashMap<&Path, Vec<&TabLine>> = HashMap::new();
+    for tab in tabs {
+        if let Some(repo) = tab.repo.as_deref() {
+            let group = by_repo.entry(repo).or_default();
+            if group.is_empty() {
+                order.push(repo);
+            }
+            group.push(tab);
+        }
+    }
+    let mut names: HashMap<&std::ffi::OsStr, usize> = HashMap::new();
+    for repo in &order {
+        *names.entry(repo.file_name().unwrap_or_default()).or_default() += 1;
+    }
+    for repo in &order {
+        let duplicated = names[repo.file_name().unwrap_or_default()] > 1;
+        out.push(row(RowKind::Repo(repo_label(repo, duplicated)), base, Some(RowKey::Repo(repo.to_path_buf())), false));
+        for tab in &by_repo[repo] {
+            out.push(row(RowKind::Tab(tab), base + 1, Some(tab.key()), true));
+        }
+    }
+    let loose: Vec<&TabLine> = tabs.iter().filter(|t| t.repo.is_none()).collect();
+    let depth = if order.is_empty() {
+        base
+    } else {
+        if !loose.is_empty() {
+            out.push(row(RowKind::OtherHeader, base, None, false));
+        }
+        base + 1
+    };
+    out.extend(loose.into_iter().map(|tab| row(RowKind::Tab(tab), depth, Some(tab.key()), true)));
+}
+
+#[spec(
+    ensures: |ref rows| [
+        rows.iter().filter(|row| row.selectable).all(|row| row.key.is_some()),
+        {
+            let keys: Vec<&RowKey> = rows.iter().filter(|row| row.selectable).filter_map(|row| row.key.as_ref()).collect();
+            keys.iter().enumerate().all(|(i, key)| !keys[..i].contains(key))
+        },
+        !(groups.is_empty() || groups.iter().any(|group| group.current))
+            || rows.iter().filter(|row| matches!(&row.kind, RowKind::Tab(tab) if tab.session.is_none())).count() == current.len(),
+    ],
+)]
+pub fn build<'a>(groups: &[GroupLine], exited_hidden: usize, current: &'a [TabLine], others: &'a [(String, Vec<TabLine>)]) -> Vec<Row<'a>> {
+    let mut rows = Vec::new();
+    if groups.is_empty() {
+        tab_rows(current, 0, &mut rows);
+        return rows;
+    }
+    rows.push(row(RowKind::GroupsHeader, 0, Some(RowKey::GroupsHeader), true));
+    for group in groups {
+        rows.push(row(RowKind::Group(group.clone()), 0, Some(RowKey::Group(group.name.clone())), !group.current));
+        if group.current {
+            tab_rows(current, 1, &mut rows);
+        } else if let Some((_, tabs)) = others.iter().find(|(name, _)| *name == group.name) {
+            tab_rows(tabs, 1, &mut rows);
+        }
+    }
+    if exited_hidden > 0 {
+        rows.push(row(RowKind::ExitedNote(exited_hidden), 0, None, false));
+    }
+    rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tab(position: usize, id: u64, repo: Option<&str>) -> TabLine {
+        TabLine {
+            position,
+            tab_id: id,
+            name: format!("t{id}"),
+            active: position == 0,
+            session: None,
+            repo: repo.map(PathBuf::from),
+            badge: String::new(),
+        }
+    }
+
+    fn kinds(tabs: &[TabLine]) -> Vec<String> {
+        build(&[], 0, tabs, &[])
+            .iter()
+            .map(|r| match &r.kind {
+                RowKind::Repo(n) => format!("repo {n}"),
+                RowKind::Tab(t) => format!("tab {} @{}", t.name, r.depth),
+                RowKind::OtherHeader => "other".to_string(),
+                _ => "?".to_string(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn tabs_are_grouped_by_repo_and_loose_ones_go_under_other() {
+        let tabs = [tab(0, 1, Some("/r/a")), tab(1, 2, None), tab(2, 3, Some("/r/a")), tab(3, 4, Some("/r/b"))];
+        assert_eq!(kinds(&tabs), ["repo a", "tab t1 @1", "tab t3 @1", "repo b", "tab t4 @1", "other", "tab t2 @1"]);
+    }
+
+    #[test]
+    fn without_any_repo_the_tabs_are_listed_flat_and_with_none_there_are_no_rows() {
+        assert_eq!(kinds(&[tab(0, 1, None), tab(1, 2, None)]), ["tab t1 @0", "tab t2 @0"]);
+        assert!(kinds(&[]).is_empty());
+    }
+
+    #[test]
+    fn repos_with_the_same_name_are_told_apart() {
+        let tabs = [tab(0, 1, Some("/x/app")), tab(1, 2, Some("/y/app")), tab(2, 3, Some("/x/other"))];
+        let repos: Vec<String> = kinds(&tabs).into_iter().filter(|k| k.starts_with("repo")).collect();
+        assert_eq!(repos, ["repo app (x)", "repo app (y)", "repo other"]);
+    }
+
+    #[test]
+    fn groups_expand_to_their_own_tabs_and_note_hidden_exited_ones() {
+        let groups = [
+            GroupLine { name: "g1".into(), current: true, expanded: false, exited: false },
+            GroupLine { name: "g2".into(), current: false, expanded: true, exited: false },
+            GroupLine { name: "g3".into(), current: false, expanded: false, exited: false },
+        ];
+        let current = [tab(0, 1, None)];
+        let others = [("g2".to_string(), vec![TabLine { session: Some("g2".into()), ..tab(0, 9, None) }])];
+        let rows = build(&groups, 2, &current, &others);
+        let keys: Vec<Option<RowKey>> = rows.iter().filter(|r| r.selectable).map(|r| r.key.clone()).collect();
+        assert_eq!(
+            keys,
+            [
+                Some(RowKey::GroupsHeader),
+                Some(RowKey::Tab { session: None, id: 1 }),
+                Some(RowKey::Group("g2".into())),
+                Some(RowKey::Tab { session: Some("g2".into()), id: 9 }),
+                Some(RowKey::Group("g3".into())),
+            ]
+        );
+        assert!(matches!(rows.last().map(|r| &r.kind), Some(RowKind::ExitedNote(2))));
+    }
+}

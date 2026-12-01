@@ -5,7 +5,13 @@ let
     pname = "nvw";
     version = "0.1.0";
 
-    src = ../../packages/nvw;
+    # flake が path: で評価されても target/ のビルド成果物をストアにコピーしないよう除く。
+    src = pkgs.lib.fileset.toSource {
+      root = ../../packages/nvw;
+      fileset = pkgs.lib.fileset.difference ../../packages/nvw (
+        pkgs.lib.fileset.maybeMissing ../../packages/nvw/target
+      );
+    };
     cargoLock.lockFile = ../../packages/nvw/Cargo.lock;
 
     nativeBuildInputs = [
@@ -62,7 +68,7 @@ let
     pname = "nvim-git-changes";
     version = "0.1.0";
 
-    src = ../..;
+    src = (import ../../lib/rust-workspace-source.nix { lib = pkgs.lib; }) { };
     buildAndTestSubdir = "packages/nvim-git-changes";
     cargoLock.lockFile = ../../Cargo.lock;
 

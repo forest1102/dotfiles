@@ -1,0 +1,15 @@
+[package]
+name = "agentctl-types"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+# 部品どうしの約束の性質テスト用（`Call` の Strategy）。dev-dependencies からだけ有効にする
+contract = ["dep:proptest"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+proptest = { version = "1", default-features = false, features = ["std"], optional = true }
+
+[lints]
+workspace = true

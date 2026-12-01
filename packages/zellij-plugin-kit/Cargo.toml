@@ -1,0 +1,22 @@
+[package]
+name = "zellij-plugin-kit"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+anodized = "0.8.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+unicode-width = "0.2"
+zellij-tile = "0.46"
+
+[features]
+# 他の crate のテストが使う部品（`testing` モジュール）。wasm のビルドでは有効にしない
+testing = []
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
+proptest-state-machine = "0.3.1"

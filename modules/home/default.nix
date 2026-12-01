@@ -2,10 +2,12 @@
 
 {
   imports = [
+    ./agent-launcher.nix
     ./ai-agents.nix
     ./ghostty.nix
     ./neovim.nix
     ./terminal-browser.nix
+    ./zellij.nix
   ];
 
   home.stateVersion = "26.05";

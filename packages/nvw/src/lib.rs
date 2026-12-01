@@ -256,7 +256,12 @@ fn git_status<const N: usize>(cwd: &Path, args: [&str; N]) -> bool {
         .is_ok_and(|status| status.success())
 }
 
-fn git_output<const N: usize>(cwd: &Path, args: [&str; N]) -> Result<String, NvwError> {
+/// git を実行して標準出力（末尾の改行を除く）を返す。agentctl と共有する。
+pub fn git_output<I, S>(cwd: &Path, args: I) -> Result<String, NvwError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
     let output = Command::new("git")
         .args(args)
         .current_dir(cwd)
@@ -316,6 +321,8 @@ fn run_init_script(
 
     let mut command = Command::new("sh");
     command.arg(init_script).current_dir(worktree_path);
+    // 標準出力は JSON / msgpack RPC の応答に使うため、スクリプトの出力は標準エラーへ回す
+    command.stdout(Stdio::from(std::io::stderr()));
     for (key, value) in init_environment(main_root, worktree_path, branch, base) {
         command.env(key, value);
     }

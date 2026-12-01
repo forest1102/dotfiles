@@ -1,0 +1,170 @@
+//! 各プラグインの仕様テストで共通に使う部品（`testing` feature か、この crate のテストでだけ有効）。
+//! 画面の配置、操作、描画された画面、メニューの選択を、利用者の言葉で書けるようにする。
+
+use std::collections::BTreeMap;
+
+use crate::core::event::{Effect, Event, Key, Mouse};
+use crate::core::layout::{PaneRef, TabRef};
+use crate::core::popup::{Item, Kind, MenuResult, MenuSpec, Out, PopupState};
+use crate::core::role::Role;
+use crate::presentation::text::strip_ansi;
+use crate::presentation::Draw;
+
+pub fn tab(position: usize, tab_id: u64, name: &str, active: bool) -> TabRef {
+    TabRef { position, tab_id, name: name.into(), active }
+}
+
+pub fn tabs(active: u64) -> Vec<TabRef> {
+    (1..=3).map(|id| tab(id as usize - 1, id, &format!("t{id}"), id == active)).collect()
+}
+
+pub fn terminal(id: u32, x: usize, y: usize, focused: bool) -> PaneRef {
+    PaneRef { id, is_focused: focused, x, y, title: "zsh".into(), ..PaneRef::default() }
+}
+
+pub fn plugin(id: u32, url: &str) -> PaneRef {
+    PaneRef { id, is_plugin: true, plugin_url: Some(url.into()), ..PaneRef::default() }
+}
+
+pub fn panes(list: Vec<(usize, Vec<PaneRef>)>) -> BTreeMap<usize, Vec<PaneRef>> {
+    list.into_iter().collect()
+}
+
+pub fn place<C, I, O>(
+    role: &mut impl Role<C, I, O>,
+    session: &str,
+    own_id: u32,
+    tabs: Vec<TabRef>,
+    panes: BTreeMap<usize, Vec<PaneRef>>,
+) -> Vec<Effect<C, O>> {
+    role.layout_mut().own_id = Some(own_id);
+    let mut effects = role.handle(Event::Mode { session: Some(session.into()), keymap: Default::default() });
+    effects.extend(role.handle(Event::Tabs(tabs)));
+    effects.extend(role.handle(Event::Panes(panes)));
+    effects
+}
+
+pub fn press<C, I>(key: char) -> Event<C, I> {
+    Event::Key(Key::Char(key))
+}
+
+pub fn left_click<C, I>(line: usize, at_ms: u64) -> Event<C, I> {
+    Event::Mouse(Mouse::LeftClick { line, col: 1, at_ms })
+}
+
+pub fn right_click<C, I>(line: usize) -> Event<C, I> {
+    Event::Mouse(Mouse::RightClick { line })
+}
+
+pub struct Screen {
+    pub lines: Vec<String>,
+    pub selected: Vec<usize>,
+}
+
+pub fn screen<C, I, O>(role: &mut (impl Role<C, I, O> + Draw), rows: usize, cols: usize) -> Screen {
+    role.handle(Event::Resize { rows, cols });
+    let raw = role.draw(rows, cols);
+    Screen {
+        selected: raw.iter().enumerate().filter(|(_, line)| line.starts_with("\x1b[7m")).map(|(i, _)| i).collect(),
+        lines: raw.iter().map(|line| strip_ansi(line).trim_end().to_string()).collect(),
+    }
+}
+
+impl Screen {
+    pub fn shows(&self, text: &str) -> bool {
+        self.lines.iter().any(|line| line.contains(text))
+    }
+
+    pub fn line_of(&self, text: &str) -> usize {
+        self.lines
+            .iter()
+            .position(|line| line.contains(text))
+            .unwrap_or_else(|| panic!("{text:?} is not on the screen:\n{}", self.lines.join("\n")))
+    }
+
+    pub fn line(&self, text: &str) -> &str {
+        &self.lines[self.line_of(text)]
+    }
+
+    pub fn selected_line(&self) -> Option<&str> {
+        match self.selected.as_slice() {
+            [only] => Some(&self.lines[*only]),
+            _ => None,
+        }
+    }
+}
+
+/// 効果が、順序を問わず期待と同じ集まりであること。効果の並び順は仕様ではないので、順番までは見ない。
+pub fn assert_effects<C: std::fmt::Debug + PartialEq, O: std::fmt::Debug + PartialEq>(
+    actual: Vec<Effect<C, O>>,
+    expected: Vec<Effect<C, O>>,
+) {
+    let mut rest = actual.iter().collect::<Vec<_>>();
+    for want in &expected {
+        let at = rest.iter().position(|got| *got == want).unwrap_or_else(|| panic!("missing {want:?} in {actual:?}"));
+        rest.remove(at);
+    }
+    assert!(rest.is_empty(), "unexpected {rest:?} besides {expected:?}");
+}
+
+pub fn menu() -> MenuSpec {
+    MenuSpec {
+        target: "row".into(),
+        title: "Title".into(),
+        notes: vec![],
+        dialog: false,
+        items: vec![
+            Item::new("go", "Go", Kind::Run),
+            Item::new("kill", "Kill it", Kind::Confirm),
+            Item::new("rename", "Rename", Kind::Input { prefill: "old".into() }),
+            Item::new("check", "Check...", Kind::Query { token: "t".into() }),
+        ],
+    }
+}
+
+pub fn opened_menu<C, O>(effects: &[Effect<C, O>]) -> Option<MenuSpec> {
+    effects.iter().find_map(|effect| match effect {
+        Effect::OpenPopup { spec, .. } => Some(spec.clone()),
+        _ => None,
+    })
+}
+
+pub fn choose(spec: &MenuSpec, label: &str, input: Option<&str>) -> Option<MenuResult> {
+    let index = spec.items.iter().position(|i| i.label == label)?;
+    let mut state = PopupState::new(spec.clone());
+    let mut outs = Vec::new();
+    // 入力のダイアログは、最初から入力欄が開いている
+    if !spec.dialog {
+        for _ in 0..index {
+            outs.extend(state.key(Key::Down));
+        }
+        outs.extend(state.key(Key::Enter));
+    }
+    let next = outs.iter().find_map(|o| match o {
+        Out::Result(MenuResult { next: Some(spec), .. }) => Some(spec.clone()),
+        _ => None,
+    });
+    let mut state = next.map_or(state, PopupState::new);
+    match &spec.items[index].kind {
+        Kind::Confirm => {
+            let at = state.spec.items.iter().position(|i| i.id == spec.items[index].id)?;
+            for _ in 0..at {
+                state.key(Key::Down);
+            }
+            outs = state.key(Key::Enter);
+        }
+        Kind::Input { .. } => {
+            // 入力欄は初期値入りなので、消してから答えを打つ
+            state.key(Key::CtrlC);
+            for c in input.unwrap_or_default().chars() {
+                state.key(Key::Char(c));
+            }
+            outs = state.key(Key::Enter);
+        }
+        _ => {}
+    }
+    outs.into_iter().find_map(|out| match out {
+        Out::Result(result) => Some(result),
+        _ => None,
+    })
+}

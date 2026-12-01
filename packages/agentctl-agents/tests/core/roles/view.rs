@@ -1,0 +1,565 @@
+mod machine;
+
+use crate::common::{agent, arrange, listed, running, show, URL};
+use agentctl_agents::core::cmd::Cmd;
+use agentctl_agents::core::model::Order;
+use agentctl_agents::core::roles::popup::Popup;
+use agentctl_agents::core::roles::view::View;
+use agentctl_agents::core::roles::REFRESH_SECS;
+use agentctl_agents::core::{Ev, Fx, Incoming, Outgoing};
+use agentctl_types::{AgentState, Call, Observation, Project};
+use zellij_plugin_kit::core::badges::Badges;
+use zellij_plugin_kit::core::event::{Event, Key, SidebarCmd};
+use zellij_plugin_kit::core::popup::MenuResult;
+use zellij_plugin_kit::core::role::Role;
+use zellij_plugin_kit::testing::{
+    assert_effects, choose, left_click, opened_menu, panes, place, plugin, press, right_click, screen, tabs, terminal,
+};
+
+fn two_agents() -> Vec<Observation> {
+    vec![agent("main", 2, 7, AgentState::Working), agent("elsewhere", 5, 1, AgentState::Idle)]
+}
+
+fn pushes(effects: &[Fx]) -> Vec<(Vec<u32>, Badges)> {
+    effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Fx::Ext(Outgoing::Push { to, json, .. }) => Some((to.clone(), serde_json::from_str(json).unwrap())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn key(key: Key) -> Ev {
+    Event::Key(key)
+}
+
+#[test]
+fn a_list_arriving_shows_each_agent_with_its_state_branch_and_place() {
+    let mut view = running();
+    show(&mut view, &two_agents());
+    let screen = screen(&mut view, 20, 40);
+
+    let mine = screen.line("wt/7");
+    assert!(mine.contains('●') && mine.contains("proj7") && !mine.contains("elsewhere"), "{mine}");
+    let other = screen.line("wt/1");
+    assert!(other.contains('○') && other.contains("proj1") && other.contains("elsewhere"), "{other}");
+    assert!(screen.line_of("wt/7") < screen.line_of("wt/1"), "in the order agentctl listed them");
+    assert!(screen.shows("order: grouped"));
+}
+
+#[test]
+fn without_agents_the_sidebar_says_so() {
+    let mut view = running();
+    let screen = screen(&mut view, 20, 40);
+    assert!(screen.shows("(no agents)") && screen.shows("order: grouped"), "the order line is there even when the list is empty");
+}
+
+#[test]
+fn a_list_that_cannot_be_read_keeps_the_rows_shows_why_and_the_next_good_list_clears_it() {
+    let mut view = running();
+    show(&mut view, &two_agents());
+
+    view.handle(Event::CmdDone { cmd: Cmd::Agentctl(Call::List), result: Err("exit 127: agentctl: command not found".into()) });
+    let failed = screen(&mut view, 20, 60);
+    assert!(failed.shows("exit 127: agentctl: command not found") && failed.shows("wt/7"));
+    assert_effects(view.handle(Event::Timer), vec![Fx::SetTimeout(REFRESH_SECS), Fx::Run(Cmd::Agentctl(Call::List))]); // it tries again
+
+    view.handle(Event::CmdDone { cmd: Cmd::Agentctl(Call::List), result: Ok("not json".into()) });
+    assert!(screen(&mut view, 20, 60).shows("agentctl list:"));
+
+    view.handle(Event::Timer);
+    view.handle(listed(&two_agents()));
+    assert!(!screen(&mut view, 20, 60).shows("agentctl list:"));
+}
+
+#[test]
+fn a_hint_goes_away_with_the_next_key() {
+    let mut view = running();
+    view.handle(Event::CmdDone {
+        cmd: Cmd::Agentctl(Call::Open { path: "a".into(), cwd: "/w".into() }),
+        result: Err("exit 1: no such file".into()),
+    });
+    assert!(screen(&mut view, 20, 60).shows("exit 1: no such file"));
+    view.handle(press('x'));
+    assert!(!screen(&mut view, 20, 60).shows("no such file"));
+}
+
+#[test]
+fn the_view_asks_agentctl_when_it_starts_and_on_a_timer_but_never_while_an_answer_is_pending() {
+    let mut view = View::default();
+    assert_effects(
+        view.handle(Event::Granted),
+        vec![Fx::SetSelectable(false), Fx::SetTimeout(REFRESH_SECS), Fx::Ext(Outgoing::LoadOrder), Fx::Run(Cmd::Agentctl(Call::List))],
+    );
+    assert_eq!(view.handle(Event::Timer), [Fx::SetTimeout(REFRESH_SECS)], "still waiting for the first answer");
+    view.handle(listed(&[]));
+    assert_effects(view.handle(Event::Timer), vec![Fx::SetTimeout(REFRESH_SECS), Fx::Run(Cmd::Agentctl(Call::List))]);
+}
+
+#[test]
+fn a_view_in_the_background_tab_does_not_ask_until_its_tab_comes_to_the_front() {
+    let mut view = View::default();
+    arrange(&mut view, tabs(2));
+    view.handle(listed(&[]));
+    assert_eq!(view.handle(Event::Timer), [Fx::SetTimeout(REFRESH_SECS)]);
+    let effects = view.handle(Event::Tabs(tabs(1)));
+    assert!(effects.contains(&Fx::Run(Cmd::Agentctl(Call::List))), "it asks at once when its tab comes to the front");
+    assert!(effects.contains(&Fx::Ext(Outgoing::LoadOrder)), "and reads the order shared by every tab");
+}
+
+#[test]
+fn a_session_nobody_watches_is_not_asked_and_a_stuck_request_is_given_up_after_10_seconds() {
+    let mut view = View::default();
+    view.layout_mut().now = 100;
+    arrange(&mut view, tabs(2));
+    view.handle(listed(&[]));
+    view.handle(Event::Ext(Incoming::Attached { clients: 0 }));
+    assert_eq!(view.handle(Event::Timer), [Fx::SetTimeout(REFRESH_SECS)], "nobody is attached");
+    assert!(!view.handle(Event::Tabs(tabs(1))).contains(&Fx::Run(Cmd::Agentctl(Call::List))), "not even when its tab comes to the front");
+
+    view.handle(Event::Ext(Incoming::Attached { clients: 1 }));
+    assert_effects(view.handle(Event::Timer), vec![Fx::SetTimeout(REFRESH_SECS), Fx::Run(Cmd::Agentctl(Call::List))]);
+    view.layout_mut().now = 109;
+    assert_eq!(view.handle(Event::Timer), [Fx::SetTimeout(REFRESH_SECS)], "still waiting");
+    view.layout_mut().now = 110;
+    assert_effects(view.handle(Event::Timer), vec![Fx::SetTimeout(REFRESH_SECS), Fx::Run(Cmd::Agentctl(Call::List))]);
+}
+
+#[test]
+fn closing_removing_or_launching_refreshes_the_list_at_once_and_a_failure_is_shown() {
+    let cmds = [
+        Cmd::ClosePane { session: "main".into(), pane_id: 7 },
+        Cmd::Agentctl(Call::Remove { path: "/w".into(), delete_branch: false, force: false }),
+        Cmd::Agentctl(Call::Launch { cwd: "/w".into(), branch: "b".into() }),
+    ];
+    for cmd in cmds {
+        let mut view = running();
+        assert_eq!(
+            view.handle(Event::CmdDone { cmd: cmd.clone(), result: Ok(String::new()) }),
+            [Fx::Run(Cmd::Agentctl(Call::List))],
+            "{cmd:?}"
+        );
+        let mut failing = running();
+        failing.handle(Event::CmdDone { cmd, result: Err("refused: branch b already exists".into()) });
+        assert!(screen(&mut failing, 20, 60).shows("refused: branch b already exists"));
+    }
+}
+
+#[test]
+fn a_new_list_sends_the_badges_to_the_workspaces_pane_once_and_marks_the_panes_whose_paths_can_be_clicked() {
+    let mut view = running();
+    let agents = vec![agent("main", 2, 7, AgentState::Blocked), agent("other", 3, 4, AgentState::Idle)];
+
+    let effects = show(&mut view, &agents);
+
+    let sent = pushes(&effects);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, [8], "to the workspaces pane");
+    assert_eq!((sent[0].1.source.as_str(), sent[0].1.bar.as_str()), ("agents", "1!"));
+    assert_eq!(sent[0].1.tabs, [(2, "!".to_string())].into(), "only this session's tabs");
+    assert!(effects.contains(&Fx::Ext(Outgoing::SetHighlights { pane_id: 7, cwd: "/work/proj7".into() })));
+    assert_eq!(effects.len(), 2, "nothing for the other session's pane");
+
+    assert!(show(&mut view, &agents).is_empty(), "the same list sends and marks nothing again");
+}
+
+#[test]
+fn a_changed_state_sends_the_badges_again_and_a_changed_directory_marks_the_pane_again() {
+    let mut view = running();
+    show(&mut view, &[agent("main", 2, 7, AgentState::Working)]);
+    let changed = show(&mut view, &[agent("main", 2, 7, AgentState::Idle)]);
+    assert_eq!(pushes(&changed).len(), 1);
+    assert!(!changed.iter().any(|effect| matches!(effect, Fx::Ext(Outgoing::SetHighlights { .. }))));
+
+    let mut moved = agent("main", 2, 7, AgentState::Idle);
+    moved.cwd = "/work/other".into();
+    let effects = show(&mut view, &[moved]);
+    assert!(effects.contains(&Fx::Ext(Outgoing::SetHighlights { pane_id: 7, cwd: "/work/other".into() })));
+    assert!(pushes(&effects).is_empty(), "the badges did not change");
+}
+
+#[test]
+fn coming_back_to_a_tab_sends_the_badges_again_because_another_view_wrote_over_them() {
+    let mut view = running();
+    let working = vec![agent("main", 2, 7, AgentState::Working)];
+    assert_eq!(pushes(&show(&mut view, &working)).len(), 1);
+
+    view.handle(Event::Tabs(tabs(2)));
+    let back = view.handle(Event::Tabs(tabs(1)));
+    assert!(back.contains(&Fx::Run(Cmd::Agentctl(Call::List))));
+    assert!(pushes(&back).is_empty(), "nothing is sent before the new list arrives");
+    assert_eq!(pushes(&show(&mut view, &working)).len(), 1, "the same list is sent again after coming back");
+}
+
+#[test]
+fn badges_wait_for_the_first_list_so_they_cannot_wipe_another_views_marks() {
+    let mut view = View::default();
+    view.handle(Event::Granted);
+    let effects = arrange(&mut view, tabs(1));
+    assert!(pushes(&effects).is_empty());
+}
+
+#[test]
+fn a_clicked_path_opens_through_agentctl_and_garbage_does_not() {
+    let mut view = running();
+    let mut click = |matched: &str| view.handle(Event::Ext(Incoming::Highlight { matched: matched.into(), cwd: "/w".into() }));
+    assert_eq!(click("(src/a.rs:3)"), [Fx::Run(Cmd::Agentctl(Call::Open { path: "src/a.rs:3".into(), cwd: "/w".into() }))]);
+    assert!(click("()").is_empty());
+}
+
+#[test]
+fn j_and_k_move_the_selection_within_the_rows_and_stop_at_the_ends() {
+    let mut view = running();
+    show(&mut view, &[agent("main", 2, 7, AgentState::Working), agent("main", 2, 8, AgentState::Idle)]);
+    assert_eq!(screen(&mut view, 20, 40).selected_line(), None, "nothing is selected at first");
+    let selected = |event: Ev, view: &mut View| {
+        view.handle(event);
+        screen(view, 20, 40).selected_line().map(|line| line.contains("wt/7"))
+    };
+    assert_eq!(selected(press('j'), &mut view), Some(true));
+    assert_eq!(selected(key(Key::Down), &mut view), Some(false));
+    assert_eq!(selected(press('j'), &mut view), Some(false), "it stops at the last row");
+    assert_eq!(selected(press('k'), &mut view), Some(true));
+    assert_eq!(selected(key(Key::Up), &mut view), Some(true), "it stops at the first row");
+}
+
+#[test]
+fn enter_goes_to_the_selected_agent_in_this_session_or_switches_to_the_other_session() {
+    let mut view = running();
+    show(&mut view, &two_agents());
+    screen(&mut view, 20, 40);
+    assert!(view.handle(key(Key::Enter)).is_empty(), "nothing is selected");
+    view.handle(press('j'));
+    assert_effects(view.handle(key(Key::Enter)), vec![Fx::FocusTab { position: 1 }, Fx::FocusPane { pane_id: 7 }]);
+    view.handle(press('j'));
+    assert_eq!(view.handle(key(Key::Enter)), [Fx::SwitchSessionPane { name: "elsewhere".into(), pane_id: 1 }]);
+}
+
+#[test]
+fn an_agent_whose_pane_has_gone_is_reported_instead_of_followed() {
+    let mut view = running();
+    show(&mut view, &[agent("main", 2, 99, AgentState::Working)]);
+    screen(&mut view, 20, 40);
+    view.handle(press('j'));
+    assert!(view.handle(key(Key::Enter)).is_empty());
+    assert!(screen(&mut view, 20, 40).shows("agent pane not found"));
+}
+
+#[test]
+fn a_click_selects_a_row_and_a_double_click_goes_to_it_and_scrolling_moves_the_selection() {
+    let mut view = running();
+    show(&mut view, &[agent("main", 2, 7, AgentState::Working), agent("main", 2, 8, AgentState::Idle)]);
+    let line = screen(&mut view, 20, 40).line_of("wt/8");
+
+    assert!(view.handle(left_click(line, 1000)).is_empty());
+    assert!(screen(&mut view, 20, 40).selected_line().is_some_and(|l| l.contains("wt/8")));
+    assert_effects(view.handle(left_click(line, 1100)), vec![Fx::FocusTab { position: 1 }, Fx::FocusPane { pane_id: 8 }]);
+    assert!(view.handle(left_click(line, 5000)).is_empty(), "a slow second click is a new first click");
+
+    view.handle(Event::Mouse(zellij_plugin_kit::core::event::Mouse::ScrollUp));
+    assert!(screen(&mut view, 20, 40).selected_line().is_some_and(|l| l.contains("wt/7")));
+    view.handle(Event::Mouse(zellij_plugin_kit::core::event::Mouse::ScrollDown));
+    assert!(screen(&mut view, 20, 40).selected_line().is_some_and(|l| l.contains("wt/8")));
+}
+
+#[test]
+fn o_switches_the_order_and_asks_to_save_it() {
+    let mut view = running();
+    show(&mut view, &[agent("main", 2, 7, AgentState::Working), agent("main", 2, 8, AgentState::Blocked)]);
+    let first_is_blocked = |view: &mut View| {
+        let screen = screen(view, 20, 40);
+        screen.line_of("wt/8") < screen.line_of("wt/7")
+    };
+    assert!(!first_is_blocked(&mut view) && screen(&mut view, 20, 40).shows("order: grouped"));
+    assert_eq!(view.handle(press('o')), [Fx::Ext(Outgoing::SaveOrder(Order::Priority))]);
+    assert!(first_is_blocked(&mut view) && screen(&mut view, 20, 40).shows("order: priority"), "the blocked one comes first");
+    assert_eq!(view.handle(press('o')), [Fx::Ext(Outgoing::SaveOrder(Order::Grouped))]);
+    assert!(!first_is_blocked(&mut view));
+}
+
+#[test]
+fn the_order_line_is_at_the_top_and_clicking_it_switches_the_order_without_moving_the_selection() {
+    let mut view = running();
+    show(&mut view, &[agent("main", 2, 7, AgentState::Working), agent("main", 2, 8, AgentState::Blocked)]);
+    let screen_now = screen(&mut view, 20, 40);
+    let top = screen_now.line_of("order: grouped");
+    assert_eq!(top, 0);
+    assert!(screen_now.selected_line().is_none(), "the order line is not selectable");
+
+    view.handle(press('j'));
+    assert_eq!(view.handle(left_click(top, 1000)), [Fx::Ext(Outgoing::SaveOrder(Order::Priority))]);
+    let after = screen(&mut view, 20, 40);
+    assert!(after.shows("order: priority") && after.line_of("wt/8") < after.line_of("wt/7"));
+    assert!(
+        after.selected_line().is_some_and(|line| line.contains("wt/7")),
+        "j had selected the first row (wt/7); the same agent stays selected"
+    );
+    assert_eq!(
+        view.handle(left_click(top, 1100)),
+        [Fx::Ext(Outgoing::SaveOrder(Order::Grouped))],
+        "a fast second click is two switches, not a double click"
+    );
+    view.handle(press('k'));
+    view.handle(press('k'));
+    assert!(
+        screen(&mut view, 20, 40).selected_line().is_some_and(|line| line.contains("wt/7")),
+        "k at the first agent does not go up to the order line"
+    );
+}
+
+#[test]
+fn the_order_saved_by_another_tab_is_loaded_when_this_tab_comes_to_the_front_and_an_unreadable_save_changes_nothing() {
+    let mut view = View::default();
+    assert!(view.handle(Event::Granted).contains(&Fx::Ext(Outgoing::LoadOrder)));
+    view.handle(Event::Ext(Incoming::Order(Some(Order::Priority))));
+    assert!(screen(&mut view, 20, 40).shows("(no agents)"));
+    show(&mut view, &[agent("main", 2, 7, AgentState::Working)]);
+    assert!(screen(&mut view, 20, 40).shows("order: priority"));
+    view.handle(Event::Ext(Incoming::Order(None)));
+    assert!(screen(&mut view, 20, 40).shows("order: priority"), "an unreadable save keeps the current order");
+
+    arrange(&mut view, tabs(2));
+    assert!(arrange(&mut view, tabs(1)).contains(&Fx::Ext(Outgoing::LoadOrder)));
+}
+
+#[test]
+fn right_clicking_an_agent_opens_its_menu_beside_the_sidebar_at_that_row() {
+    let mut view = running();
+    show(&mut view, &two_agents());
+    let line = screen(&mut view, 20, 32).line_of("wt/1");
+
+    let effects = view.handle(right_click(line));
+
+    let [Fx::OpenPopup { spec, origin, url, line: at, column, width, height }] = effects.as_slice() else { panic!("{effects:?}") };
+    assert_eq!((*origin, url.as_str(), *column), (9, URL, 32), "this pane opens it, in its own plugin, right of the sidebar");
+    assert_eq!((*width, *height), spec.popup_size());
+    assert_eq!(*at, 1 + line, "the sidebar starts one row down");
+    assert_eq!(spec.title, "wt/1");
+    assert_eq!(spec.items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["Focus", "Remove worktree...", "Close pane"]);
+    assert!(screen(&mut view, 20, 32).selected_line().is_some_and(|l| l.contains("wt/1")), "the row is selected");
+}
+
+#[test]
+fn a_menu_near_the_bottom_is_moved_up_to_fit_and_a_blank_line_opens_nothing() {
+    let mut view = running();
+    let agents: Vec<Observation> = (7..=10).map(|pane| agent("main", 2, pane, AgentState::Idle)).collect();
+    show(&mut view, &agents);
+    let shown = screen(&mut view, 6, 32);
+    let effects = view.handle(right_click(shown.line_of("wt/10")));
+    let Some(Fx::OpenPopup { line, height, .. }) = effects.into_iter().next() else { panic!("no popup") };
+    assert_eq!(line + height, 1 + 6, "it ends where the sidebar ends");
+
+    assert!(view.handle(right_click(shown.line_of("order:"))).is_empty());
+    assert!(view.handle(right_click(40)).is_empty());
+}
+
+#[test]
+fn m_opens_the_menu_of_the_selected_agent() {
+    let mut view = running();
+    show(&mut view, &two_agents());
+    screen(&mut view, 20, 32);
+    assert!(view.handle(press('m')).is_empty(), "nothing is selected");
+    view.handle(press('j'));
+    let spec = opened_menu(&view.handle(press('m'))).expect("a menu");
+    assert_eq!(spec.title, "wt/7");
+}
+
+#[test]
+fn choosing_from_the_menu_focuses_closes_the_pane_or_removes_the_worktree() {
+    let mut view = running();
+    show(&mut view, &two_agents());
+    let menu = |view: &mut View, text: &str| {
+        let line = screen(view, 20, 32).line_of(text);
+        opened_menu(&view.handle(right_click(line))).expect("a menu")
+    };
+    let pick = |view: &mut View, text: &str, label: &str| {
+        let result = choose(&menu(view, text), label, None).expect("an item");
+        view.handle(Event::MenuResult(result))
+    };
+    assert_effects(pick(&mut view, "wt/7", "Focus"), vec![Fx::FocusTab { position: 1 }, Fx::FocusPane { pane_id: 7 }]);
+    assert_eq!(pick(&mut view, "wt/1", "Focus"), [Fx::SwitchSessionPane { name: "elsewhere".into(), pane_id: 1 }]);
+    assert_eq!(pick(&mut view, "wt/1", "Close pane"), [Fx::Run(Cmd::ClosePane { session: "elsewhere".into(), pane_id: 1 })]);
+
+    let target = menu(&mut view, "wt/7").target;
+    for (item, delete_branch, force) in
+        [("remove", false, false), ("remove_branch", true, false), ("force_remove", false, true), ("force_remove_branch", true, true)]
+    {
+        let result = MenuResult { target: target.clone(), item: item.into(), text: None, next: None };
+        assert_eq!(
+            view.handle(Event::MenuResult(result)),
+            [Fx::Run(Cmd::Agentctl(Call::Remove { path: "/work/proj7".into(), delete_branch, force }))],
+            "{item}"
+        );
+    }
+}
+
+#[test]
+fn a_menu_result_that_makes_no_sense_does_nothing() {
+    let mut view = running();
+    show(&mut view, &two_agents());
+    let line = screen(&mut view, 20, 32).line_of("wt/7");
+    let target = opened_menu(&view.handle(right_click(line))).unwrap().target;
+    for (target, item) in [(target.as_str(), "unknown"), (target.as_str(), "new_worktree"), ("not json", "focus"), (target.as_str(), "")] {
+        let result = MenuResult { target: target.into(), item: item.into(), text: None, next: None };
+        assert!(view.handle(Event::MenuResult(result)).is_empty(), "{target:?} {item:?}");
+    }
+}
+
+#[test]
+fn when_the_menu_cannot_open_the_view_says_so_and_stops_trying() {
+    let mut view = running();
+    show(&mut view, &two_agents());
+    view.handle(Event::MenuFailed);
+    assert!(screen(&mut view, 20, 32).shows("menu unavailable"));
+    view.handle(press('x'));
+    let line = screen(&mut view, 20, 32).line_of("wt/7");
+    assert!(view.handle(right_click(line)).is_empty());
+    assert!(screen(&mut view, 20, 32).shows("menu unavailable"));
+}
+
+fn ask_for_worktree_in(view: &mut View, cwd: &str) -> zellij_plugin_kit::core::popup::MenuSpec {
+    assert_eq!(view.handle(Event::Sidebar(SidebarCmd::NewWorktree)), [Fx::Ext(Outgoing::QueryCwd { pane_id: 10 })]);
+    opened_menu(&view.handle(Event::Ext(Incoming::Cwd { pane_id: 10, cwd: Some(cwd.into()) }))).expect("an input menu")
+}
+
+#[test]
+fn a_new_worktree_starts_from_the_directory_of_the_focused_pane() {
+    let mut view = running();
+    let spec = ask_for_worktree_in(&mut view, "/work/a");
+    assert!(spec.dialog, "it opens straight into the name");
+    assert_eq!(spec.notes, ["from a"]);
+    let (width, height) = spec.popup_size();
+    let shown = screen(&mut Popup::new(spec.clone(), 9), height, width);
+    assert!(shown.shows("new worktree") && shown.shows("from a"), "the dialog says what it is for and where from: {:?}", shown.lines);
+    let result = choose(&spec, "New worktree", Some("feat/x")).expect("an input item");
+    assert_eq!(
+        view.handle(Event::MenuResult(result)),
+        [Fx::Run(Cmd::Agentctl(Call::Launch { cwd: "/work/a".into(), branch: "feat/x".into() }))]
+    );
+}
+
+#[test]
+fn an_unusable_branch_name_is_explained_and_launches_nothing() {
+    let mut view = running();
+    for name in ["-x", "   "] {
+        let spec = ask_for_worktree_in(&mut view, "/work/a");
+        let result = choose(&spec, "New worktree", Some(name)).expect("an input item");
+        assert!(view.handle(Event::MenuResult(result)).is_empty(), "{name:?}");
+        assert!(screen(&mut view, 20, 60).shows("branch name"), "{name:?}");
+        view.handle(press('x'));
+    }
+}
+
+#[test]
+fn a_new_worktree_needs_a_known_directory_that_was_asked_for() {
+    let mut view = running();
+    assert!(view.handle(Event::Ext(Incoming::Cwd { pane_id: 10, cwd: Some("/w".into()) })).is_empty(), "nobody asked");
+    view.handle(Event::Sidebar(SidebarCmd::NewWorktree));
+    assert!(view.handle(Event::Ext(Incoming::Cwd { pane_id: 10, cwd: None })).is_empty());
+    assert!(screen(&mut view, 20, 60).shows("cannot tell the directory"));
+}
+
+#[test]
+fn a_new_worktree_needs_a_focused_terminal_and_the_active_tab() {
+    let mut unfocused = View::default();
+    let mut own = plugin(9, URL);
+    own.y = 1;
+    place(&mut unfocused, "main", 9, tabs(1), panes(vec![(0, vec![own, terminal(10, 32, 0, false)])]));
+    assert!(unfocused.handle(Event::Sidebar(SidebarCmd::NewWorktree)).is_empty());
+    assert!(screen(&mut unfocused, 20, 60).shows("no terminal pane is focused"));
+
+    let mut background = running();
+    background.handle(Event::Tabs(tabs(2)));
+    assert!(background.handle(Event::Sidebar(SidebarCmd::NewWorktree)).is_empty());
+    assert!(!screen(&mut background, 20, 60).shows("no terminal pane"));
+}
+
+#[test]
+fn creating_a_group_is_left_to_workspaces() {
+    assert!(running().handle(Event::Sidebar(SidebarCmd::NewGroup)).is_empty());
+}
+
+#[test]
+fn n_lists_the_projects_that_exist_and_enter_opens_the_chosen_one_as_a_workspace() {
+    let mut view = running();
+    assert_eq!(view.handle(press('N')), [Fx::Run(Cmd::Agentctl(Call::Projects))]);
+    assert!(screen(&mut view, 20, 40).shows("(loading...)"));
+
+    let projects = [
+        Project { path: "/p/x".into(), name: "x".into(), exists: true, ..Project::default() },
+        Project { path: "/p/gone".into(), name: "gone".into(), exists: false, ..Project::default() },
+        Project { path: "/p/y".into(), name: "y".into(), exists: true, ..Project::default() },
+    ];
+    view.handle(Event::CmdDone { cmd: Cmd::Agentctl(Call::Projects), result: Ok(serde_json::to_string(&projects).unwrap()) });
+    let shown = screen(&mut view, 20, 40);
+    assert!(shown.shows("New workspace") && shown.line("x").contains("/p/x") && !shown.shows("gone") && !shown.shows("(loading..."));
+    assert_eq!(shown.selected_line().map(|l| l.contains("/p/x")), Some(true), "the first project is selected");
+
+    view.handle(press('j'));
+    assert_eq!(screen(&mut view, 20, 40).selected_line().map(|l| l.contains("/p/y")), Some(true));
+    view.handle(press('k'));
+    assert_eq!(screen(&mut view, 20, 40).selected_line().map(|l| l.contains("/p/x")), Some(true), "k goes back up");
+    view.handle(press('j'));
+    assert_eq!(view.handle(key(Key::Enter)), [Fx::Run(Cmd::Agentctl(Call::Workspace { repo: "/p/y".into() }))]);
+    view.handle(Event::CmdDone { cmd: Cmd::Agentctl(Call::Workspace { repo: "/p/y".into() }), result: Ok(String::new()) });
+    assert!(!screen(&mut view, 20, 40).shows("New workspace"), "the picker closes once the workspace is opened");
+}
+
+#[test]
+fn the_project_list_can_be_left_with_escape_and_a_failure_to_list_is_shown() {
+    let mut view = running();
+    view.handle(press('N'));
+    view.handle(key(Key::Esc));
+    assert!(!screen(&mut view, 20, 40).shows("New workspace"));
+
+    view.handle(press('N'));
+    view.handle(Event::CmdDone { cmd: Cmd::Agentctl(Call::Projects), result: Err("exit 1: boom".into()) });
+    let shown = screen(&mut view, 20, 40);
+    assert!(shown.shows("exit 1: boom") && !shown.shows("New workspace"));
+
+    view.handle(press('N'));
+    assert!(view.handle(key(Key::Enter)).is_empty(), "nothing to choose while loading");
+}
+
+#[test]
+fn the_collapse_keybind_hides_only_the_active_tabs_view() {
+    let mut view = running();
+    show(&mut view, &two_agents());
+    assert_eq!(view.handle(Event::Sidebar(SidebarCmd::Collapse)), [Fx::SetCollapsed(true)]);
+    assert!(screen(&mut view, 20, 40).lines.is_empty());
+    assert_eq!(view.handle(Event::Sidebar(SidebarCmd::Collapse)), [Fx::SetCollapsed(false)]);
+    assert!(screen(&mut view, 20, 40).shows("wt/7"));
+
+    let mut background = running();
+    background.handle(Event::Tabs(tabs(2)));
+    assert!(background.handle(Event::Sidebar(SidebarCmd::Collapse)).is_empty());
+}
+
+#[test]
+fn borrowing_the_focus_ends_with_escape_back_to_the_previous_pane_or_with_an_action_that_moves_focus() {
+    let mut view = running();
+    show(&mut view, &two_agents());
+    screen(&mut view, 20, 32);
+    assert_effects(view.handle(Event::Sidebar(SidebarCmd::Focus)), vec![Fx::SetSelectable(true), Fx::FocusSelf]);
+    assert!(view.handle(press('j')).is_empty(), "moving inside the sidebar keeps the focus");
+    assert_effects(view.handle(key(Key::Esc)), vec![Fx::SetSelectable(false), Fx::FocusPane { pane_id: 10 }]);
+    assert!(view.handle(key(Key::Esc)).is_empty(), "the focus is not borrowed any more");
+
+    view.handle(Event::Sidebar(SidebarCmd::Focus));
+    view.handle(press('k'));
+    assert_effects(
+        view.handle(key(Key::Enter)),
+        vec![Fx::FocusTab { position: 1 }, Fx::FocusPane { pane_id: 7 }, Fx::SetSelectable(false)],
+    );
+}
+
+#[test]
+fn borrowing_the_focus_expands_a_collapsed_sidebar_and_escape_closes_the_picker_before_giving_the_focus_back() {
+    let mut view = running();
+    view.handle(Event::Sidebar(SidebarCmd::Collapse));
+    assert_effects(view.handle(Event::Sidebar(SidebarCmd::Focus)), vec![Fx::SetCollapsed(false), Fx::SetSelectable(true), Fx::FocusSelf]);
+    view.handle(press('N'));
+    assert!(view.handle(key(Key::Esc)).is_empty(), "the first Escape closes the picker");
+    assert_effects(view.handle(key(Key::Esc)), vec![Fx::SetSelectable(false), Fx::FocusPane { pane_id: 10 }]);
+}

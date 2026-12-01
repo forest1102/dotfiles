@@ -1,0 +1,111 @@
+# Claude のペインの状態を画面とタイトルから決める規則（herdr の claude.toml を簡約したもの。background_agents_working、dynamic_workflow_prompt、mcp_elicitation_prompt は原本のまま）。
+# 優先度が最も高い規則に当たった状態になり、どれにも当たらなければ unknown。
+# 1 つの条件に書いた項目は、すべて成り立つこと:
+#   contains   並べた語がすべて含まれる（大文字小文字を区別しない）
+#   regex      並べた式がすべて領域の全体に当たる
+#   line_regex 並べた式がそれぞれ、領域のいずれかの行に当たる
+#   any / all / not  入れ子の条件（いずれか / すべて / どれも当たらない）
+
+[[rules]]
+id = "title_working"
+state = "working"
+priority = 1100
+region = "osc_title"
+regex = ['^[\x{2800}-\x{28FF}\x{25D0}-\x{25D3}] ']
+
+[[rules]]
+id = "transcript_viewer"
+state = "unknown"
+priority = 1000
+region = "bottom_non_empty_lines(3)"
+contains = ["showing detailed transcript"]
+
+[[rules]]
+id = "blocked_form"
+state = "blocked"
+priority = 980
+region = "after_last_horizontal_rule"
+contains = ["esc to cancel"]
+any = [
+  { contains = ["enter to confirm"] },
+  { contains = ["enter to select"], any = [
+    { contains = ["↑/↓ to navigate"] },
+    { contains = ["↑↓ to navigate"] },
+    { contains = ["arrow keys to navigate"] },
+  ] },
+]
+
+[[rules]]
+id = "working_live_turn"
+state = "working"
+priority = 970
+region = "bottom_non_empty_lines(12)"
+any = [
+  { line_regex = ['^\s*[⏸⏵].*esc to interrupt(?:\s|·|$)'] },
+  { line_regex = ['^\s*[\x{002A}\x{00B7}\x{2722}\x{2733}\x{2736}\x{273B}\x{273D}]\s+\S.*…(?:\s+\(\d+[smh](?:\s|·)|\s*$)'] },
+]
+
+[[rules]]
+id = "background_agents_working"
+state = "working"
+priority = 965
+region = "last_non_empty_above_prompt_box"
+line_regex = ['^\s*[\x{002A}\x{00B7}\x{2722}\x{2736}\x{273B}\x{273D}]\s+Waiting for [1-9]\d* background agents? to finish\s*$']
+
+[[rules]]
+id = "dynamic_workflow_prompt"
+state = "blocked"
+priority = 980
+region = "whole_recent"
+contains = ["run a dynamic workflow?", "esc to cancel"]
+
+[[rules]]
+id = "mcp_elicitation_prompt"
+state = "blocked"
+priority = 980
+region = "whole_recent"
+contains = ["esc to cancel"]
+line_regex = ['(?i)^\s*MCP server ["\x{201C}].+["\x{201D}] requests your input\s*$']
+all = [
+  { any = [
+    { line_regex = ['^\s*\x{276F}?\s*Accept\b'] },
+    { line_regex = ['^\s*\x{276F}?\s*Decline\b'] },
+  ] },
+]
+
+[[rules]]
+id = "idle_prompt_box"
+state = "idle"
+priority = 950
+region = "prompt_box_body"
+line_regex = ['^\s*❯']
+not = [
+  { contains = ["enter to select"] },
+  { contains = ["esc to cancel"] },
+]
+
+[[rules]]
+id = "permission_prompt"
+state = "blocked"
+priority = 850
+region = "whole_recent"
+contains = ["do you want to"]
+all = [{ line_regex = ['(?i)^[\s│]*❯?\s*[123]\.\s*(yes|no)\b'] }]
+
+[[rules]]
+id = "legacy_blocker"
+state = "blocked"
+priority = 300
+region = "whole_recent"
+any = [
+  { contains = ["waiting for permission"] },
+  { contains = ["tab to amend"] },
+  { contains = ["ctrl+e to explain"] },
+]
+
+[[rules]]
+id = "title_idle"
+state = "idle"
+priority = 250
+region = "osc_title"
+regex = ['^\x{2733} ']

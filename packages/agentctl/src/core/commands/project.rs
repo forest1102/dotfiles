@@ -1,0 +1,60 @@
+use std::path::PathBuf;
+
+use super::config::{self, user_projects_file};
+use super::projects::entries;
+use super::{Ctx, Output};
+use crate::core::domain::config::{expand_home, Source, UserProjects};
+use crate::core::error::{Error, Kind, Result};
+
+pub struct AddInput {
+    pub path: PathBuf,
+    pub config_dir: Option<PathBuf>,
+}
+
+pub struct RemoveInput {
+    pub path: PathBuf,
+}
+
+pub fn list(ctx: &Ctx) -> Result<Output> {
+    Output::of(&entries(ctx)?)
+}
+
+/// Nix が管理している項目は、ここから変えられない。
+fn refuse_if_nix(ctx: &Ctx, path: &std::path::Path) -> Result<()> {
+    let config = config::load(ctx, None)?;
+    if config.projects.iter().any(|project| project.source == Source::Nix && project.path == path) {
+        return Err(Error::new(Kind::Refused, format!("{} is managed by Nix; edit modules/home/agent-launcher.nix", path.display())));
+    }
+    Ok(())
+}
+
+fn save(ctx: &Ctx, projects: &UserProjects) -> Result<()> {
+    let text = toml::to_string_pretty(projects).map_err(|error| Error::invalid(format!("failed to serialize projects: {error}")))?;
+    ctx.files.write(&user_projects_file(ctx), &text)
+}
+
+pub fn add(ctx: &Ctx, args: &AddInput) -> Result<Output> {
+    let requested = expand_home(&args.path, ctx.home);
+    let path: PathBuf = ctx.files.resolve(&requested)?;
+    if !ctx.files.is_dir(&path) {
+        return Err(Error::invalid(format!("{} is not a directory", path.display())));
+    }
+    refuse_if_nix(ctx, &path)?;
+    let mut projects = config::read_user_projects(ctx)?;
+    projects.upsert(path, args.config_dir.clone());
+    save(ctx, &projects)?;
+    Output::of(&entries(ctx)?)
+}
+
+pub fn remove(ctx: &Ctx, args: &RemoveInput) -> Result<Output> {
+    let requested = expand_home(&args.path, ctx.home);
+    // 消えたディレクトリのプロジェクトも外せるよう、解決できなければそのまま比べる
+    let path = ctx.files.resolve(&requested).unwrap_or(requested);
+    refuse_if_nix(ctx, &path)?;
+    let mut projects = config::read_user_projects(ctx)?;
+    if !projects.remove(&path) {
+        return Err(Error::new(Kind::NotFound, format!("{} is not one of your projects", path.display())));
+    }
+    save(ctx, &projects)?;
+    Output::of(&entries(ctx)?)
+}

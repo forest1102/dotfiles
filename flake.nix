@@ -12,6 +12,9 @@
 
     herdr.url = "github:herdrdev/herdr";
     herdr.inputs.nixpkgs.follows = "nixpkgs";
+
+    # Zellij だけ新しいバージョンを使うための nixpkgs（他のパッケージは nixpkgs のまま）
+    nixpkgs-zellij.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
   };
 
   outputs =
@@ -28,6 +31,15 @@
       herdrOverlay = final: _prev: {
         herdr = inputs.herdr.packages.${final.stdenv.hostPlatform.system}.default;
       };
+
+      zellijOverlay = final: _prev: {
+        zellij = inputs.nixpkgs-zellij.legacyPackages.${final.stdenv.hostPlatform.system}.zellij;
+      };
+
+      overlays = [
+        herdrOverlay
+        zellijOverlay
+      ];
 
       resolvedHostname =
         let
@@ -65,7 +77,7 @@
       pkgs = import nixpkgs {
         system = targetSystem;
         config = sharedNixpkgsConfig;
-        overlays = [ herdrOverlay ];
+        inherit overlays;
       };
       formatter = pkgs.writeShellApplication {
         name = "dotfiles-nixfmt";
@@ -103,7 +115,7 @@
 
           {
             nixpkgs.config = sharedNixpkgsConfig;
-            nixpkgs.overlays = [ herdrOverlay ];
+            nixpkgs.overlays = overlays;
 
             home-manager.useGlobalPkgs = true;
             home-manager.useUserPackages = true;

@@ -1,0 +1,203 @@
+{
+  config,
+  pkgs,
+  lib,
+  ...
+}:
+
+let
+  workspaceSource = import ../../lib/rust-workspace-source.nix { inherit lib; };
+
+  # ルートの workspace の中の 1 つの crate だけをビルド・テストする
+  workspaceCrate = crate: {
+    pname = crate;
+    version = "0.1.0";
+    src = workspaceSource { };
+    cargoLock.lockFile = ../../Cargo.lock;
+    cargoBuildFlags = [
+      "-p"
+      crate
+    ];
+  };
+
+  agentctl = pkgs.rustPlatform.buildRustPackage (
+    workspaceCrate "agentctl"
+    // {
+      nativeCheckInputs = [ pkgs.git ];
+
+      # proptest の件数は、Nix のビルドでは絞る（既定は 256 件）
+      env.PROPTEST_CASES = "24";
+
+      # テストでだけ anodized の #[spec] を検査する（インストールする本体のビルドには入れない）。
+      # nixpkgs の cargoCheckHook は `--target` を付け、そのとき RUSTFLAGS が proc-macro（anodized のマクロ）に届かず、検査が外れる。
+      # そのため `--target` を付けずに自前で走らせる。
+      # agentctl-types は、部品どうしの約束（contract feature）のテストを agentctl と同じ実行で走らせるため、一緒に指定する。
+      # 本物の Zellij に当てるテスト（`#[ignore]`）は、サンドボックスにサーバーを起動できないので走らない
+      checkPhase = ''
+        runHook preCheck
+        RUSTFLAGS="--cfg anodized_panic" cargo test --offline -j "$NIX_BUILD_CORES" -p agentctl -p agentctl-types
+        runHook postCheck
+      '';
+
+      meta.mainProgram = "agentctl";
+    }
+  );
+
+  # Zellij プラグイン（WASM）。nixpkgs の wasi32 クロスで wasm32-wasip1 向けにビルドする。
+  # WASM はホストで実行できないためテストは cargo test（ネイティブ）側で行い、ここでは無効化する。
+  wasmPlugins = {
+    workspaces = "zellij-workspaces";
+    agents = "agentctl-agents";
+  };
+
+  buildWasmPlugin =
+    name:
+    pkgs.pkgsCross.wasi32.rustPlatform.buildRustPackage (
+      workspaceCrate name
+      // {
+        # nixpkgs の setup hook は clang ラッパーをリンカに設定するが、wasm32-wasip1 では wasm-ld を直接使う。
+        # RUSTFLAGS は .cargo/config.toml の linker 設定より優先される
+        env.RUSTFLAGS = "-C linker=${pkgs.lld}/bin/wasm-ld -C linker-flavor=wasm-ld";
+
+        doCheck = false;
+      }
+    );
+
+  # wasm を置く場所は、ここだけで決める（layout の生成、zellij.nix、環境変数が同じものを使う）
+  pluginPaths = lib.mapAttrs (
+    _: name: "${config.xdg.configHome}/zellij/plugins/${name}.wasm"
+  ) wasmPlugins;
+
+  # wt-launcher mod を読み込むチェックアウトのパス（シェル式）
+  dotfilesCheckout = "$HOME/dotfiles";
+
+  tomlFormat = pkgs.formats.toml { };
+
+  # 既定値と違うものだけを書く（既定値は agentctl が持つ）
+  settings = {
+    # プロジェクトごとに Claude アカウント（CLAUDE_CONFIG_DIR）を切り替える。
+    # path はメインのリポジトリのルート。例:
+    # {
+    #   path = "/Users/isseimoritawork/work/example";
+    #   claude_config_dir = "~/.claude-accounts/example";
+    # }
+    projects = [ ];
+  };
+
+  # "~" と "~/..." を $HOME 基準のシェル式に変換する
+  shellPath =
+    p:
+    if p == "~" then
+      ''"$HOME"''
+    else if lib.hasPrefix "~/" p then
+      ''"$HOME"/${lib.escapeShellArg (lib.removePrefix "~/" p)}''
+    else
+      lib.escapeShellArg p;
+
+  accountDirs = lib.unique (map (p: p.claude_config_dir) settings.projects);
+
+  # ~/.claude を元にプロジェクト用アカウントディレクトリを用意する。既存ファイルは上書きしない。
+  prepareAccountScript = pkgs.writeText "prepare-claude-account.sh" ''
+    prepare_claude_account() {
+      local dir base name
+      dir="$1"
+      base="$HOME/.claude"
+      if [ "$dir" = "$base" ]; then
+        return 0
+      fi
+      run mkdir -p "$dir"
+      run chmod 700 "$dir"
+      for name in CLAUDE.md agents; do
+        if [ ! -e "$dir/$name" ] && [ ! -L "$dir/$name" ]; then
+          run ln -s "$base/$name" "$dir/$name"
+          echo "agentctl: linked $dir/$name -> $base/$name"
+        fi
+      done
+      if [ ! -e "$dir/settings.json" ] && [ ! -L "$dir/settings.json" ] && [ -f "$base/settings.json" ]; then
+        run install -m 600 "$base/settings.json" "$dir/settings.json"
+        echo "agentctl: seeded $dir/settings.json"
+      fi
+    }
+  '';
+in
+{
+  # zellij.nix が、agentctl とプラグインの場所を共有して使う
+  options.agentLauncher = {
+    package = lib.mkOption {
+      type = lib.types.package;
+      readOnly = true;
+    };
+    plugins = lib.mkOption {
+      type = lib.types.attrsOf lib.types.str;
+      readOnly = true;
+    };
+  };
+
+  config = {
+    agentLauncher = {
+      package = agentctl;
+      plugins = pluginPaths;
+    };
+
+    home.packages = [ agentctl ];
+
+    # layout の生成と broker への依頼が使う、プラグインの場所
+    home.sessionVariables = {
+      AGENTCTL_WORKSPACES_WASM = pluginPaths.workspaces;
+      AGENTCTL_AGENTS_WASM = pluginPaths.agents;
+    };
+
+    xdg.configFile =
+      lib.mapAttrs' (
+        _: name:
+        lib.nameValuePair "zellij/plugins/${name}.wasm" {
+          source = "${buildWasmPlugin name}/bin/${name}.wasm";
+        }
+      ) wasmPlugins
+      // {
+        "agentctl/config.toml".source = tomlFormat.generate "agentctl-config.toml" settings;
+      };
+
+    home.activation.prepareClaudeAccounts =
+      lib.hm.dag.entryAfter [ "writeBoundary" "seedAiAgentFiles" ]
+        ''
+          . ${prepareAccountScript}
+          ${lib.concatMapStringsSep "\n" (d: "prepare_claude_account ${shellPath d}") accountDirs}
+        '';
+
+    programs.zsh.initContent = ''
+      # wt-launcher mod はリポジトリのチェックアウトから読み込む（nix store は書き込み不可のため）
+      __wt_launcher_mod="${dotfilesCheckout}/modules/home/ai-agents/claude/mods/wt-launcher"
+      case ":''${CLAUDE_CODE_PLUGIN_DIRS:-}:" in
+        *":$__wt_launcher_mod:"*) ;;
+        *) export CLAUDE_CODE_PLUGIN_DIRS="''${CLAUDE_CODE_PLUGIN_DIRS:+$CLAUDE_CODE_PLUGIN_DIRS:}$__wt_launcher_mod" ;;
+      esac
+      unset __wt_launcher_mod
+
+      claude() {
+        agentctl run-claude --cwd "$PWD" -- "$@"
+      }
+
+      # 引数なしの zellij は、カレントディレクトリ名のセッション（グループ）に入る（無ければ作る）。
+      # Zellij の中ではネストさせない。引数があればそのまま zellij に渡す。
+      zellij() {
+        if (( $# > 0 )); then
+          command zellij "$@"
+          return
+        fi
+        if [[ -n "''${ZELLIJ:-}" ]]; then
+          print -u2 "agentctl: already inside Zellij session ''${ZELLIJ_SESSION_NAME:-}"
+          return 1
+        fi
+        local __name="''${PWD:t}"
+        __name="''${__name//[^A-Za-z0-9._-]/-}"
+        while [[ "$__name" == *--* ]]; do __name="''${__name//--/-}"; done
+        __name="''${__name[1,36]}"
+        while [[ "$__name" == -* ]]; do __name="''${__name#-}"; done
+        while [[ "$__name" == *- ]]; do __name="''${__name%-}"; done
+        [[ -z "$__name" ]] && __name=home
+        command zellij attach --create "$__name"
+      }
+    '';
+  };
+}
