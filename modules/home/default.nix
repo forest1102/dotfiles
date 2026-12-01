@@ -15,10 +15,12 @@
   home.packages = [
     pkgs.google-cloud-sdk
     pkgs.herdr
+    pkgs.nodejs
     pkgs.python3
   ];
 
   programs.home-manager.enable = true;
+  programs.mise.enable = true;
 
   programs.zsh = {
     enable = true;
