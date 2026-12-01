@@ -34,6 +34,9 @@ in
   # 定期実行の間にディスクが埋まらないよう、ビルド中に空きが 10 GiB を切ったら GC する。
   nix.settings.min-free = 10 * 1024 * 1024 * 1024;
 
+  # compinit は Home Manager の ~/.zshrc だけで呼ぶ。/etc/zshrc でも呼ぶと、起動のたびに補完の初期化が 2 回走る
+  programs.zsh.enableGlobalCompInit = false;
+
   environment.systemPackages = with pkgs; [
     git
     home-manager

@@ -115,18 +115,6 @@ let
     version = "0.1.0";
     src = nvimGitChangesPluginSource;
   };
-  leaf = pkgs.rustPlatform.buildRustPackage {
-    pname = "leaf";
-    version = "1.28.2";
-
-    src = pkgs.fetchFromGitHub {
-      owner = "RivoLink";
-      repo = "leaf";
-      tag = "1.28.2";
-      hash = "sha256-WX9C4gWNPCHWFsHN4xFmShv6dJyYAVgr9xMw5JtoFHI=";
-    };
-    cargoHash = "sha256-T6GH+Y9zBzSOp54shKtboydIZGPSsSKjuexQ3pQ1FqY=";
-  };
   mermaidCli = pkgs.mermaid-cli.overrideAttrs (old: {
     makeWrapperArgs =
       (old.makeWrapperArgs or [ ])
@@ -151,6 +139,8 @@ in
       git
       imagemagick
       lazygit
+      # leaf（mermaid も描ける Markdown プレビューア）。nixpkgs ではこの名前で入っている
+      leaf-markdown-viewer
       lua-language-server
       marksman
       nixd
@@ -170,7 +160,6 @@ in
     ++ [
       nvw
       mermaidCli
-      leaf
     ];
 
   programs.neovim = {

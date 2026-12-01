@@ -145,20 +145,24 @@ zellij pipe --name workspaces-badges -- '{"source":"agents","tabs":{"3":"●"},"
 
 ### Zellij のバージョンとサイドバープラグイン
 
-Zellij 本体だけ、`flake.nix` の入力 `nixpkgs-zellij`（`nixpkgs-unstable`）から取得しています。他のパッケージは `nixpkgs` のままです。agentctl とプラグインは、他の crate と同じルートの Cargo workspace（`Cargo.lock` も `target/` も共通）にあり、プラグイン（`zellij-workspaces`、`agentctl-agents`）は `zellij-tile = "0.46"` でビルドします。動作を確かめたのは、ホストの Zellij 0.46.0 と、`Cargo.lock` に記録された zellij-tile 0.46.x の組み合わせです。Zellij を上げたら、下の手順でプラグインも更新して、動作を確かめてください。
+Zellij 本体は、他のパッケージと同じ `nixpkgs`（`nixpkgs-unstable`）から取得しています。agentctl とプラグインは、他の crate と同じルートの Cargo workspace（`Cargo.lock` も `target/` も共通）にあり、プラグイン（`zellij-workspaces`、`agentctl-agents`）は `zellij-tile = "0.46"` でビルドします。動作を確かめたのは、ホストの Zellij 0.46.0 と、`Cargo.lock` に記録された zellij-tile 0.46.x の組み合わせです。Zellij を上げたら、下の手順でプラグインも更新して、動作を確かめてください。
 
 更新するときは次を実行します。
 
 ```sh
-nix flake update nixpkgs-zellij
+nix flake update nixpkgs
 cargo update -p zellij-tile
 ```
+
+`nixpkgs` を上げると Zellij 以外のパッケージもまとめて上がります。
 
 アップグレード後は、古い Zellij のセッションを起動したままにせず、`zellij kill-all-sessions` などで終了してから開き直してください。
 
 ## agentctl
 
 `agentctl` は、Zellij の中で動いている Claude を一覧し（ペインで動いているコマンドと画面から状態を判定する）、git worktree を作って Claude を起動するコマンドです。Claude Code の mod（`wt-launcher`）には依存しません。Home Manager の `home.packages` からインストールされます（定義は `modules/home/agent-launcher.nix`）。
+
+agentctl のテストは `darwin-rebuild` や `home-manager switch` のたびには走らせません。`nix flake check --impure` で走らせます（手元で走らせるときは `cargo test -p agentctl` を使います）。
 
 設定ファイルは `~/.config/agentctl/config.toml` に配置されます。内容は `modules/home/agent-launcher.nix` の `settings` から生成するため、変更はそこで行います。
 

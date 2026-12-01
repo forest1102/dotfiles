@@ -20,12 +20,26 @@ let
     ];
   };
 
+  # インストールする agentctl はテストを走らせない（darwin-rebuild のたびにテストのビルドと実行を待たないため）。
+  # テストは flake の checks（agentctlTests）で行う。
   agentctl = pkgs.rustPlatform.buildRustPackage (
     workspaceCrate "agentctl"
     // {
+      doCheck = false;
+
+      meta.mainProgram = "agentctl";
+    }
+  );
+
+  # `nix flake check --impure` で走らせる agentctl のテスト
+  agentctlTests = pkgs.rustPlatform.buildRustPackage (
+    workspaceCrate "agentctl"
+    // {
+      pname = "agentctl-tests";
+
       nativeCheckInputs = [ pkgs.git ];
 
-      # proptest の件数は、Nix のビルドでは絞る（既定は 256 件）
+      # Nix のビルドでは、proptest の件数を絞る（既定は 256 件）
       env.PROPTEST_CASES = "24";
 
       # テストでだけ anodized の #[spec] を検査する（インストールする本体のビルドには入れない）。
@@ -38,8 +52,6 @@ let
         RUSTFLAGS="--cfg anodized_panic" cargo test --offline -j "$NIX_BUILD_CORES" -p agentctl -p agentctl-types
         runHook postCheck
       '';
-
-      meta.mainProgram = "agentctl";
     }
   );
 
@@ -131,12 +143,18 @@ in
       type = lib.types.attrsOf lib.types.str;
       readOnly = true;
     };
+    # flake の checks に出す、テストを走らせる派生物
+    checks = lib.mkOption {
+      type = lib.types.attrsOf lib.types.package;
+      readOnly = true;
+    };
   };
 
   config = {
     agentLauncher = {
       package = agentctl;
       plugins = pluginPaths;
+      checks.agentctl = agentctlTests;
     };
 
     home.packages = [ agentctl ];

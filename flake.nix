@@ -2,19 +2,15 @@
   description = "My macOS configuration";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    # nixos-unstable は NixOS のテストだけで進み、macOS 向けのバイナリがそろうのを待たない。
+    # macOS ではキャッシュから取れないパッケージをローカルでビルドすることになるため、nixpkgs-unstable を追う
+    nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
 
     nix-darwin.url = "github:LnL7/nix-darwin";
     nix-darwin.inputs.nixpkgs.follows = "nixpkgs";
 
     home-manager.url = "github:nix-community/home-manager";
     home-manager.inputs.nixpkgs.follows = "nixpkgs";
-
-    herdr.url = "github:herdrdev/herdr";
-    herdr.inputs.nixpkgs.follows = "nixpkgs";
-
-    # Zellij だけ新しいバージョンを使うための nixpkgs（他のパッケージは nixpkgs のまま）
-    nixpkgs-zellij.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
   };
 
   outputs =
@@ -27,19 +23,6 @@
     let
       env = import ./lib/env.nix;
       outputHelpers = import ./lib/outputs.nix { lib = nixpkgs.lib; };
-
-      herdrOverlay = final: _prev: {
-        herdr = inputs.herdr.packages.${final.stdenv.hostPlatform.system}.default;
-      };
-
-      zellijOverlay = final: _prev: {
-        zellij = inputs.nixpkgs-zellij.legacyPackages.${final.stdenv.hostPlatform.system}.zellij;
-      };
-
-      overlays = [
-        herdrOverlay
-        zellijOverlay
-      ];
 
       resolvedHostname =
         let
@@ -77,7 +60,6 @@
       pkgs = import nixpkgs {
         system = targetSystem;
         config = sharedNixpkgsConfig;
-        inherit overlays;
       };
       formatter = pkgs.writeShellApplication {
         name = "dotfiles-nixfmt";
@@ -115,7 +97,6 @@
 
           {
             nixpkgs.config = sharedNixpkgsConfig;
-            nixpkgs.overlays = overlays;
 
             home-manager.useGlobalPkgs = true;
             home-manager.useUserPackages = true;
@@ -127,6 +108,8 @@
       };
     in
     {
+      # darwin-rebuild のたびには走らせない重いテスト。`nix flake check --impure` で走らせる
+      checks.${targetSystem} = homeConfiguration.config.agentLauncher.checks;
       darwinConfigurations = outputHelpers.withDefaultAlias resolvedHostname darwinConfiguration;
       formatter.${targetSystem} = formatter;
       homeConfigurations = outputHelpers.withDefaultAlias resolvedUsername homeConfiguration;
