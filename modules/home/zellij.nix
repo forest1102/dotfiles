@@ -18,6 +18,7 @@ let
     base = rgb 25 23 36;
     surface = rgb 31 29 46;
     overlay = rgb 38 35 58;
+    highlight_high = rgb 82 79 103;
     muted = rgb 110 106 134;
     text = rgb 224 222 244;
     love = rgb 235 111 146;
@@ -63,13 +64,16 @@ let
     ) 9
   );
 
-  # keybind の MessagePlugin は、同じ URL・同じ設定（mode "view"）のすべての view に届く。動くのはアクティブなタブの view だけ
-  viewMessage = url: payload: ''
+  # MessagePlugin は、同じ URL・同じ設定（mode "view"）のすべての view に届く。動くのはアクティブなタブの view だけ
+  pluginMessage = url: name: payload: ''
     MessagePlugin "${url}" {
-                    name "keybind"
+                    name "${name}"
                     payload "${payload}"
                     mode "view"
                 }'';
+  viewMessage = url: pluginMessage url "keybind";
+  # 新しいペイン: agents の view が、フォーカス中のペインの Claude の記録（agentctl の hooks）と cwd から、開き先を決める
+  newPaneMessage = pluginMessage agentsUrl "new_pane";
 in
 {
   programs.zellij = {
@@ -86,8 +90,12 @@ in
       table_cell_unselected = textStyle c.surface;
       list_selected = textStyle c.overlay;
       list_unselected = textStyle c.surface;
-      frame_selected = style c.pine none c.gold c.foam c.iris none;
-      frame_unselected = style c.muted none c.gold c.foam c.iris none;
+      # フォーカス中の枠は foam で目立たせ、そうでない枠は控えめな highlight_high にする。
+      # Zellij 0.46 は、フォーカスのない枠の色をペインのタイトルの文字にも使うので、読める濃さが要る（base との対比 2.25）。
+      # 積んだペイン（stack）の、フォーカスのないペインのタイトル（`render_stack_list_entry` と `render_stack_list_row_entry`）や余白の行は、この色を半分に薄めて描く。
+      # それでも base との対比は 1.44 で、Ghostty の minimum-contrast 1.1 を割らない
+      frame_selected = style c.foam none c.gold c.foam c.iris none;
+      frame_unselected = style c.highlight_high none c.gold c.foam c.iris none;
       frame_highlight = style c.gold none c.iris c.gold c.gold c.gold;
       exit_code_success = style c.pine none c.foam c.base c.iris c.rose;
       exit_code_error = style c.love none c.gold none none none;
@@ -109,13 +117,17 @@ in
       theme = "rose-pine";
       # `default` という名前は Zellij 組み込みのレイアウトと同じになり、セッションマネージャーが組み込みの方を選んでしまうため、別の名前にする
       default_layout = "workspace";
-      # 後からセッションを再開できるようにレイアウトを保存する
+      # セッションのレイアウトを保存して、あとから再開できるようにする。Claude のペインは、agentctl が Claude を端末の前面のジョブとして動かし、終わったら自分をシェルに置き換える（`run-claude --then-shell`）。
+      # Claude の実行中は、agentctl が `zellij action set-resurrect-command` で「worktree で始まるシェル」として復元させると宣言する（終わったら宣言を消す）。
+      # そのため、保存しても Claude の待機ペイン（Enter で素の claude が再実行される）は残らない。
+      # 復元のコマンドが `default_shell` と文字列で完全に一致すると素のシェルのペインになるので、値は agentLauncher.shell（agentctl の `AGENTCTL_SHELL`）と同じにする
       session_serialization = true;
-      default_shell = "zsh";
+      default_shell = config.agentLauncher.shell;
       # 起動時のヒント画面とリリースノートを出さない（キー入力を奪うため）
       show_startup_tips = false;
       show_release_notes = false;
-
+      # ペインの枠の角を丸くする
+      ui.pane_frames.rounded_corners = true;
     };
   };
 
@@ -143,8 +155,17 @@ in
             bind "Ctrl b" { Write 2; SwitchToMode "Normal"; }
 
             // ペイン（herdr: v / minus / x / z / h j k l / shift+h j k l / tab）
-            bind "v" { NewPane "Right"; SwitchToMode "Normal"; }
-            bind "-" { NewPane "Down"; SwitchToMode "Normal"; }
+            // v / -: Claude が今いる worktree に合わせて開く（プラグイン経由）。V / _: Zellij 既定の開き方（フォーカス中のペインと同じ場所。プラグインが動かないときの逃げ道）
+            bind "v" {
+                ${newPaneMessage "right"}
+                SwitchToMode "Normal"
+            }
+            bind "-" {
+                ${newPaneMessage "down"}
+                SwitchToMode "Normal"
+            }
+            bind "V" { NewPane "Right"; SwitchToMode "Normal"; }
+            bind "_" { NewPane "Down"; SwitchToMode "Normal"; }
             bind "x" { CloseFocus; SwitchToMode "Normal"; }
             bind "z" { ToggleFocusFullscreen; SwitchToMode "Normal"; }
             bind "h" "Left" { MoveFocus "Left"; SwitchToMode "Normal"; }

@@ -38,6 +38,8 @@ pub enum RowKind<'a> {
     Repo(String),
     Tab(&'a TabLine),
     OtherHeader,
+    /// グループとグループの間の空行。選べず、押しても何も起きない。
+    Gap,
 }
 
 #[derive(Debug, Clone)]
@@ -104,8 +106,9 @@ fn tab_rows<'a>(tabs: &'a [TabLine], base: usize, out: &mut Vec<Row<'a>>) {
             let keys: Vec<&RowKey> = rows.iter().filter(|row| row.selectable).filter_map(|row| row.key.as_ref()).collect();
             keys.iter().enumerate().all(|(i, key)| !keys[..i].contains(key))
         },
-        !(groups.is_empty() || groups.iter().any(|group| group.current))
-            || rows.iter().filter(|row| matches!(&row.kind, RowKind::Tab(tab) if tab.session.is_none())).count() == current.len(),
+        // 今のセッションのタブは、そのグループを開いているときだけ、1 つ残らず出る
+        rows.iter().filter(|row| matches!(&row.kind, RowKind::Tab(tab) if tab.session.is_none())).count()
+            == if groups.is_empty() || groups.iter().any(|group| group.current && group.expanded) { current.len() } else { 0 },
     ],
 )]
 pub fn build<'a>(groups: &[GroupLine], exited_hidden: usize, current: &'a [TabLine], others: &'a [(String, Vec<TabLine>)]) -> Vec<Row<'a>> {
@@ -115,10 +118,15 @@ pub fn build<'a>(groups: &[GroupLine], exited_hidden: usize, current: &'a [TabLi
         return rows;
     }
     rows.push(row(RowKind::GroupsHeader, 0, Some(RowKey::GroupsHeader), true));
-    for group in groups {
-        rows.push(row(RowKind::Group(group.clone()), 0, Some(RowKey::Group(group.name.clone())), !group.current));
+    for (i, group) in groups.iter().enumerate() {
+        if i > 0 {
+            rows.push(row(RowKind::Gap, 0, None, false));
+        }
+        rows.push(row(RowKind::Group(group.clone()), 0, Some(RowKey::Group(group.name.clone())), true));
         if group.current {
-            tab_rows(current, 1, &mut rows);
+            if group.expanded {
+                tab_rows(current, 1, &mut rows);
+            }
         } else if let Some((_, tabs)) = others.iter().find(|(name, _)| *name == group.name) {
             tab_rows(tabs, 1, &mut rows);
         }
@@ -179,7 +187,7 @@ mod tests {
     #[test]
     fn groups_expand_to_their_own_tabs_and_note_hidden_exited_ones() {
         let groups = [
-            GroupLine { name: "g1".into(), current: true, expanded: false, exited: false },
+            GroupLine { name: "g1".into(), current: true, expanded: true, exited: false },
             GroupLine { name: "g2".into(), current: false, expanded: true, exited: false },
             GroupLine { name: "g3".into(), current: false, expanded: false, exited: false },
         ];
@@ -191,6 +199,7 @@ mod tests {
             keys,
             [
                 Some(RowKey::GroupsHeader),
+                Some(RowKey::Group("g1".into())),
                 Some(RowKey::Tab { session: None, id: 1 }),
                 Some(RowKey::Group("g2".into())),
                 Some(RowKey::Tab { session: Some("g2".into()), id: 9 }),
@@ -198,5 +207,38 @@ mod tests {
             ]
         );
         assert!(matches!(rows.last().map(|r| &r.kind), Some(RowKind::ExitedNote(2))));
+    }
+
+    #[test]
+    fn a_gap_row_separates_the_groups_and_is_neither_selectable_nor_keyed() {
+        let group = |name: &str, current| GroupLine { name: name.into(), current, expanded: false, exited: false };
+        let rows = build(&[group("g1", true), group("g2", false), group("g3", false)], 1, &[], &[]);
+        let shape: Vec<&str> = rows
+            .iter()
+            .map(|r| match &r.kind {
+                RowKind::GroupsHeader => "header",
+                RowKind::Group(_) => "group",
+                RowKind::Gap => "gap",
+                RowKind::ExitedNote(_) => "note",
+                _ => "?",
+            })
+            .collect();
+        // 見出しとグループの間、最後のグループと注の間には入れない。グループの間だけ
+        assert_eq!(shape, ["header", "group", "gap", "group", "gap", "group", "note"]);
+        for gap in rows.iter().filter(|r| matches!(r.kind, RowKind::Gap)) {
+            assert!(!gap.selectable && gap.key.is_none());
+        }
+        // 1 つのグループなら空行はない
+        let one = build(&[group("g1", true)], 0, &[], &[]);
+        assert!(one.iter().all(|r| !matches!(r.kind, RowKind::Gap)));
+    }
+
+    #[test]
+    fn the_current_group_can_be_folded_and_then_hides_its_tabs() {
+        let groups = [GroupLine { name: "g1".into(), current: true, expanded: false, exited: false }];
+        let current = [tab(0, 1, Some("/r/a")), tab(1, 2, None)];
+        let rows = build(&groups, 0, &current, &[]);
+        assert_eq!(rows.len(), 2, "only the header and the group");
+        assert!(matches!(&rows[1].kind, RowKind::Group(g) if g.name == "g1") && rows[1].selectable);
     }
 }

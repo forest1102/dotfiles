@@ -25,6 +25,7 @@ dependencies = [
  "anodized",
  "clap",
  "kdl",
+ "libc",
  "nvw",
  "proptest",
  "proptest-state-machine",

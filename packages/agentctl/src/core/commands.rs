@@ -3,7 +3,9 @@ pub mod group;
 pub mod launch;
 mod layout;
 pub mod list;
+pub mod new_pane;
 pub mod open;
+pub mod pane_cwd;
 pub mod project;
 pub mod projects;
 pub mod remove;
@@ -24,6 +26,8 @@ use crate::core::ports::clock::Clock;
 use crate::core::ports::editor::Editor;
 use crate::core::ports::files::Files;
 use crate::core::ports::git::Git;
+use crate::core::ports::jobs::Jobs;
+use crate::core::ports::stdin::Stdin;
 use crate::core::ports::zellij::Zellij;
 
 pub struct Ctx<'a> {
@@ -42,6 +46,18 @@ pub struct Ctx<'a> {
     pub self_cmd: &'a str,
     /// 環境変数 `CLAUDE_CONFIG_DIR`。設定済みなら、プロジェクトの設定より優先する。
     pub claude_config_dir: Option<&'a Path>,
+    /// 環境変数 `ZELLIJ_SESSION_NAME`、`ZELLIJ_PANE_ID`（Zellij のペインの中にいるときだけ）。
+    pub zellij_session: Option<&'a str>,
+    pub zellij_pane: Option<&'a str>,
+    /// Claude の今いるディレクトリの記録などを置く場所（`$XDG_STATE_HOME/agentctl`）。
+    pub state_dir: &'a Path,
+    pub stdin: &'a dyn Stdin,
+    pub jobs: &'a dyn Jobs,
+    /// 環境に pane-cwd の目印がある（外側の `claude` が、すでに hooks を付けている）。
+    pub hooked_pane: Option<&'a str>,
+    /// Claude のペインのシェル（Claude が終わったらこれに戻る）。Zellij の `default_shell` と同じ文字列にする（`AGENTCTL_SHELL`）。
+    /// 保存したセッションの再開で、このコマンドは素のシェルのペインとして復元される。
+    pub shell: &'a str,
 }
 
 /// 1 回の呼び出しが頼む操作。コマンドラインの形（フラグの名前、`--json`）は、presentation が受け持つ。
@@ -52,6 +68,8 @@ pub enum Request {
     Remove(remove::Input),
     StatusCheck(status_check::Input),
     Open(open::Input),
+    NewPane(new_pane::Input),
+    PaneCwd(pane_cwd::Input),
     List,
     Projects,
     Config(config::Input),
@@ -85,6 +103,8 @@ pub fn run(ctx: &Ctx, request: Request) -> Result<Output> {
         Request::Remove(input) => remove::run(ctx, &input),
         Request::StatusCheck(input) => status_check::run(ctx, &input),
         Request::Open(input) => open::run(ctx, &input),
+        Request::NewPane(input) => new_pane::run(ctx, &input),
+        Request::PaneCwd(input) => Ok(pane_cwd::run(ctx, input)),
         Request::List => list::run(ctx),
         Request::Projects => projects::run(ctx),
         Request::Config(input) => config::run(ctx, &input),
@@ -107,7 +127,7 @@ impl Ctx<'_> {
 fn open_tab(ctx: &Ctx, name: &str, dir: &Path, nvim_socket: Option<&Path>, focus: bool) -> Result<Option<u64>> {
     let dir_arg = dir.to_string_lossy();
     let socket = nvim_socket.map(|socket| socket.to_string_lossy());
-    let layout = kdl::tab(&ctx.plugins(), ctx.self_cmd, &["run-claude", "--cwd", &dir_arg], socket.as_deref());
+    let layout = kdl::tab(&ctx.plugins(), ctx.self_cmd, &["run-claude", "--cwd", &dir_arg, "--then-shell"], &dir_arg, socket.as_deref());
     ctx.zellij.new_tab(name, dir, &layout, focus)
 }
 

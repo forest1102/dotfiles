@@ -7,6 +7,7 @@ use std::sync::{Mutex, MutexGuard};
 use agentctl::core::domain::groups::SessionInfo;
 use agentctl::core::error::{Error, Result};
 use agentctl::core::ports::zellij::{PaneInfo, Zellij};
+use agentctl_types::Split;
 
 mod layout;
 
@@ -18,6 +19,23 @@ pub struct OpenedTab {
     pub cwd: PathBuf,
     pub focus: bool,
     pub layout: Layout,
+}
+
+/// `new_pane` で開いたペイン。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenedPane {
+    pub session: Option<String>,
+    pub split: Split,
+    pub cwd: Option<PathBuf>,
+}
+
+/// `set_resurrect_command` で決めた、再開するときのコマンド。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Resurrect {
+    pub session: Option<String>,
+    pub pane_id: u32,
+    pub cwd: PathBuf,
+    pub command: String,
 }
 
 struct Group {
@@ -52,6 +70,8 @@ struct Failing {
     focusing: bool,
     creating: bool,
     deleting: bool,
+    new_pane: bool,
+    resurrect: bool,
 }
 
 struct State {
@@ -63,6 +83,10 @@ struct State {
     failing: Failing,
     asked_exited: Vec<String>,
     tabs: Vec<OpenedTab>,
+    new_panes: Vec<OpenedPane>,
+    list_calls: usize,
+    resurrects: Vec<Resurrect>,
+    cleared: Vec<(Option<String>, u32)>,
     focused: Option<(String, u32)>,
 }
 
@@ -82,6 +106,10 @@ impl Default for FakeZellij {
                 failing: Failing::default(),
                 asked_exited: Vec::new(),
                 tabs: Vec::new(),
+                new_panes: Vec::new(),
+                list_calls: 0,
+                resurrects: Vec::new(),
+                cleared: Vec::new(),
                 focused: None,
             }),
         }
@@ -140,11 +168,36 @@ impl FakeZellij {
     pub fn deleting_groups_fails(&self) {
         self.state().failing.deleting = true;
     }
+
+    pub fn resurrecting_fails(&self) {
+        self.state().failing.resurrect = true;
+    }
+
+    pub fn new_pane_fails(&self) {
+        self.state().failing.new_pane = true;
+    }
 }
 
 impl FakeZellij {
     pub fn tabs(&self) -> Vec<OpenedTab> {
         self.state().tabs.clone()
+    }
+
+    /// `clear_resurrect_command` で消した（セッション、ペイン）。
+    pub fn cleared_resurrects(&self) -> Vec<(Option<String>, u32)> {
+        self.state().cleared.clone()
+    }
+
+    pub fn resurrect_commands(&self) -> Vec<Resurrect> {
+        self.state().resurrects.clone()
+    }
+
+    pub fn list_panes_calls(&self) -> usize {
+        self.state().list_calls
+    }
+
+    pub fn new_panes(&self) -> Vec<OpenedPane> {
+        self.state().new_panes.clone()
     }
 
     pub fn focused(&self) -> Option<(String, u32)> {
@@ -307,6 +360,33 @@ impl Zellij for FakeZellij {
         Ok(Some(state.tabs.len() as u64))
     }
 
+    fn new_pane(&self, session: Option<&str>, split: Split, cwd: Option<&Path>) -> Result<()> {
+        let mut state = self.state();
+        if state.failing.new_pane {
+            return Err(Error::process("zellij new-pane failed"));
+        }
+        state.new_panes.push(OpenedPane { session: session.map(str::to_string), split, cwd: cwd.map(Path::to_path_buf) });
+        Ok(())
+    }
+
+    fn set_resurrect_command(&self, session: Option<&str>, pane_id: u32, cwd: &Path, command: &str) -> Result<()> {
+        let mut state = self.state();
+        if state.failing.resurrect {
+            return Err(Error::process("zellij set-resurrect-command failed"));
+        }
+        state.resurrects.push(Resurrect { session: session.map(str::to_string), pane_id, cwd: cwd.to_path_buf(), command: command.into() });
+        Ok(())
+    }
+
+    fn clear_resurrect_command(&self, session: Option<&str>, pane_id: u32) -> Result<()> {
+        let mut state = self.state();
+        if state.failing.resurrect {
+            return Err(Error::process("zellij set-resurrect-command failed"));
+        }
+        state.cleared.push((session.map(str::to_string), pane_id));
+        Ok(())
+    }
+
     fn sessions(&self) -> Result<Vec<SessionInfo>> {
         let state = self.state();
         if state.cannot_run {
@@ -321,6 +401,7 @@ impl Zellij for FakeZellij {
 
     fn list_panes(&self, session: &str) -> Result<Vec<PaneInfo>> {
         let mut state = self.state();
+        state.list_calls += 1;
         let group = find_group(&mut state, session)?;
         if group.exited {
             state.asked_exited.push(session.to_string());

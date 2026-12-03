@@ -151,13 +151,11 @@ fn it_opens_a_tab_named_after_the_worktree_running_claude_and_a_neovim_on_the_re
     assert_eq!(tabs.len(), 1);
     let tab = &tabs[0];
     assert_eq!((tab.name.as_str(), &tab.cwd), ("feat-x", &wt));
-    assert_eq!(
-        tab.layout.commands(),
-        [
-            vec!["agentctl".to_string(), "run-claude".into(), "--cwd".into(), p(&wt).into()],
-            vec!["nvim".to_string(), "--listen".into(), out["nvim_socket"].as_str().unwrap().into(), ".".into()],
-        ]
-    );
+    let commands = tab.layout.commands();
+    assert_eq!(commands.len(), 2);
+    assert_eq!(commands[0], ["agentctl", "run-claude", "--cwd", p(&wt), "--then-shell"]);
+    assert_eq!(tab.layout.pane_property("agentctl", "cwd").as_deref(), Some(p(&wt)));
+    assert_eq!(commands[1], ["nvim", "--listen", out["nvim_socket"].as_str().unwrap(), "."], "Neovim keeps its own command pane");
     assert_eq!(tab.layout.plugins(), sidebar_frame());
     assert_eq!(out["tab_id"], 1, "the id Zellij gave the tab");
 }

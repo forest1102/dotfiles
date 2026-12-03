@@ -1,5 +1,7 @@
 use std::path::Path;
 
+use agentctl_types::Split;
+
 use crate::core::domain::groups::SessionInfo;
 pub use crate::core::domain::pane::PaneInfo;
 use crate::core::error::Result;
@@ -11,6 +13,13 @@ pub trait Zellij: Sync {
     /// グループ（セッション）の一覧。終わったセッションも含む。Zellij を起動できなければ `Err`、セッションが無ければ空。
     fn sessions(&self) -> Result<Vec<SessionInfo>>;
     fn list_panes(&self, session: &str) -> Result<Vec<PaneInfo>>;
+    /// フォーカス中のペインを分けて、新しい端末ペインを開く。`cwd` が無ければ Zellij の既定。`session` が無ければ、自分のセッション。
+    fn new_pane(&self, session: Option<&str>, split: Split, cwd: Option<&Path>) -> Result<()>;
+    /// 端末ペインが、保存したセッションを再開するときに起動するコマンドと cwd を決める（検出されたコマンドの代わり）。
+    /// `command` は引数なしの 1 語（Zellij の `default_shell` と完全に一致すると、素のシェルのペインとして復元される）。
+    fn set_resurrect_command(&self, session: Option<&str>, pane_id: u32, cwd: &Path, command: &str) -> Result<()>;
+    /// `set_resurrect_command` の宣言を消す（そのペインは、検出されたコマンドと実際の cwd で保存される）。
+    fn clear_resurrect_command(&self, session: Option<&str>, pane_id: u32) -> Result<()>;
     /// 端末ペインの画面（スクロールバックは含まない、ANSI なし）。
     fn dump_screen(&self, session: &str, pane_id: u32) -> Result<String>;
     fn close_pane(&self, session: &str, pane_id: u32) -> Result<()>;

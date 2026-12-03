@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use agentctl_types::{Call, Observation, Project};
+use agentctl_types::{Call, Observation, Project, Split};
 use zellij_plugin_kit::core::badges as badge_pipe;
 use zellij_plugin_kit::core::event::{Event, Key, Mouse, SidebarCmd};
 use zellij_plugin_kit::core::layout::Layout;
@@ -41,6 +41,8 @@ pub struct View {
     order: Order,
     picker: Option<Picker>,
     awaiting_cwd: Option<u32>,
+    /// 新しいペインのために、ディレクトリを尋ねている端末と向き。
+    awaiting_split: Option<(u32, Split)>,
     hint: Option<String>,
     collapsed: bool,
     lease: Option<FocusLease>,
@@ -295,7 +297,31 @@ impl View {
         vec![Fx::Ext(Outgoing::QueryCwd { pane_id })]
     }
 
+    fn open_pane(&self, split: Split, pane_id: Option<u32>, fallback_cwd: Option<PathBuf>) -> Vec<Fx> {
+        let session = self.model.layout.session.clone();
+        vec![Fx::Run(Cmd::Agentctl(Call::NewPane { split, pane_id, session, fallback_cwd }))]
+    }
+
+    /// 動くのはアクティブなタブの view だけ。フォーカス中の端末のディレクトリを、記録が無いときの代わりに尋ねる。
+    fn new_pane(&mut self, split: Split) -> Vec<Fx> {
+        if !self.model.layout.is_active_tab() {
+            return Vec::new();
+        }
+        match self.model.layout.focused_terminal() {
+            Some(pane_id) => {
+                self.awaiting_split = Some((pane_id, split));
+                vec![Fx::Ext(Outgoing::QueryCwd { pane_id })]
+            }
+            // 端末にフォーカスが無くても、分割はできるようにする
+            None => self.open_pane(split, None, None),
+        }
+    }
+
     fn cwd_answered(&mut self, pane_id: u32, cwd: Option<PathBuf>) -> Vec<Fx> {
+        if let Some((asked, split)) = self.awaiting_split.filter(|(asked, _)| *asked == pane_id) {
+            self.awaiting_split = None;
+            return self.open_pane(split, Some(asked), cwd);
+        }
         if self.awaiting_cwd.take() != Some(pane_id) {
             return Vec::new();
         }
@@ -439,6 +465,8 @@ impl View {
                 self.hint = result.err();
                 return self.refresh();
             }
+            // 開けたら、前の失敗のヒントは消す
+            (Cmd::Agentctl(Call::NewPane { .. }), result) => self.hint = result.err(),
             (_, Err(error)) => self.hint = Some(error),
             (_, Ok(_)) => {}
         }
@@ -485,6 +513,7 @@ impl Role<Cmd, Incoming, Outgoing> for View {
                 clean_path(&matched).map(|path| vec![Fx::Run(Cmd::Agentctl(Call::Open { path, cwd }))]).unwrap_or_default()
             }
             Event::Ext(Incoming::Cwd { pane_id, cwd }) => self.cwd_answered(pane_id, cwd),
+            Event::Ext(Incoming::NewPane(split)) => self.new_pane(split),
             Event::Ext(Incoming::Order(order)) => {
                 // 読めなかったときは、今の並べ方のまま
                 self.order = order.unwrap_or(self.order);

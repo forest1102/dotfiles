@@ -1,6 +1,7 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+use agentctl_types::Split;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use crate::core::commands::{self as usecases, Request};
@@ -45,6 +46,11 @@ pub enum Command {
     StatusCheck(PathArgs),
     /// Open PATH[:LINE[:COL]] in a Neovim running in a Zellij pane (started with `--listen`).
     Open(OpenArgs),
+    /// Open a terminal pane (a split of --pane) in the directory Claude is working in.
+    NewPane(NewPaneArgs),
+    /// Hook entry points that keep track of the directory Claude is working in (used by `run-claude`).
+    #[command(subcommand)]
+    PaneCwd(PaneCwdCommand),
     /// List the Claude panes running in Zellij.
     List,
     /// List known repositories.
@@ -67,6 +73,35 @@ pub enum Target {
     New,
     /// Branch off the current HEAD of `--cwd`.
     Child,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Direction {
+    Right,
+    Down,
+}
+
+#[derive(Debug, Args)]
+pub struct NewPaneArgs {
+    #[arg(long, value_enum)]
+    pub direction: Direction,
+    /// The terminal pane to split; its recorded directory is used (none: no record).
+    #[arg(long)]
+    pub pane: Option<u32>,
+    /// The Zellij session; defaults to `$ZELLIJ_SESSION_NAME`.
+    #[arg(long, allow_hyphen_values = true)]
+    pub session: Option<String>,
+    /// The directory to use when Claude's is unknown.
+    #[arg(long, allow_hyphen_values = true)]
+    pub fallback_cwd: Option<PathBuf>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PaneCwdCommand {
+    /// Record the `cwd` of the hook input (JSON on stdin) for this pane. Always exits 0.
+    Record,
+    /// Forget this pane's record. Always exits 0.
+    Forget,
 }
 
 #[derive(Debug, Args)]
@@ -103,6 +138,9 @@ pub struct WorkspaceArgs {
 pub struct RunClaudeArgs {
     #[arg(long, default_value = ".")]
     pub cwd: PathBuf,
+    /// Run claude as the terminal's foreground job and, when it ends, become `$AGENTCTL_SHELL` (the pane then is a plain shell).
+    #[arg(long)]
+    pub then_shell: bool,
     /// Arguments passed to claude.
     #[arg(last = true, allow_hyphen_values = true)]
     pub args: Vec<OsString>,
@@ -203,6 +241,15 @@ impl From<Target> for usecases::launch::Target {
     }
 }
 
+impl From<Direction> for Split {
+    fn from(direction: Direction) -> Self {
+        match direction {
+            Direction::Right => Self::Right,
+            Direction::Down => Self::Down,
+        }
+    }
+}
+
 impl From<Command> for Request {
     fn from(command: Command) -> Self {
         match command {
@@ -214,10 +261,22 @@ impl From<Command> for Request {
                 focus: a.focus,
             }),
             Command::Workspace(a) => Request::Workspace(usecases::workspace::Input { repo: a.repo, focus: a.focus }),
-            Command::RunClaude(a) => Request::RunClaude(usecases::run_claude::Input { cwd: a.cwd, args: a.args }),
+            Command::RunClaude(a) => Request::RunClaude(usecases::run_claude::Input { cwd: a.cwd, args: a.args, then_shell: a.then_shell }),
             Command::Remove(a) => Request::Remove(usecases::remove::Input { path: a.path, force: a.force, delete_branch: a.delete_branch }),
             Command::StatusCheck(a) => Request::StatusCheck(usecases::status_check::Input { path: a.path }),
             Command::Open(a) => Request::Open(usecases::open::Input { path: a.path, cwd: a.cwd }),
+            Command::NewPane(a) => Request::NewPane(usecases::new_pane::Input {
+                split: a.direction.into(),
+                pane: a.pane,
+                session: a.session,
+                fallback_cwd: a.fallback_cwd,
+            }),
+            Command::PaneCwd(command) => Request::PaneCwd(usecases::pane_cwd::Input {
+                action: match command {
+                    PaneCwdCommand::Record => usecases::pane_cwd::Action::Record,
+                    PaneCwdCommand::Forget => usecases::pane_cwd::Action::Forget,
+                },
+            }),
             Command::List => Request::List,
             Command::Projects => Request::Projects,
             Command::Config(a) => Request::Config(usecases::config::Input { cwd: a.cwd }),

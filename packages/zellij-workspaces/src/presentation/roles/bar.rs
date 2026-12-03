@@ -2,7 +2,10 @@ use anodized::spec;
 use unicode_width::UnicodeWidthStr;
 
 use zellij_plugin_kit::core::event::Keymap;
-use zellij_plugin_kit::presentation::text::{strip_ansi, truncate_width};
+use zellij_plugin_kit::presentation::palette::{
+    bg, fg, Rgb, BASE, CURRENT, FOAM, GOLD, IRIS, LOVE, MUTED, PANEL, PINE, ROSE, SUBTLE, TEXT,
+};
+use zellij_plugin_kit::presentation::text::{blank, paint, strip_ansi, sanitise, truncate_width, Seg, Style};
 use zellij_plugin_kit::presentation::Draw;
 
 use crate::core::roles::bar::Bar;
@@ -109,25 +112,10 @@ pub fn hints(keymap: &Keymap) -> String {
     }
 }
 
-/// rose-pine のパレット（zellij.nix のテーマと同じ値）
-type Rgb = (u8, u8, u8);
-const LOVE: Rgb = (235, 111, 146);
-const GOLD: Rgb = (246, 193, 119);
-const ROSE: Rgb = (235, 188, 186);
-const PINE: Rgb = (49, 116, 143);
-const FOAM: Rgb = (156, 207, 216);
-const IRIS: Rgb = (196, 167, 231);
-const MUTED: Rgb = (110, 106, 134);
-const TEXT: Rgb = (224, 222, 244);
-const BASE: Rgb = (25, 23, 36);
-
-fn fg((r, g, b): Rgb) -> String {
-    format!("\x1b[38;2;{r};{g};{b}m")
-}
-
-fn bg((r, g, b): Rgb) -> String {
-    format!("\x1b[48;2;{r};{g};{b}m")
-}
+/// 丸いラベルの左端（Nerd Font の left half circle）。前景色をラベルの色にして、バーの背景の上に出す。
+pub const CAP_LEFT: &str = "\u{e0b6}";
+/// 丸いラベルの右端（Nerd Font の right half circle）。
+pub const CAP_RIGHT: &str = "\u{e0b4}";
 
 fn mode_color(mode: &str) -> Rgb {
     match mode {
@@ -139,47 +127,79 @@ fn mode_color(mode: &str) -> Rgb {
     }
 }
 
-/// 狭いときはヒントを右から切り詰める。
+/// 丸いラベル。`color` の端の間に、`text_color` の `text`（前後の空白は呼び出し側で付ける）を `color` の背景で置く。
+/// 行の背景（`PANEL`）は、ラベルの前後で塗り直す。
+fn pill(color: Rgb, text_color: Rgb, text: &str, bold: bool) -> String {
+    let (on, off) = if bold { ("\x1b[1m", "\x1b[22m") } else { ("", "") };
+    format!("{}{CAP_LEFT}{}{}{on}{text}{off}{}{}{CAP_RIGHT}\x1b[39m", fg(color), bg(color), fg(text_color), bg(PANEL), fg(color))
+}
+
+/// ヒントの 1 つ（`ctrl+b prefix`、`v/- split` など）。キーを明るく、ラベルを控えめにする。見える文字は変えない。
+fn style_hint(item: &str) -> String {
+    match item.split_once(' ') {
+        Some((keys, label)) => format!("{}{keys} {}{label}", fg(TEXT), fg(SUBTLE)),
+        None => format!("{}{item}", fg(TEXT)),
+    }
+}
+
+/// `hints` を切り詰めたあとの文字を、キーとラベルと区切りで塗り分ける（グループは ` │ `、項目は 2 つの空白で区切る）。
+fn style_hints(text: &str) -> String {
+    let groups: Vec<String> = text.split(" │ ").map(|group| group.split("  ").map(style_hint).collect::<Vec<_>>().join("  ")).collect();
+    format!("{}\x1b[39m", groups.join(&format!("{} │ ", fg(MUTED))))
+}
+
+/// 狭いときはヒントを右から切り詰める。行全体を `PANEL` で塗り、ちょうど `cols` 桁にする。
+/// 左はモードの丸いラベル、右はセッション名の丸いラベルと外から受け取った文字。
 #[spec(
-    requires: cols >= mode_label(&keymap.mode).width() + 4 + if extra.is_empty() { 0 } else { extra.width() + 1 },
+    requires: cols >= mode_label(&keymap.mode).width() + 6 + if sanitise(extra).is_empty() { 0 } else { sanitise(extra).width() + 1 },
     ensures: |ref line| [
-        strip_ansi(line).width() <= cols,
-        extra.trim().is_empty() || strip_ansi(line).trim_end().ends_with(extra.trim()),
+        strip_ansi(line).width() == cols,
+        sanitise(extra).trim().is_empty() || strip_ansi(line).trim_end().ends_with(sanitise(extra).trim()),
     ],
 )]
 pub fn render(keymap: &Keymap, session: Option<&str>, extra: &str, cols: usize) -> String {
-    let left = format!(" {} ", mode_label(&keymap.mode));
+    let label = format!(" {} ", mode_label(&keymap.mode));
+    // バッジは `zellij pipe` で誰からでも届くので、ANSI や制御文字を取り除いてから測る
+    let extra = sanitise(extra);
     let extra = if extra.is_empty() { String::new() } else { format!(" {extra}") };
-    let left_w = left.width();
+    let session = session.map(sanitise);
+    let left_w = label.width() + 2;
     let extra_w = extra.width();
-    // 左と外から受け取った文字だけで幅を超えるときはセッション名を切る
-    let name = truncate_width(session.unwrap_or(""), cols.saturating_sub(left_w + 2 + extra_w));
-    let right_w = name.width() + extra_w;
+    // 左と外から受け取った文字だけで幅を超えるときはセッション名を切る（残りがなければ丸いラベルごと出さない）
+    let name = truncate_width(session.as_deref().unwrap_or(""), cols.saturating_sub(left_w + 1 + extra_w + 1 + 4));
+    let pill_w = if name.is_empty() { 0 } else { name.width() + 4 };
+    let right_w = pill_w + extra_w;
     let hint_text = truncate_width(&hints(keymap), cols.saturating_sub(left_w + 1 + right_w + 1));
     let gap = cols.saturating_sub(left_w + 1 + hint_text.width() + right_w + 1);
 
-    let mut out = format!("{}{}\x1b[1m{left}\x1b[0m ", bg(mode_color(&keymap.mode)), fg(BASE));
-    for (i, piece) in hint_text.split(" │ ").enumerate() {
-        if i > 0 {
-            out.push_str(&format!("{} │ ", fg(MUTED)));
-        }
-        out.push_str(&format!("{}{piece}", fg(TEXT)));
-    }
-    out.push_str("\x1b[0m");
+    let mut out = bg(PANEL);
+    out.push_str(&pill(mode_color(&keymap.mode), BASE, &label, true));
+    out.push(' ');
+    out.push_str(&style_hints(&hint_text));
     out.push_str(&" ".repeat(gap));
-    out.push_str(&format!("{}{name}\x1b[0m", fg(IRIS)));
+    if !name.is_empty() {
+        out.push_str(&pill(CURRENT, IRIS, &format!(" {name} "), false));
+    }
     if !extra.is_empty() {
-        out.push_str(&format!("{}{extra}\x1b[0m", fg(FOAM)));
+        out.push_str(&format!("{}{extra}\x1b[39m", fg(FOAM)));
     }
     out.push(' ');
+    out.push_str("\x1b[0m");
     out
 }
 
 impl Draw for Bar {
     fn draw(&self, rows: usize, cols: usize) -> Vec<String> {
-        let line = render(self.keymap(), self.session(), &self.extra(), cols);
-        // 2 行以上あるときは最下行に描く
-        let mut lines = vec![String::new(); rows.saturating_sub(1)];
+        let (keymap, extra) = (self.keymap(), sanitise(&self.extra()));
+        // `render` の `requires` より狭いときは、丸いラベルもヒントも出さず、モード名だけを切り詰めて出す（ペインの幅を超えて折り返さないように）
+        let needed = mode_label(&keymap.mode).width() + 6 + if extra.is_empty() { 0 } else { extra.width() + 1 };
+        let line = if cols >= needed {
+            render(keymap, self.session(), &extra, cols)
+        } else {
+            paint(&[Seg::new(mode_label(&keymap.mode), Style::BoldFg(mode_color(&keymap.mode)))], cols, Some(PANEL))
+        };
+        // 2 行以上あるときは最下行に描き、上の行もバーの色で塗る
+        let mut lines = vec![blank(cols, Some(PANEL)); rows.saturating_sub(1)];
         lines.push(line);
         lines
     }
@@ -188,7 +208,10 @@ impl Draw for Bar {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zellij_plugin_kit::core::event::Binding;
+    use crate::core::Incoming;
+    use zellij_plugin_kit::core::badges::Badges;
+    use zellij_plugin_kit::core::event::{Binding, Event};
+    use zellij_plugin_kit::core::role::Role;
 
     fn bind(key: &str, actions: &[&str]) -> Binding {
         Binding { key: key.into(), actions: actions.iter().map(|a| a.to_string()).collect() }
@@ -272,11 +295,92 @@ mod tests {
     #[test]
     fn a_wide_bar_has_the_mode_on_the_left_and_the_session_and_extra_on_the_right_and_a_narrow_one_cuts_the_hints() {
         let line = strip_ansi(&render(&prefix_keymap(), Some("g1"), "2● 1!", 160));
-        assert!(line.trim_start().starts_with("PREFIX") && line.trim_end().ends_with("g1 2● 1!"), "{line:?}");
+        assert!(
+            line.starts_with(&format!("{CAP_LEFT} PREFIX {CAP_RIGHT} ")) && line.trim_end().ends_with(&format!("g1 {CAP_RIGHT} 2● 1!")),
+            "{line:?}"
+        );
         assert_eq!(line.width(), 160);
         let narrow = strip_ansi(&render(&prefix_keymap(), Some("a-long-session-name"), "2●", 40));
         assert!(narrow.width() <= 40 && narrow.trim_end().ends_with("2●") && narrow.contains('…'), "{narrow:?}");
         let tiny = strip_ansi(&render(&prefix_keymap(), Some("日本語のセッション"), "", 24));
-        assert!(tiny.width() <= 24, "{tiny:?}");
+        assert_eq!(tiny.width(), 24, "{tiny:?}");
+    }
+
+    #[test]
+    fn the_whole_row_is_the_panel_colour_and_the_mode_and_session_are_pills() {
+        let normal = Keymap { mode: "Normal".into(), bindings: vec![bind("ctrl+b", &["SwitchToMode:Tmux"])] };
+        let line = render(&normal, Some("g1"), "2●", 120);
+        assert!(line.starts_with(&bg(PANEL)));
+        // 全部を戻す SGR は行末だけ。途中で背景が消えない
+        assert_eq!(line.matches("\x1b[0m").count(), 1);
+        assert!(line.ends_with("\x1b[0m"));
+        // モードのラベルは、モードの色の背景に base の太字
+        assert!(line.contains(&format!("{}{CAP_LEFT}{}{}\x1b[1m NORMAL \x1b[22m", fg(PINE), bg(PINE), fg(BASE))));
+        // セッション名のラベルは CURRENT の背景に iris の文字
+        assert!(line.contains(&format!("{}{CAP_LEFT}{}{} g1 ", fg(CURRENT), bg(CURRENT), fg(IRIS))));
+        // ヒントはキーが text、ラベルが subtle
+        assert!(line.contains(&format!("{}ctrl+b {}prefix", fg(TEXT), fg(SUBTLE))));
+        // 見える文字は、塗り分ける前の文字のまま
+        assert!(strip_ansi(&line).contains("ctrl+b prefix"));
+        let prefix = render(&prefix_keymap(), None, "", 160);
+        assert_eq!(strip_ansi(&prefix).trim_end().chars().filter(|c| *c == '│').count(), 2, "the separators of the three groups");
+        assert_eq!(strip_ansi(&prefix).matches(CAP_LEFT).count(), 1, "no session, no session pill");
+    }
+
+    #[test]
+    fn a_bar_narrower_than_the_minimum_never_exceeds_the_pane() {
+        let mut bar = Bar::default();
+        bar.handle(Event::Mode { session: Some("a-long-session-name".into()), keymap: prefix_keymap() });
+        bar.handle(Event::Ext(Incoming::Badges(Badges { source: "agents".into(), bar: "2● 1!".into(), ..Badges::default() })));
+        for cols in 0..=20 {
+            for rows in [1, 3] {
+                let drawn = bar.draw(rows, cols);
+                assert_eq!(drawn.len(), rows);
+                for line in &drawn {
+                    assert!(strip_ansi(line).width() <= cols, "{cols} cols: {line:?}");
+                }
+            }
+        }
+        // 日本語のセッション名や、ほかのモードでも
+        let mut other = Bar::default();
+        other.handle(Event::Mode { session: Some("日本語のセッション".into()), keymap: Keymap { mode: "Locked".into(), bindings: vec![] } });
+        for cols in 0..=20 {
+            assert!(other.draw(1, cols).iter().all(|line| strip_ansi(line).width() <= cols));
+        }
+    }
+
+    #[test]
+    fn a_session_name_or_a_badge_from_outside_cannot_break_the_width_or_the_background() {
+        let hostile = ["a\x1b[0mb", "x\ny", "\ttab\t", "日本語のバッジ", "\x1b]0;t\x07ok\x1b", ""];
+        for session in hostile {
+            for extra in hostile {
+                for cols in [30, 60, 120] {
+                    let line = render(&prefix_keymap(), Some(session), extra, cols);
+                    let plain = strip_ansi(&line);
+                    assert_eq!(plain.width(), cols, "{session:?} {extra:?} at {cols}: {line:?}");
+                    assert!(!plain.contains(|c: char| c.is_control()), "{plain:?}");
+                    assert_eq!(line.matches('\x1b').count(), line.matches("\x1b[").count(), "only our own escapes: {line:?}");
+                    assert_eq!(line.matches("\x1b[0m").count(), 1, "the background is not wiped: {line:?}");
+                    assert!(line.starts_with(&bg(PANEL)));
+                }
+            }
+        }
+        // Bar の描画（バッジは Incoming で届く）も、幅を超えない
+        let mut bar = Bar::default();
+        bar.handle(Event::Mode { session: Some("a\x1b[0mb\n".into()), keymap: prefix_keymap() });
+        bar.handle(Event::Ext(Incoming::Badges(Badges { source: "x".into(), bar: "1\x1b[0m\n2".into(), ..Badges::default() })));
+        for cols in 0..=80 {
+            assert!(bar.draw(1, cols).iter().all(|line| strip_ansi(line).width() <= cols && !strip_ansi(line).contains('\n')));
+        }
+    }
+
+    #[test]
+    fn every_row_of_a_taller_bar_is_painted_and_only_the_last_has_the_content() {
+        let bar = Bar::default();
+        let drawn = bar.draw(3, 40);
+        assert_eq!(drawn.len(), 3);
+        assert!(drawn.iter().all(|row| row.starts_with(&bg(PANEL)) && strip_ansi(row).width() == 40));
+        assert_eq!(strip_ansi(&drawn[0]).trim(), "");
+        assert_eq!(strip_ansi(&drawn[1]).trim(), "");
     }
 }

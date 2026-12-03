@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use zellij_plugin_kit::core::badges::{self, Badges};
 use zellij_plugin_kit::core::event::Event as Ev;
@@ -9,6 +10,7 @@ use zellij_plugin_kit::presentation::Draw;
 use zellij_tile::prelude::*;
 
 use crate::core::cmd::Cmd;
+use crate::core::model::{sessions_from, Fold, Group, LiveSession, SavedFolds, SessionTab};
 use crate::core::roles::{bar::Bar, daemon::Daemon, popup::Popup, view::View, Mode};
 use crate::core::{pipes, Incoming, Outgoing};
 
@@ -60,6 +62,7 @@ fn subscriptions(mode: Mode) -> Vec<EventType> {
             EventType::TabUpdate,
             EventType::PaneUpdate,
             EventType::ModeUpdate,
+            EventType::SessionUpdate,
             EventType::Timer,
             EventType::RunCommandResult,
             EventType::Key,
@@ -71,8 +74,88 @@ fn subscriptions(mode: Mode) -> Vec<EventType> {
     events
 }
 
+/// 開き具合の保存先。`/cache` は同じ plugin の全 view・全セッションで共有され、残る（`/data` は view ごとで消える）。
+const CACHE_DIR: &str = "/cache";
+const FOLDS_FILE: &str = "folds.json";
+
+/// 保存した開き具合を読む。ファイルがなくても、読めなくても `None`。
+fn read_saved_folds(dir: &Path) -> Option<SavedFolds> {
+    serde_json::from_str(&std::fs::read_to_string(dir.join(FOLDS_FILE)).ok()?).ok()
+}
+
+/// 一時ファイルに書いてから改名して、読む側が書きかけを見ないようにする。失敗は無視する。
+/// 一時ファイル名は `tag`（zellij の pid、client id、plugin id）ごとに分け、同時に書く view が互いの一時ファイルを壊さないようにする。
+/// plugin id はサーバー内で、client どうしで共有されるので、plugin id だけでは足りない。
+fn write_saved_folds(dir: &Path, json: &str, tag: &str) {
+    let tmp = dir.join(format!("{FOLDS_FILE}.tmp.{tag}"));
+    if std::fs::write(&tmp, json).is_ok() {
+        let _ = std::fs::rename(&tmp, dir.join(FOLDS_FILE));
+    }
+}
+
+/// 書き足すために読む。ファイルがなければ空の内容、あるのに読めなければ `None`（壊れた内容を空として上書きしない）。
+fn load_for_merge(dir: &Path) -> Option<SavedFolds> {
+    match std::fs::read_to_string(dir.join(FOLDS_FILE)) {
+        Ok(text) => serde_json::from_str(&text).ok(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(SavedFolds::default()),
+        Err(_) => None,
+    }
+}
+
+/// 保存済みの内容を読み直して、`change` で 1 件だけ変えて書く。ほかの view が書いた内容を、古い内容で上書きしない。
+/// 変わらなければ書かない。読めない内容のときも書かない。
+fn merge_into_file(dir: &Path, tag: &str, change: impl FnOnce(&mut SavedFolds) -> bool) {
+    let Some(mut saved) = load_for_merge(dir) else { return };
+    if change(&mut saved) {
+        write_saved_folds(dir, &serde_json::to_string(&saved).unwrap_or_default(), tag);
+    }
+}
+
+/// `name` を、今のグループだったことのあるものとして足す。
+fn mark_visited_in_file(dir: &Path, name: &str, tag: &str) {
+    merge_into_file(dir, tag, |saved| saved.mark_visited(name));
+}
+
+/// 自分の操作で `name` の開き具合を変えたことを足す。
+fn set_fold_in_file(dir: &Path, name: &str, fold: Fold, tag: &str) {
+    merge_into_file(dir, tag, |saved| saved.set_fold(name, fold));
+}
+
+/// 消えたセッションの名前を忘れる。
+fn forget_in_file(dir: &Path, names: &[String], tag: &str) {
+    merge_into_file(dir, tag, |saved| saved.forget(names));
+}
+
+/// 一時ファイル名に付ける印。plugin id はサーバー内の番号で client どうしで共有されるので、pid と client id も入れる。
+fn writer_tag() -> String {
+    let ids = get_plugin_ids();
+    format!("{}-{}-{}", ids.zellij_pid, ids.client_id, ids.plugin_id)
+}
+
+/// Zellij のセッションの一覧を、グループと他のセッションのタブにする。
+fn sessions_of(sessions: &[SessionInfo], resurrectable: &[(String, std::time::Duration)]) -> (Vec<crate::core::model::Group>, BTreeMap<String, Vec<SessionTab>>) {
+    let live: Vec<LiveSession> = sessions
+        .iter()
+        .map(|session| LiveSession {
+            name: session.name.clone(),
+            current: session.is_current_session,
+            tabs: session
+                .tabs
+                .iter()
+                .map(|tab| SessionTab { position: tab.position, tab_id: tab.tab_id as u64, name: tab.name.clone(), active: tab.active })
+                .collect(),
+        })
+        .collect();
+    let exited: Vec<String> = resurrectable.iter().map(|(name, _)| name.clone()).collect();
+    sessions_from(&live, &exited)
+}
+
 fn translate_own(event: &Event) -> Option<Ev<crate::core::cmd::Cmd, Incoming>> {
     match event {
+        Event::SessionUpdate(sessions, resurrectable) => {
+            let (groups, tabs) = sessions_of(sessions, resurrectable);
+            Some(Ev::Ext(Incoming::Sessions { groups, tabs }))
+        }
         Event::CwdChanged(PaneId::Terminal(pane_id), cwd, _) => Some(Ev::Ext(Incoming::Cwd { pane_id: *pane_id, cwd: cwd.clone() })),
         _ => None,
     }
@@ -82,6 +165,10 @@ fn translate_pipe_own(name: &str, payload: Option<&str>) -> Option<crate::core::
     match name {
         badges::PIPE => payload.and_then(|p| serde_json::from_str::<Badges>(p).ok()).map(|b| Ev::Ext(Incoming::Badges(b))),
         pipes::REPOS => payload.and_then(|p| serde_json::from_str(p).ok()).map(|repos| Ev::Ext(Incoming::Repos(repos))),
+        pipes::FOLDS => payload.and_then(|p| serde_json::from_str(p).ok()).map(|folds| Ev::Ext(Incoming::Folds(folds))),
+        pipes::SESSIONS => payload
+            .and_then(|p| serde_json::from_str::<(Vec<Group>, BTreeMap<String, Vec<SessionTab>>)>(p).ok())
+            .map(|(groups, tabs)| Ev::Ext(Incoming::SessionPush { groups, tabs })),
         name => translate_pipe(name, payload),
     }
 }
@@ -100,6 +187,28 @@ impl Plugin {
                     for id in to {
                         zellij_plugin_kit::infrastructure::send(id, pipes::REPOS, Some(json.clone()));
                     }
+                }
+                Some(Outgoing::PushFolds { to, json }) => {
+                    for id in to {
+                        zellij_plugin_kit::infrastructure::send(id, pipes::FOLDS, Some(json.clone()));
+                    }
+                }
+                Some(Outgoing::SetFold { name, fold }) => set_fold_in_file(Path::new(CACHE_DIR), &name, fold, &writer_tag()),
+                Some(Outgoing::MarkVisited { name }) => mark_visited_in_file(Path::new(CACHE_DIR), &name, &writer_tag()),
+                Some(Outgoing::ForgetFolds { names }) => forget_in_file(Path::new(CACHE_DIR), &names, &writer_tag()),
+                Some(Outgoing::PushSessions { to, json }) => {
+                    for id in to {
+                        zellij_plugin_kit::infrastructure::send(id, pipes::SESSIONS, Some(json.clone()));
+                    }
+                }
+                Some(Outgoing::RefreshSessions) => {
+                    follow_up.push(Ev::Ext(match get_session_list() {
+                        Ok(snapshot) => {
+                            let (groups, tabs) = sessions_of(&snapshot.live_sessions, &snapshot.resurrectable_sessions);
+                            Incoming::SessionScan { groups, tabs }
+                        }
+                        Err(_) => Incoming::SessionScanFailed,
+                    }));
                 }
                 Some(Outgoing::SwitchSessionWithLayout { name, cwd, layout }) => {
                     switch_session_with_layout(Some(&name), LayoutInfo::File(layout, LayoutMetadata::default()), cwd);
@@ -136,6 +245,12 @@ impl ZellijPlugin for Plugin {
             return;
         };
         role.layout_mut().own_id = Some(get_plugin_ids().plugin_id);
+        // 前の開き具合を、番号 0 の初期値として渡す。セッション内で配られる新しい内容があれば、そちらが勝つ
+        if mode == Mode::View {
+            if let Some(saved) = read_saved_folds(Path::new(CACHE_DIR)) {
+                self.dispatch(Ev::Ext(Incoming::SavedFolds(saved)));
+            }
+        }
         request_permission(&PERMISSIONS);
         subscribe(&subscriptions(mode));
     }
@@ -186,6 +301,17 @@ mod tests {
             Some(Ev::Ext(Incoming::Repos(BTreeMap::from([(3, "/r/a".into())]))))
         );
         assert_eq!(translate_pipe_own("keybind", Some("collapse")), Some(Ev::Sidebar(SidebarCmd::Collapse)));
+        let folds = crate::core::model::Folds { seq: 2, closed: std::collections::BTreeSet::from(["main".to_string()]), ..Default::default() };
+        let json = serde_json::to_string(&folds).unwrap();
+        assert_eq!(translate_pipe_own(pipes::FOLDS, Some(&json)), Some(Ev::Ext(Incoming::Folds(folds))));
+        assert_eq!(translate_pipe_own(pipes::FOLDS, Some("nonsense")), None);
+        let listing = (vec![Group { name: "a".into(), current: true, exited: false }], BTreeMap::new());
+        let json = serde_json::to_string(&listing).unwrap();
+        assert_eq!(
+            translate_pipe_own(pipes::SESSIONS, Some(&json)),
+            Some(Ev::Ext(Incoming::SessionPush { groups: listing.0, tabs: listing.1 }))
+        );
+        assert_eq!(translate_pipe_own(pipes::SESSIONS, Some("nonsense")), None);
     }
 
     #[test]
@@ -193,5 +319,73 @@ mod tests {
         let changed = Event::CwdChanged(PaneId::Terminal(4), "/w/a".into(), vec![]);
         assert_eq!(translate_own(&changed), Some(Ev::Ext(Incoming::Cwd { pane_id: 4, cwd: "/w/a".into() })));
         assert_eq!(translate_own(&Event::CwdChanged(PaneId::Plugin(4), "/w/a".into(), vec![])), None);
+    }
+
+    #[test]
+    fn a_session_update_becomes_the_groups_and_the_tabs_of_the_other_live_sessions() {
+        let tab = |position, tab_id, name: &str, active| TabInfo { position, tab_id, name: name.into(), active, ..Default::default() };
+        let session = |name: &str, current, secs, tabs| SessionInfo {
+            name: name.into(),
+            is_current_session: current,
+            creation_time: std::time::Duration::from_secs(secs),
+            tabs,
+            ..Default::default()
+        };
+        let update = Event::SessionUpdate(
+            vec![session("b", false, 9, vec![tab(0, 4, "x", true)]), session("a", true, 3, vec![tab(0, 1, "t", true)])],
+            vec![("old".into(), std::time::Duration::from_secs(1)), ("b".into(), std::time::Duration::from_secs(1))],
+        );
+        let Some(Ev::Ext(Incoming::Sessions { groups, tabs })) = translate_own(&update) else { panic!("not translated") };
+        let marks: Vec<_> = groups.iter().map(|g| (g.name.as_str(), g.current, g.exited)).collect();
+        assert_eq!(marks, [("a", true, false), ("b", false, false), ("old", false, true)]);
+        assert_eq!(tabs.keys().collect::<Vec<_>>(), ["b"]);
+        assert_eq!(tabs["b"], [SessionTab { position: 0, tab_id: 4, name: "x".into(), active: true }]);
+    }
+
+    #[test]
+    fn the_saved_folds_are_written_whole_read_back_and_a_missing_or_broken_file_is_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(read_saved_folds(dir.path()), None, "no file yet");
+        let saved = SavedFolds { open: ["a".to_string()].into(), closed: ["b".to_string()].into(), visited: ["c".to_string()].into() };
+        write_saved_folds(dir.path(), &serde_json::to_string(&saved).unwrap(), "7");
+        assert_eq!(read_saved_folds(dir.path()), Some(saved));
+        assert!(!dir.path().join("folds.json.tmp.7").exists(), "the temporary file is renamed away");
+        write_saved_folds(dir.path(), "nonsense", "7");
+        assert_eq!(read_saved_folds(dir.path()), None, "a broken file is ignored");
+        write_saved_folds(&dir.path().join("missing"), "{}", "7");
+    }
+
+    #[test]
+    fn marking_a_group_visited_and_forgetting_names_merge_into_what_is_in_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        mark_visited_in_file(dir.path(), "a", "1");
+        assert_eq!(read_saved_folds(dir.path()), Some(SavedFolds { visited: ["a".to_string()].into(), ..Default::default() }));
+        // 別の view が書いた内容に、足すだけ
+        let other = SavedFolds { open: ["x".to_string()].into(), closed: ["a".to_string(), "y".to_string()].into(), visited: ["a".to_string()].into() };
+        write_saved_folds(dir.path(), &serde_json::to_string(&other).unwrap(), "2");
+        mark_visited_in_file(dir.path(), "b", "1");
+        assert_eq!(read_saved_folds(dir.path()), Some(SavedFolds { visited: ["a".to_string(), "b".to_string()].into(), ..other.clone() }));
+        forget_in_file(dir.path(), &["a".to_string(), "x".to_string()], "1");
+        let kept = read_saved_folds(dir.path()).unwrap();
+        assert_eq!((kept.open.len(), kept.closed.iter().map(String::as_str).collect::<Vec<_>>(), kept.visited.iter().map(String::as_str).collect::<Vec<_>>()), (0, vec!["y"], vec!["b"]));
+    }
+
+    #[test]
+    fn a_fold_is_merged_into_the_file_and_a_file_that_cannot_be_read_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        set_fold_in_file(dir.path(), "a", Fold::Closed, "t");
+        assert_eq!(read_saved_folds(dir.path()), Some(SavedFolds { closed: ["a".to_string()].into(), ..Default::default() }));
+        set_fold_in_file(dir.path(), "b", Fold::Open, "t");
+        set_fold_in_file(dir.path(), "a", Fold::Open, "t");
+        assert_eq!(read_saved_folds(dir.path()), Some(SavedFolds { open: ["a".to_string(), "b".to_string()].into(), ..Default::default() }));
+        set_fold_in_file(dir.path(), "a", Fold::Default, "t");
+        assert_eq!(read_saved_folds(dir.path()).unwrap().open.len(), 1, "Default leaves both sets");
+
+        // 壊れた内容は空として読んで上書きしない
+        std::fs::write(dir.path().join(FOLDS_FILE), "nonsense").unwrap();
+        set_fold_in_file(dir.path(), "a", Fold::Closed, "t");
+        mark_visited_in_file(dir.path(), "c", "t");
+        forget_in_file(dir.path(), &["a".to_string()], "t");
+        assert_eq!(std::fs::read_to_string(dir.path().join(FOLDS_FILE)).unwrap(), "nonsense");
     }
 }

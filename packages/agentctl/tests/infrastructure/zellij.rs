@@ -232,3 +232,95 @@ fn a_group_can_be_created_listed_and_removed_with_the_workspace_layout() {
     let after = zellij.agentctl_json(&["group", "list"]);
     assert!(after.as_array().unwrap().iter().all(|group| group["name"] != name.as_str()));
 }
+
+#[test]
+fn a_new_pane_is_opened_in_the_given_session_with_the_direction_and_the_directory_as_single_words() {
+    use agentctl_types::Split;
+    let world = RealWorld::new();
+    let seen = world.root.join("seen");
+    let body = format!("for a in \"$@\"; do printf '%s\\n' \"$a\" >> '{}'; done", seen.display());
+    let zellij = RealZellij { bin: world.script("zellij", &body).into() };
+
+    zellij.new_pane(Some("-odd"), Split::Down, Some(&world.root)).unwrap();
+    zellij.new_pane(None, Split::Right, None).unwrap();
+
+    let args = std::fs::read_to_string(&seen).unwrap();
+    let args: Vec<&str> = args.lines().collect();
+    let cwd = format!("--cwd={}", world.root.display());
+    assert_eq!(args[..6], ["--session=-odd", "action", "new-pane", "--direction", "down", cwd.as_str()]);
+    assert_eq!(args[6..], ["action", "new-pane", "--direction", "right"]);
+}
+
+#[test]
+fn a_directory_that_is_not_utf8_reaches_zellij_byte_for_byte() {
+    use agentctl_types::Split;
+    use std::os::unix::ffi::OsStrExt;
+    let world = RealWorld::new();
+    let seen = world.root.join("seen");
+    let body = format!("for a in \"$@\"; do printf '%s\\n' \"$a\" >> '{}'; done", seen.display());
+    let zellij = RealZellij { bin: world.script("zellij", &body).into() };
+    let dir = world.root.join(std::ffi::OsStr::from_bytes(b"d\xff\xfe"));
+
+    zellij.new_pane(Some("main"), Split::Right, Some(&dir)).unwrap();
+
+    let bytes = std::fs::read(&seen).unwrap();
+    let expected = [b"--cwd=".as_slice(), dir.as_os_str().as_bytes(), b"\n"].concat();
+    assert!(bytes.windows(expected.len()).any(|window| window == expected), "{:?}", String::from_utf8_lossy(&bytes));
+}
+
+/// 新しいセッションのサーバーは、作った側の環境を引き継ぐ。目印が漏れると、そのセッションの Claude に hooks が付かなくなる。
+/// 目印は、テストプロセスではなく agentctl の子プロセスの環境にだけ入れる。
+#[test]
+fn a_session_created_from_a_marked_claude_does_not_inherit_the_mark() {
+    let world = RealWorld::new();
+    let seen = world.root.join("seen");
+    // `RealWorld::binary` は `<root>/zellij` を書き直すので、別の名前にする
+    let body = format!(
+        "case \"$1\" in attach) printf '%s' \"${{AGENTCTL_PANE_CWD_HOOKED-UNSET}}\" > '{0}';; list-sessions) if [ -f '{0}' ]; then echo 'g [Created 1s ago]'; else echo 'No active zellij sessions found.' >&2; exit 1; fi;; esac",
+        seen.display()
+    );
+    let fake = world.script("fake-zellij", &body);
+
+    let output = world
+        .binary(&["group", "new", "g", "--cwd", world.root.to_str().unwrap(), "--json"])
+        .env("AGENTCTL_ZELLIJ_BIN", &fake)
+        .env("AGENTCTL_PANE_CWD_HOOKED", "main/3")
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+    assert_eq!(std::fs::read_to_string(&seen).unwrap(), "UNSET");
+}
+
+#[test]
+fn the_resurrect_command_is_set_for_the_pane_in_the_session_with_the_directory_as_single_words() {
+    let world = RealWorld::new();
+    let seen = world.root.join("seen");
+    let body = format!("for a in \"$@\"; do printf '%s\\n' \"$a\" >> '{}'; done", seen.display());
+    let zellij = RealZellij { bin: world.script("zellij", &body).into() };
+
+    zellij.set_resurrect_command(Some("-odd"), 3, &world.root, "zsh").unwrap();
+    zellij.set_resurrect_command(None, 4, std::path::Path::new("/-x y"), "zsh").unwrap();
+
+    let args = std::fs::read_to_string(&seen).unwrap();
+    let args: Vec<&str> = args.lines().collect();
+    let cwd = format!("--cwd={}", world.root.display());
+    assert_eq!(args[..7], ["--session=-odd", "action", "set-resurrect-command", "--pane-id", "terminal_3", cwd.as_str(), "--"]);
+    assert_eq!(args[7..], ["zsh", "action", "set-resurrect-command", "--pane-id", "terminal_4", "--cwd=/-x y", "--", "zsh"]);
+}
+
+#[test]
+fn the_resurrect_command_of_a_pane_is_cleared_with_the_pane_id_in_the_session() {
+    let world = RealWorld::new();
+    let seen = world.root.join("seen");
+    let body = format!("for a in \"$@\"; do printf '%s\\n' \"$a\" >> '{}'; done", seen.display());
+    let zellij = RealZellij { bin: world.script("zellij", &body).into() };
+
+    zellij.clear_resurrect_command(Some("main"), 3).unwrap();
+    zellij.clear_resurrect_command(None, 4).unwrap();
+
+    let args = std::fs::read_to_string(&seen).unwrap();
+    let args: Vec<&str> = args.lines().collect();
+    assert_eq!(args[..5], ["--session=main", "action", "set-resurrect-command", "--pane-id", "terminal_3"]);
+    assert_eq!(args[5..], ["--clear", "action", "set-resurrect-command", "--pane-id", "terminal_4", "--clear"]);
+}

@@ -1,31 +1,44 @@
 //! workspaces の view（タブの木）の状態機械を、ランダムな操作の列で確かめる。
 //!
-//! 操作: タブの切り替え、他のセッションの行のクリック（展開・折りたたみ）、他のセッションのタブの到着、タイマー、
+//! 操作: タブの切り替え、他のセッションの行のクリック（展開・折りたたみ）、今のセッションの畳み（矢印のクリック）、
+//! 今のセッションの名前のクリック（タブの追加）、走査による他のセッションのタブの変化、タイマー、
 //! メニューからのタブの名前の変更と閉じる操作。view はタブの名前や並びを自分では変えないので、
 //! 名前の変更・閉じる操作・フォーカスの移動は、Zellij が返すはずの `TabUpdate`（`Event::Tabs`）を返して反映する。
-//! 参照モデル: タブ（id と名前、並び順＝位置）、アクティブなタブ、最近使った順（切り替えの履歴）、他のセッションの展開と読み込み済みのタブを、
+//! 参照モデル: タブ（id と名前、並び順＝位置）、アクティブなタブ、最近使った順（切り替えの履歴）、今のセッションを畳んでいるか、他のセッションの展開とそのタブを、
 //! 実装を呼ばずに別に持つ。view のペインはタブ 1 にあり、タブ 1 は閉じない（サイドバー自身が消えるため）。
-//! 不変条件: 画面は今のセッションのタブを位置の順に 1 回ずつ出し、◆ はアクティブなタブだけ／展開した他のセッションのタブだけがその下に出る／
+//! 走査が生きている group を 1 回見失っても、描く木から生きている group が消えない（`Miss`）／確かめの走査のタイマーは、待っているものがなければ 1 つだけ予約する。
+//! 不変条件: 画面は今のセッションのタブを位置の順に 1 回ずつ出し（畳んでいる間は 0 件）、◆ はアクティブなタブだけ／展開した他のセッションのタブだけがその下に出る／
+//! 今のタブの帯は 1 行以下で、左端の棒と同じ行（色で見る）／最下行は `+ New`／名前のクリックは今のセッションに新しいタブを足し（畳んでいれば開く）、矢印のクリックは何も実行せず開閉だけする／
 //! アクティブなタブを閉じるときは最近使ったタブ（なければ左隣、なければ先頭）へ先に移る／閉じるのがアクティブでなければ移らない／
-//! 自分のタブがアクティブになったとき、タイマーのとき（アクティブなときだけ）にセッションと、展開した他のセッションのタブを取り直す。
+//! コマンドは走らせない。セッションの走査（`RefreshSessions`）を頼むのは、自分のタブが前に出たときと、タイマー（アクティブなときだけ。追加のタイマーが先に鳴ったときは、アクティブでなくても）。
+//! 周期のタイマーは、追加のタイマーが待っていないときに鳴ったときだけ、鳴らし直す（鎖は 1 本）。
+//! 開き具合を変える操作は、そのたびに変えた分を保存する（`SetFold`）。
 
-use crate::common::running;
+use crate::common::{running, screen, sessions};
 use proptest::prelude::*;
 use proptest_state_machine::{prop_state_machine, ReferenceStateMachine, StateMachineTest};
-use zellij_plugin_kit::core::event::Event;
+use zellij_plugin_kit::core::event::{Event, Mouse};
 use zellij_plugin_kit::core::layout::TabRef;
 use zellij_plugin_kit::core::role::Role;
 use zellij_plugin_kit::presentation::Draw;
-use zellij_plugin_kit::testing::{choose, left_click, opened_menu, right_click, screen};
-use zellij_workspaces::core::cmd::Cmd;
+use zellij_plugin_kit::testing::{choose, left_click, opened_menu, right_click};
 use zellij_workspaces::core::roles::view::View;
-use zellij_workspaces::core::Fx;
+use std::collections::BTreeMap;
+use zellij_workspaces::core::model::{Group, SessionTab};
+use zellij_workspaces::core::roles::REFRESH_SECS;
+use zellij_workspaces::core::{Fx, Incoming, Outgoing};
 
 #[derive(Debug, Clone)]
 enum Step {
     Switch(u64),
     ClickOther,
-    OtherTabsArrive,
+    FoldCurrent,
+    AddTab,
+    OtherTabsChange(usize),
+    /// 走査が、生きている `other` を、ないか終わったものとして報告する（書き込み中のメタデータを読んだとき）。
+    Miss(bool),
+    /// 他の view が配った、確かめ済みの一覧（今と同じ内容）。
+    Push,
     Timer,
     Rename(u64),
     Close(u64),
@@ -38,17 +51,30 @@ struct Model {
     active: u64,
     mru: Vec<u64>,
     expanded: bool,
-    other_loaded: bool,
+    current_folded: bool,
+    /// 他のセッションにあるタブの数（名前は `OTHER_TABS` の先頭から）。
+    other_count: usize,
+    /// 直前の自分の走査が `other` を見失った（残してある）。続けて見失うと、消えたと認める。
+    suspect: bool,
+    /// 予約してある追加のタイマーの数（確かめの走査）。
+    extra: usize,
     clicks: u64,
 }
 
 #[derive(Debug, Default, PartialEq)]
 struct Expect {
-    sessions: bool,
-    other_tabs: bool,
+    /// 開き具合を変える操作か（変えたら保存する）。
+    folds_saved: bool,
     rename: Option<(u64, String)>,
     close: Option<u64>,
     focus_position: Option<usize>,
+    new_tab: bool,
+    /// セッションを走査し直すか（タイマーのとき、自分のタブが前に出たとき）。
+    refresh: bool,
+    /// 確かめの走査のタイマーを新しく予約するか。
+    confirm_timer: bool,
+    /// 周期のタイマー（`REFRESH_SECS`）を鳴らし直すか。
+    rearm: bool,
 }
 
 /// 自分（タブ 1）がアクティブになったか。
@@ -56,12 +82,9 @@ fn became_visible(before: u64, after: u64) -> bool {
     after == 1 && before != 1
 }
 
-impl Model {
-    fn fetch(&self, expect: &mut Expect) {
-        expect.sessions = true;
-        expect.other_tabs = self.expanded;
-    }
+const OTHER_TABS: [&str; 3] = ["remote", "extra", "more"];
 
+impl Model {
     fn visit(&mut self, id: u64) {
         self.mru.retain(|other| *other != id);
         self.mru.insert(0, id);
@@ -92,20 +115,40 @@ impl Model {
             Step::Switch(id) => {
                 let before = self.active;
                 self.visit(*id);
-                if became_visible(before, *id) {
-                    self.fetch(&mut expect);
-                }
+                expect.refresh = became_visible(before, *id);
             }
             Step::ClickOther => {
                 self.clicks += 1;
                 self.expanded = !self.expanded;
-                expect.other_tabs = self.expanded;
+                expect.folds_saved = true;
             }
-            Step::OtherTabsArrive => self.other_loaded = true,
+            Step::FoldCurrent => {
+                self.clicks += 1;
+                self.current_folded = !self.current_folded;
+                expect.folds_saved = true;
+            }
+            Step::AddTab => {
+                self.clicks += 1;
+                expect.folds_saved = self.current_folded;
+                self.current_folded = false;
+                expect.new_tab = true;
+            }
+            Step::OtherTabsChange(count) => {
+                self.other_count = *count;
+                self.suspect = false;
+            }
+            // 1 回の走査では、生きている group を木から消さない。待っているタイマーがなければ、確かめの走査を 1 つ予約する
+            Step::Miss(_) => {
+                self.suspect = true;
+                expect.confirm_timer = self.extra == 0;
+                self.extra = 1;
+            }
+            Step::Push => self.suspect = false,
+            // 追加のタイマーが先に鳴ったら、それを使う（アクティブでなくても走査する）
             Step::Timer => {
-                if self.active == 1 {
-                    self.fetch(&mut expect);
-                }
+                expect.refresh = self.extra > 0 || self.active == 1;
+                expect.rearm = self.extra == 0;
+                self.extra = self.extra.saturating_sub(1);
             }
             Step::Rename(id) => {
                 let name = format!("renamed{id}");
@@ -122,9 +165,7 @@ impl Model {
                     self.mru.retain(|t| t != id);
                     let before = self.active;
                     self.visit(next);
-                    if became_visible(before, next) {
-                        self.fetch(&mut expect);
-                    }
+                    expect.refresh = became_visible(before, next);
                 } else {
                     self.tabs.retain(|(t, _)| t != id);
                     self.mru.retain(|t| t != id);
@@ -147,7 +188,11 @@ impl ReferenceStateMachine for Model {
                 active,
                 mru: vec![active],
                 expanded: false,
-                other_loaded: false,
+                current_folded: false,
+                // `running` が最初に渡す、`remote` が 1 つ
+                other_count: 1,
+                suspect: false,
+                extra: 0,
                 clicks: 0,
             })
             .boxed()
@@ -159,7 +204,11 @@ impl ReferenceStateMachine for Model {
         let mut choices: Vec<(u32, BoxedStrategy<Step>)> = vec![
             (4, prop::sample::select(ids.clone()).prop_map(Step::Switch).boxed()),
             (2, Just(Step::ClickOther).boxed()),
-            (1, Just(Step::OtherTabsArrive).boxed()),
+            (2, Just(Step::FoldCurrent).boxed()),
+            (1, Just(Step::AddTab).boxed()),
+            (2, (0..=3usize).prop_map(Step::OtherTabsChange).boxed()),
+            (2, any::<bool>().prop_map(Step::Miss).boxed()),
+            (1, Just(Step::Push).boxed()),
             (2, Just(Step::Timer).boxed()),
             (2, prop::sample::select(ids).prop_map(Step::Rename).boxed()),
         ];
@@ -177,8 +226,12 @@ impl ReferenceStateMachine for Model {
     fn preconditions(state: &Model, step: &Step) -> bool {
         let exists = |id: &u64| state.tabs.iter().any(|(t, _)| t == id);
         match step {
-            Step::Switch(id) | Step::Rename(id) => exists(id),
-            Step::Close(id) => *id != 1 && exists(id) && state.tabs.len() > 1,
+            // 畳んでいる間は、タブの行がないのでメニューを開けない
+            // 続けて 2 回見失うと消えたと認めるので、その前に生きている走査（か、配られた一覧）を挟む
+            Step::Miss(_) => !state.suspect,
+            Step::Rename(id) => exists(id) && !state.current_folded,
+            Step::Switch(id) => exists(id),
+            Step::Close(id) => *id != 1 && exists(id) && state.tabs.len() > 1 && !state.current_folded,
             _ => true,
         }
     }
@@ -206,13 +259,8 @@ fn zellij_tabs(model: &Model) -> Vec<TabRef> {
         .collect()
 }
 
-fn has(effects: &[Fx], wanted: &Cmd) -> bool {
-    effects.contains(&Fx::Run(wanted.clone()))
-}
-
-fn other_tabs_cmd() -> Cmd {
-    Cmd::SessionTabs { session: "other".into() }
-}
+/// 名前の領域（矢印の 2 桁より右）の列。
+const NAME_COL: usize = 3;
 
 /// 名前の行でメニューを開き、項目を選ぶ。
 fn pick(view: &mut View, tab: &str, label: &str, input: Option<&str>) -> Vec<Fx> {
@@ -244,9 +292,33 @@ impl StateMachineTest for Sut {
                 let line = screen(view, 20, 32).line_of("other");
                 view.handle(left_click(line, click_at))
             }
-            Step::OtherTabsArrive => {
-                let json = r#"[{"position":0,"tab_id":9,"name":"remote","active":true}]"#;
-                view.handle(Event::CmdDone { cmd: other_tabs_cmd(), result: Ok(json.into()) })
+            Step::FoldCurrent => {
+                let line = screen(view, 20, 32).line_of("main");
+                view.handle(left_click(line, click_at))
+            }
+            Step::AddTab => {
+                let line = screen(view, 20, 32).line_of("main");
+                view.handle(Event::Mouse(Mouse::LeftClick { line, col: NAME_COL, at_ms: click_at }))
+            }
+            Step::OtherTabsChange(count) => {
+                let tabs: Vec<(u64, &str)> = OTHER_TABS.iter().take(*count).enumerate().map(|(i, name)| (9 + i as u64, *name)).collect();
+                view.handle(sessions(&[("main", true, false), ("other", false, false)], &[("other", &tabs)]))
+            }
+            Step::Miss(exited) => {
+                let other: &[(&str, bool, bool)] = if *exited { &[("other", false, true)] } else { &[] };
+                let mut groups = vec![("main", true, false)];
+                groups.extend_from_slice(other);
+                view.handle(sessions(&groups, &[]))
+            }
+            Step::Push => {
+                let names: Vec<String> = OTHER_TABS.iter().take(sut.model.other_count).map(|n| n.to_string()).collect();
+                let tabs = names
+                    .iter()
+                    .enumerate()
+                    .map(|(i, name)| SessionTab { position: i, tab_id: 9 + i as u64, name: name.clone(), active: i == 0 })
+                    .collect();
+                let groups = vec![Group { name: "main".into(), current: true, exited: false }, Group { name: "other".into(), current: false, exited: false }];
+                view.handle(Event::Ext(Incoming::SessionPush { groups, tabs: BTreeMap::from([("other".to_string(), tabs)]) }))
             }
             Step::Timer => view.handle(Event::Timer),
             Step::Rename(id) => {
@@ -263,8 +335,15 @@ impl StateMachineTest for Sut {
                 effects
             }
         };
-        assert_eq!(has(&effects, &Cmd::ListSessions), expect.sessions, "asking for the sessions after {step:?}");
-        assert_eq!(has(&effects, &other_tabs_cmd()), expect.other_tabs, "asking for the tabs of the other session after {step:?}");
+        assert!(!effects.iter().any(|fx| matches!(fx, Fx::Run(_))), "the view runs no command after {step:?}: {effects:?}");
+        let refreshes = effects.iter().filter(|fx| matches!(fx, Fx::Ext(Outgoing::RefreshSessions))).count();
+        assert_eq!(refreshes, usize::from(expect.refresh), "scanning the sessions after {step:?}");
+        let confirms = effects.iter().filter(|fx| **fx == Fx::SetTimeout(1.5)).count();
+        assert_eq!(confirms, usize::from(expect.confirm_timer), "scheduling the confirming scan after {step:?}");
+        let rearms = effects.iter().filter(|fx| **fx == Fx::SetTimeout(REFRESH_SECS)).count();
+        assert_eq!(rearms, usize::from(expect.rearm), "re-arming the periodic timer after {step:?}");
+        let saves = effects.iter().filter(|fx| matches!(fx, Fx::Ext(Outgoing::SetFold { .. }))).count();
+        assert_eq!(saves, usize::from(expect.folds_saved), "saving the folds after {step:?}");
         let renamed = effects.iter().find_map(|fx| match fx {
             Fx::RenameTab { tab_id, name } => Some((*tab_id, name.clone())),
             _ => None,
@@ -281,6 +360,11 @@ impl StateMachineTest for Sut {
         });
         // 閉じる操作の前の並びでの位置。閉じるのがアクティブでないときは移らない
         assert_eq!(focus, expect.focus_position, "moving before closing after {step:?}");
+        let added = effects.contains(&Fx::NewTab { cwd: None });
+        assert_eq!(added, expect.new_tab, "adding a tab after {step:?}");
+        if matches!(step, Step::FoldCurrent | Step::ClickOther) {
+            assert!(!effects.iter().any(|fx| matches!(fx, Fx::NewTab { .. } | Fx::Run(_))), "an arrow click only folds");
+        }
 
         let dirty = view.take_dirty();
         let shown = screen(view, 20, 32);
@@ -288,7 +372,16 @@ impl StateMachineTest for Sut {
         let drawn = drawn(view);
         assert!(dirty || drawn == sut.last_screen, "the screen changed after {step:?} but the view did not ask to be redrawn");
         sut.last_screen = drawn;
-        let here = shown.line_of("▼ main");
+        // 今のタブの帯と棒は、色を含む描画で見る（`screen()` は棒も foam のアイコンも `◆` にするので、帯が増えても文字では分からない）
+        {
+            use zellij_plugin_kit::presentation::palette::{bg, CURRENT, SELECTED};
+            let bars: Vec<usize> = shown.raw.iter().enumerate().filter(|(_, row)| row.contains('\u{258c}')).map(|(i, _)| i).collect();
+            let banded: Vec<usize> = shown.raw.iter().enumerate().filter(|(_, row)| row.starts_with(&bg(CURRENT))).map(|(i, _)| i).collect();
+            assert_eq!(bars.len(), usize::from(!sut.model.current_folded), "one accent bar for the tab the user is on, none while folded");
+            assert!(banded.iter().all(|row| bars.contains(row)), "a banded row is the one with the bar: {banded:?} {bars:?}");
+            assert!(bars.iter().all(|row| shown.raw[*row].starts_with(&bg(CURRENT)) || shown.raw[*row].starts_with(&bg(SELECTED))));
+        }
+        let here = shown.line_of("main");
         let other_row = shown.lines.iter().position(|l| l.contains("other")).expect("the other session is listed");
         let names = |from: usize, to: usize| -> Vec<(bool, String)> {
             shown.lines[from..to]
@@ -304,12 +397,18 @@ impl StateMachineTest for Sut {
         } else {
             (names(here, shown.lines.len()), names(other_row, here))
         };
-        let wanted: Vec<(bool, String)> = sut.model.tabs.iter().map(|(id, n)| (*id == sut.model.active, n.clone())).collect();
+        let wanted: Vec<(bool, String)> = if sut.model.current_folded {
+            Vec::new()
+        } else {
+            sut.model.tabs.iter().map(|(id, n)| (*id == sut.model.active, n.clone())).collect()
+        };
         assert_eq!(mine, wanted, "the tabs of this session in their order, only the active one marked");
         let wanted_other: Vec<(bool, String)> =
-            if sut.model.expanded && sut.model.other_loaded { vec![(true, "remote".into())] } else { vec![] };
+            if sut.model.expanded { OTHER_TABS.iter().take(sut.model.other_count).enumerate().map(|(i, n)| (i == 0, n.to_string())).collect() } else { vec![] };
         assert_eq!(theirs, wanted_other);
         assert_eq!(shown.lines[other_row].contains('▼'), sut.model.expanded);
+        assert_eq!(shown.lines[here].contains('▼'), !sut.model.current_folded);
+        assert_eq!(shown.lines.last().map(String::as_str), Some("+ New"), "`+ New` is on the last row");
         sut
     }
 }

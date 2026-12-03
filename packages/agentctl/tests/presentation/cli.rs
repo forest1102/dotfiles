@@ -43,6 +43,10 @@ fn read_call(argv: &[String]) -> Result<Call, String> {
             require(json && a.target == Target::Child && a.base.is_none() && !a.focus, "--json, --target child, no base, no focus")?;
             Call::Launch { cwd: a.cwd, branch: a.branch }
         }
+        Command::NewPane(a) => {
+            require(json, "--json")?;
+            Call::NewPane { split: a.direction.into(), pane_id: a.pane, session: a.session, fallback_cwd: a.fallback_cwd }
+        }
         other => return Err(format!("{other:?} is not something agentctl-agents asks for")),
     })
 }

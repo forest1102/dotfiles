@@ -14,7 +14,10 @@ fn it_opens_a_tab_named_after_the_directory_running_claude_in_it() {
     assert_eq!(tabs.len(), 1);
     assert_eq!((tabs[0].name.as_str(), &tabs[0].cwd, tabs[0].focus), ("my proj", &repo.path, false));
     // Neovim は付けない（worktree のタブだけが持つ）
-    assert_eq!(tabs[0].layout.commands(), [vec!["agentctl".to_string(), "run-claude".into(), "--cwd".into(), p(&repo.path).into()]]);
+    // Claude は agentctl が端末の前面のジョブとして動かし、終わればそのペインは普通のシェルになる。シェルは、そのディレクトリで始まる
+    assert_eq!(tabs[0].layout.commands(), [vec!["agentctl", "run-claude", "--cwd", p(&repo.path), "--then-shell"]]);
+    assert_eq!(tabs[0].layout.pane_property("agentctl", "cwd").as_deref(), Some(p(&repo.path)));
+    assert_eq!(tabs[0].layout.pane_property("agentctl", "close_on_exit").as_deref(), Some("true"), "leaving the shell closes the pane");
     assert_eq!(tabs[0].layout.plugins(), sidebar_frame());
 }
 
@@ -25,8 +28,9 @@ fn it_passes_a_directory_name_to_claude_intact_whatever_characters_it_has() {
     for name in ["quote\"d", "back\\slash", "tab\there", "line\nbreak", "日本語 ✻", "brace{}", "sp ace", "$(x)"] {
         let dir = world.plain_dir(name);
         world.run(&["workspace", "--repo", p(&dir)]).json();
-        let commands = world.zellij.tabs().last().unwrap().layout.commands();
-        assert_eq!(commands[0][3], p(&dir), "{name:?}");
+        let layout = world.zellij.tabs().last().unwrap().layout.clone();
+        assert_eq!(layout.commands(), [vec!["agentctl", "run-claude", "--cwd", p(&dir), "--then-shell"]], "{name:?}");
+        assert_eq!(layout.pane_property("agentctl", "cwd").as_deref(), Some(p(&dir)), "{name:?}");
     }
 }
 

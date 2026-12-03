@@ -15,12 +15,35 @@ pub enum Incoming {
     Badges(Badges),
     Repos(std::collections::BTreeMap<u64, std::path::PathBuf>),
     Cwd { pane_id: u32, cwd: std::path::PathBuf },
+    Folds(model::Folds),
+    /// `/cache` に保存してあった開き具合。起動時に 1 回だけ届く。
+    SavedFolds(model::SavedFolds),
+    /// Zellij の `SessionUpdate`。サーバーが持つ一覧（他の view の走査で更新される）で、古いことがある。
+    Sessions { groups: Vec<model::Group>, tabs: std::collections::BTreeMap<String, Vec<model::SessionTab>> },
+    /// 他の view が走査して、変わった一覧（`workspaces-sessions`）。送り手が確かめた一覧なので、group の消失も受け入れる。
+    SessionPush { groups: Vec<model::Group>, tabs: std::collections::BTreeMap<String, Vec<model::SessionTab>> },
+    /// `RefreshSessions` で走査した、いまのグループの並びと他のセッションのタブ。これが最初に届くまで、木は描かない。
+    SessionScan { groups: Vec<model::Group>, tabs: std::collections::BTreeMap<String, Vec<model::SessionTab>> },
+    /// `RefreshSessions` の走査に失敗した。最後に届いた `SessionUpdate` の内容があれば、それで描き始める。
+    SessionScanFailed,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Outgoing {
     QueryCwd { pane_id: u32 },
     PushRepos { to: Vec<u32>, json: String },
+    PushFolds { to: Vec<u32>, json: String },
+    /// 自分の操作で `name` の開き具合を変えたことを `/cache` の保存内容に反映する（`Default` は、開くも畳むも外す）。
+    /// 読み直した内容にこの 1 件だけを足して書く（全体を書き戻さない）。読めない内容のときは書かない。
+    SetFold { name: String, fold: model::Fold },
+    /// `name` を、今のグループだったことのあるものとして、保存内容に足す（読み直して足す。読めなければ書かない）。
+    MarkVisited { name: String },
+    /// 消えたセッションの名前を、保存内容から忘れる（読み直して外す。読めなければ書かない）。
+    ForgetFolds { names: Vec<String> },
+    /// 走査で変わった一覧（`Incoming::Sessions` と同じ内容の JSON）を、他の view に配る。
+    PushSessions { to: Vec<u32>, json: String },
+    /// `get_session_list()` でセッションを走査し直し、`Incoming::SessionScan` で返す。Zellij 0.46 は他のセッションを自分では走査しない。
+    RefreshSessions,
     SwitchSessionWithLayout { name: String, cwd: Option<std::path::PathBuf>, layout: String },
 }
 
@@ -29,6 +52,9 @@ pub type Fx = Effect<Cmd, Outgoing>;
 
 pub mod pipes {
     pub const REPOS: &str = "workspaces-repos";
+    pub const FOLDS: &str = "workspaces-folds";
+    /// 走査で変わったグループの一覧。タブが前に出たときに、背景の view が古い木を見せないよう、走査した view が配る。
+    pub const SESSIONS: &str = "workspaces-sessions";
 }
 
 pub const WASM: &str = "zellij-workspaces.wasm";

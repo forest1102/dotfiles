@@ -3,6 +3,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
+use agentctl_types::Split;
 use zellij_plugin_kit::core::event::Event as Ev;
 use zellij_plugin_kit::core::popup::popup_config;
 use zellij_plugin_kit::core::role::Role;
@@ -106,6 +107,18 @@ fn translate_own(event: &Event) -> Option<Ev<Cmd, Incoming>> {
     }
 }
 
+/// キーバインドの `MessagePlugin`。kit の翻訳より先に、agents だけの pipe を見る。
+pub const NEW_PANE_PIPE: &str = "new_pane";
+
+fn translate_pipe_own(name: &str, payload: Option<&str>) -> Option<Ev<Cmd, Incoming>> {
+    match (name, payload) {
+        (NEW_PANE_PIPE, Some("right")) => Some(Ev::Ext(Incoming::NewPane(Split::Right))),
+        (NEW_PANE_PIPE, Some("down")) => Some(Ev::Ext(Incoming::NewPane(Split::Down))),
+        (NEW_PANE_PIPE, _) => None,
+        (name, payload) => translate_pipe(name, payload),
+    }
+}
+
 fn run(effects: Vec<Fx>) -> Vec<crate::core::Ev> {
     let mut follow_up = Vec::new();
     for effect in effects {
@@ -192,7 +205,7 @@ impl ZellijPlugin for Plugin {
     }
 
     fn pipe(&mut self, message: PipeMessage) -> bool {
-        let event = translate_pipe(&message.name, message.payload.as_deref());
+        let event = translate_pipe_own(&message.name, message.payload.as_deref());
         event.is_some_and(|event| self.dispatch(event))
     }
 
@@ -232,6 +245,18 @@ mod tests {
         fs::write(&file, "nonsense").unwrap();
         assert_eq!(read_order(&file), None);
         assert!(write_order(&dir.path().join("no/such/dir"), Order::Grouped).is_err(), "a failed save is reported to the caller");
+    }
+
+    #[test]
+    fn the_new_pane_keybind_is_read_before_the_shared_ones_and_only_with_a_direction() {
+        assert_eq!(translate_pipe_own(NEW_PANE_PIPE, Some("right")), Some(Ev::Ext(Incoming::NewPane(Split::Right))));
+        assert_eq!(translate_pipe_own(NEW_PANE_PIPE, Some("down")), Some(Ev::Ext(Incoming::NewPane(Split::Down))));
+        for payload in [None, Some(""), Some("left"), Some("Right")] {
+            assert_eq!(translate_pipe_own(NEW_PANE_PIPE, payload), None, "{payload:?}");
+        }
+        // 共有のものは、これまでどおり kit が読む
+        assert_eq!(translate_pipe_own("keybind", Some("new_worktree")), translate_pipe("keybind", Some("new_worktree")));
+        assert!(translate_pipe_own("keybind", Some("new_worktree")).is_some());
     }
 
     #[test]

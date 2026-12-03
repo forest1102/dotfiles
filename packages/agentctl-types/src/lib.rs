@@ -60,7 +60,7 @@ pub struct Project {
 }
 
 mod call;
-pub use call::Call;
+pub use call::{Call, Split};
 
 #[cfg(feature = "contract")]
 pub mod contract;

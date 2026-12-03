@@ -6,12 +6,11 @@ use zellij_plugin_kit::core::event::Command;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Cmd {
-    ListSessions,
-    SessionTabs { session: String },
     KillSession { name: String },
     DeleteSession { name: String },
     RenameTabIn { session: String, tab_id: u64, name: String },
     CloseTabIn { session: String, tab_id: u64 },
+    NewTabIn { session: String },
     GitRoot { cwd: PathBuf },
 }
 
@@ -21,11 +20,13 @@ impl Command for Cmd {
             // 位置引数になる名前は `--` の後ろに 1 つだけ置く
             Cmd::KillSession { name } | Cmd::DeleteSession { name } => argv[argv.len() - 2..] == ["--".to_string(), name.clone()],
             // セッションを選ぶ名前は 1 語にくっつける。`-` で始まっても、別のオプションとは取り違えない
-            Cmd::SessionTabs { session } | Cmd::CloseTabIn { session, .. } => argv[1] == format!("--session={session}"),
+            Cmd::CloseTabIn { session, .. } | Cmd::NewTabIn { session } => {
+                argv[1] == format!("--session={session}")
+            }
             Cmd::RenameTabIn { session, name, .. } => {
                 argv[1] == format!("--session={session}") && argv[argv.len() - 2..] == ["--".to_string(), name.clone()]
             }
-            Cmd::ListSessions | Cmd::GitRoot { .. } => true,
+            Cmd::GitRoot { .. } => true,
         },
     )]
     fn argv(&self) -> Vec<String> {
@@ -35,8 +36,6 @@ impl Command for Cmd {
             ["zellij", &format!("--session={session}"), "action", action].map(String::from).to_vec()
         }
         match self {
-            Cmd::ListSessions => vec![s("zellij"), s("list-sessions"), s("--no-formatting")],
-            Cmd::SessionTabs { session } => [in_session(session, "list-tabs"), vec![s("--json")]].concat(),
             // 位置引数の名前は `--` の後ろに置く
             Cmd::KillSession { name } => vec![s("zellij"), s("kill-session"), s("--"), name.clone()],
             Cmd::DeleteSession { name } => vec![s("zellij"), s("delete-session"), s("--"), name.clone()],
@@ -44,6 +43,7 @@ impl Command for Cmd {
                 [in_session(session, "rename-tab"), vec![s("--tab-id"), tab_id.to_string(), s("--"), name.clone()]].concat()
             }
             Cmd::CloseTabIn { session, tab_id } => [in_session(session, "close-tab"), vec![s("--tab-id"), tab_id.to_string()]].concat(),
+            Cmd::NewTabIn { session } => in_session(session, "new-tab"),
             Cmd::GitRoot { cwd } => {
                 vec![s("git"), s("-C"), cwd.display().to_string(), s("rev-parse"), s("--path-format=absolute"), s("--git-common-dir")]
             }
@@ -76,8 +76,8 @@ mod tests {
             let after_separator = ["--".to_string(), name.clone()];
             let argv = |cmd: Cmd| cmd.argv();
             // 名前は、セッションを選ぶなら `--session=<名前>` の 1 語、位置引数なら `--` の後ろ
-            assert_eq!(argv(Cmd::SessionTabs { session: name.clone() })[1], selecting);
             assert_eq!(argv(Cmd::CloseTabIn { session: name.clone(), tab_id: 3 })[1], selecting);
+            assert_eq!(argv(Cmd::NewTabIn { session: name.clone() })[1], selecting);
             let rename = argv(Cmd::RenameTabIn { session: name.clone(), tab_id: 3, name: name.clone() });
             assert_eq!((&rename[1], &rename[rename.len() - 2..]), (&selecting, &after_separator[..]));
             for cmd in [Cmd::KillSession { name: name.clone() }, Cmd::DeleteSession { name: name.clone() }] {

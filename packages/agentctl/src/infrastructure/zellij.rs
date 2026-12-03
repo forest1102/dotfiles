@@ -3,9 +3,12 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
+use agentctl_types::Split;
+
 use super::process::run_with_timeout;
 use crate::core::domain::groups::{parse_sessions, SessionInfo};
 use crate::core::domain::pane::PaneInfo;
+use crate::core::domain::pane_cwd::HOOKED_ENV;
 use crate::core::error::{Error, Result};
 use crate::core::ports::zellij::Zellij;
 
@@ -27,14 +30,29 @@ pub struct RealZellij {
 impl RealZellij {
     /// セッションを指して `zellij action …` を実行し、標準出力を返す。名前は `--session=` でつなぎ、`-` 始まりでも取り違えさせない。
     fn session_action(&self, session: &str, args: &[&str]) -> Result<String> {
+        let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+        self.session_action_os(session, &args)
+    }
+
+    /// `session_action` の、UTF-8 でないパスも崩さない版。
+    fn session_action_os(&self, session: &str, args: &[OsString]) -> Result<String> {
+        self.action_os(Some(session), args)
+    }
+
+    /// `zellij [--session=S] action …` を、時間の上限付きで実行する。`session` が無ければ、自分のセッション（環境変数）。
+    fn action_os(&self, session: Option<&str>, args: &[OsString]) -> Result<String> {
         let mut command = Command::new(&self.bin);
-        command.arg(format!("--session={session}")).arg("action").args(args);
-        let what = args.first().copied().unwrap_or("action");
+        if let Some(session) = session {
+            command.arg(format!("--session={session}"));
+        }
+        command.arg("action").args(args);
+        let what = args.first().map_or_else(|| "action".into(), |arg| arg.to_string_lossy());
+        let place = session.map(|session| format!(" in {session}")).unwrap_or_default();
         let output = run_with_timeout(&mut command, SESSION_TIMEOUT)
             .map_err(|error| Error::process(format!("failed to run zellij: {error}")))?
-            .ok_or_else(|| Error::process(format!("zellij {what} timed out in {session}")))?;
+            .ok_or_else(|| Error::process(format!("zellij {what} timed out{place}")))?;
         if !output.status.success() {
-            return Err(Error::process(format!("zellij {what} failed in {session}: {}", String::from_utf8_lossy(&output.stderr).trim())));
+            return Err(Error::process(format!("zellij {what} failed{place}: {}", String::from_utf8_lossy(&output.stderr).trim())));
         }
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
@@ -71,6 +89,38 @@ impl Zellij for RealZellij {
             return Err(Error::process(format!("zellij new-tab failed: {}", String::from_utf8_lossy(&output.stderr).trim())));
         }
         Ok(String::from_utf8_lossy(&output.stdout).trim().parse().ok())
+    }
+
+    fn new_pane(&self, session: Option<&str>, split: Split, cwd: Option<&Path>) -> Result<()> {
+        let mut args: Vec<OsString> = ["new-pane", "--direction", split.name()].map(OsString::from).to_vec();
+        if let Some(cwd) = cwd {
+            // `=` でつなぎ、`-` で始まるパスを別の引数と取り違えさせない。UTF-8 でないパスも、そのまま渡す
+            let mut arg = OsString::from("--cwd=");
+            arg.push(cwd);
+            args.push(arg);
+        }
+        self.action_os(session, &args).map(drop)
+    }
+
+    fn set_resurrect_command(&self, session: Option<&str>, pane_id: u32, cwd: &Path, command: &str) -> Result<()> {
+        // `=` でつなぎ、`-` で始まるパスを別の引数と取り違えさせない。UTF-8 でないパスも、そのまま渡す
+        let mut cwd_arg = OsString::from("--cwd=");
+        cwd_arg.push(cwd);
+        let args: Vec<OsString> = vec![
+            "set-resurrect-command".into(),
+            "--pane-id".into(),
+            format!("terminal_{pane_id}").into(),
+            cwd_arg,
+            "--".into(),
+            command.into(),
+        ];
+        self.action_os(session, &args).map(drop)
+    }
+
+    fn clear_resurrect_command(&self, session: Option<&str>, pane_id: u32) -> Result<()> {
+        let args: Vec<OsString> =
+            vec!["set-resurrect-command".into(), "--pane-id".into(), format!("terminal_{pane_id}").into(), "--clear".into()];
+        self.action_os(session, &args).map(drop)
     }
 
     fn sessions(&self) -> Result<Vec<SessionInfo>> {
@@ -116,6 +166,8 @@ impl Zellij for RealZellij {
         // 名前は `domain::groups::validate_name` で `-` 始まりを断っているので、位置引数のまま渡せる
         let mut command = Command::new(&self.bin);
         command.args(["attach", "--create-background"]).arg(name).current_dir(cwd);
+        // サーバーは作った側の環境を引き継ぐ。`claude` の目印が漏れると、そのセッションの Claude に hooks が付かなくなる
+        command.env_remove(HOOKED_ENV);
         // コマンドはサーバーの起動を待たずに戻る。応えるようになるまでは `session_ready` で確かめる
         zellij_ok(command, "attach --create-background")
     }

@@ -1,4 +1,5 @@
 mod machine;
+mod paint;
 
 use crate::common::{agent, arrange, listed, running, show, URL};
 use agentctl_agents::core::cmd::Cmd;
@@ -7,11 +8,13 @@ use agentctl_agents::core::roles::popup::Popup;
 use agentctl_agents::core::roles::view::View;
 use agentctl_agents::core::roles::REFRESH_SECS;
 use agentctl_agents::core::{Ev, Fx, Incoming, Outgoing};
-use agentctl_types::{AgentState, Call, Observation, Project};
+use agentctl_types::{AgentState, Call, Observation, Project, Split};
 use zellij_plugin_kit::core::badges::Badges;
 use zellij_plugin_kit::core::event::{Event, Key, SidebarCmd};
 use zellij_plugin_kit::core::popup::MenuResult;
 use zellij_plugin_kit::core::role::Role;
+use zellij_plugin_kit::presentation::palette;
+use zellij_plugin_kit::presentation::text::strip_ansi;
 use zellij_plugin_kit::testing::{
     assert_effects, choose, left_click, opened_menu, panes, place, plugin, press, right_click, screen, tabs, terminal,
 };
@@ -527,7 +530,10 @@ fn the_collapse_keybind_hides_only_the_active_tabs_view() {
     let mut view = running();
     show(&mut view, &two_agents());
     assert_eq!(view.handle(Event::Sidebar(SidebarCmd::Collapse)), [Fx::SetCollapsed(true)]);
-    assert!(screen(&mut view, 20, 40).lines.is_empty());
+    let collapsed = screen(&mut view, 20, 40);
+    assert!(collapsed.lines.iter().all(String::is_empty), "no text");
+    assert_eq!(collapsed.raw.len(), 20, "but the pane is still painted with the panel colour");
+    assert!(collapsed.raw.iter().all(|line| line.starts_with(&palette::bg(palette::PANEL)) && strip_ansi(line).chars().count() == 40));
     assert_eq!(view.handle(Event::Sidebar(SidebarCmd::Collapse)), [Fx::SetCollapsed(false)]);
     assert!(screen(&mut view, 20, 40).shows("wt/7"));
 
@@ -562,4 +568,73 @@ fn borrowing_the_focus_expands_a_collapsed_sidebar_and_escape_closes_the_picker_
     view.handle(press('N'));
     assert!(view.handle(key(Key::Esc)).is_empty(), "the first Escape closes the picker");
     assert_effects(view.handle(key(Key::Esc)), vec![Fx::SetSelectable(false), Fx::FocusPane { pane_id: 10 }]);
+}
+
+fn new_pane(split: Split, pane_id: Option<u32>, fallback: Option<&str>) -> Fx {
+    Fx::Run(Cmd::Agentctl(Call::NewPane { split, pane_id, session: Some("main".into()), fallback_cwd: fallback.map(Into::into) }))
+}
+
+#[test]
+fn a_new_pane_asks_the_directory_of_the_focused_terminal_and_opens_beside_it_in_the_claude_worktree() {
+    let mut view = running();
+
+    assert_eq!(view.handle(Event::Ext(Incoming::NewPane(Split::Right))), [Fx::Ext(Outgoing::QueryCwd { pane_id: 10 })]);
+    let effects = view.handle(Event::Ext(Incoming::Cwd { pane_id: 10, cwd: Some("/work/a".into()) }));
+
+    assert_eq!(effects, [new_pane(Split::Right, Some(10), Some("/work/a"))]);
+    view.handle(Event::Ext(Incoming::NewPane(Split::Down)));
+    assert_eq!(
+        view.handle(Event::Ext(Incoming::Cwd { pane_id: 10, cwd: Some("/work/b".into()) })),
+        [new_pane(Split::Down, Some(10), Some("/work/b"))]
+    );
+}
+
+#[test]
+fn a_new_pane_still_opens_when_the_directory_of_the_focused_terminal_is_unknown() {
+    let mut view = running();
+    view.handle(Event::Ext(Incoming::NewPane(Split::Down)));
+
+    assert_eq!(view.handle(Event::Ext(Incoming::Cwd { pane_id: 10, cwd: None })), [new_pane(Split::Down, Some(10), None)]);
+}
+
+#[test]
+fn a_new_pane_still_opens_when_no_terminal_is_focused() {
+    let mut view = View::default();
+    let mut own = plugin(9, URL);
+    own.y = 1;
+    place(&mut view, "main", 9, tabs(1), panes(vec![(0, vec![own, terminal(10, 32, 0, false)])]));
+
+    assert_eq!(view.handle(Event::Ext(Incoming::NewPane(Split::Right))), [new_pane(Split::Right, None, None)]);
+}
+
+#[test]
+fn only_the_view_of_the_active_tab_opens_a_new_pane() {
+    let mut background = running();
+    background.handle(Event::Tabs(tabs(2)));
+
+    assert!(background.handle(Event::Ext(Incoming::NewPane(Split::Right))).is_empty());
+    assert!(background.handle(Event::Ext(Incoming::Cwd { pane_id: 10, cwd: Some("/w".into()) })).is_empty(), "nothing was asked");
+}
+
+#[test]
+fn an_answer_nobody_asked_for_opens_nothing_and_a_failed_open_is_shown() {
+    let mut view = running();
+    assert!(view.handle(Event::Ext(Incoming::Cwd { pane_id: 10, cwd: Some("/w".into()) })).is_empty());
+
+    let call = Call::NewPane { split: Split::Right, pane_id: Some(10), session: Some("main".into()), fallback_cwd: None };
+    view.handle(Event::CmdDone { cmd: Cmd::Agentctl(call), result: Err("io: zellij new-pane failed".into()) });
+
+    assert!(screen(&mut view, 20, 60).shows("zellij new-pane failed"));
+}
+
+#[test]
+fn a_new_pane_that_opens_clears_the_hint_of_an_earlier_failure() {
+    let mut view = running();
+    let call = || Call::NewPane { split: Split::Right, pane_id: Some(10), session: Some("main".into()), fallback_cwd: None };
+    view.handle(Event::CmdDone { cmd: Cmd::Agentctl(call()), result: Err("io: zellij new-pane failed".into()) });
+    assert!(screen(&mut view, 20, 60).shows("zellij new-pane failed"));
+
+    view.handle(Event::CmdDone { cmd: Cmd::Agentctl(call()), result: Ok("{}".into()) });
+
+    assert!(!screen(&mut view, 20, 60).shows("zellij new-pane failed"));
 }

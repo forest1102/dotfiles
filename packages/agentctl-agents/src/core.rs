@@ -8,6 +8,7 @@ pub mod roles;
 
 use std::path::PathBuf;
 
+use agentctl_types::Split;
 use zellij_plugin_kit::core::event::{Effect, Event};
 
 use self::cmd::Cmd;
@@ -28,6 +29,8 @@ pub enum Incoming {
         clients: usize,
     },
     Order(Option<Order>),
+    /// キーバインドからの、新しいペイン。Claude が今いる worktree で開く。
+    NewPane(Split),
 }
 
 #[derive(Debug, Clone, PartialEq)]

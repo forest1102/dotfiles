@@ -58,19 +58,30 @@ fn command_pane(command: &str, args: &[&str], size: Option<&str>) -> String {
     format!("pane command={}{size} {{\n    args {}\n}}", kdl_string(command), args.join(" "))
 }
 
+/// Claude のペイン。`agentctl run-claude --then-shell` を、`cwd` で始まるコマンドのペインとして動かす。
+/// agentctl が Claude を端末の前面のジョブとして動かし（Zellij は前面のプロセスで Claude を見つける）、終わったら自分をシェルに置き換える。
+/// そのため Ctrl-c などで Claude を終えても最後の画面は残らず、同じペインが普通のシェルになる。
+/// セッションの保存でも、Claude ではなくシェルとして復元される（`run-claude` が `set-resurrect-command` で宣言する）。
+/// そのシェルを抜けたら、ペインを閉じる。
+fn claude_pane(agentctl: &str, args: &[&str], cwd: &str, size: Option<&str>) -> String {
+    let size = size.map(|size| format!(" size={}", kdl_string(size))).unwrap_or_default();
+    let args: Vec<String> = args.iter().map(|arg| kdl_string(arg)).collect();
+    format!("pane command={}{size} cwd={} close_on_exit=true {{\n    args {}\n}}", kdl_string(agentctl), kdl_string(cwd), args.join(" "))
+}
+
 fn frame(plugins: &Plugins, body: &str) -> String {
     let columns = format!("{}\n{body}", sidebar(plugins));
     format!("pane split_direction=\"vertical\" {{\n{}}}\n{}", indent(&columns, 1), bar(plugins))
 }
 
-/// タブのレイアウト。枠の本体は、`agentctl` を `args` で実行するペイン。`nvim_socket` があれば、その右に
-/// そのソケットで待ち受ける Neovim を置く。
-pub fn tab(plugins: &Plugins, agentctl: &str, args: &[&str], nvim_socket: Option<&str>) -> String {
+/// タブのレイアウト。枠の本体は、`agentctl` を `args` で実行する Claude のペイン（`claude_pane`）。
+/// `nvim_socket` があれば、その右にそのソケットで待ち受ける Neovim を置く。
+pub fn tab(plugins: &Plugins, agentctl: &str, args: &[&str], cwd: &str, nvim_socket: Option<&str>) -> String {
     let body = match nvim_socket {
         Some(socket) => {
-            format!("{}\n{}", command_pane(agentctl, args, Some("50%")), command_pane("nvim", &["--listen", socket, "."], None))
+            format!("{}\n{}", claude_pane(agentctl, args, cwd, Some("50%")), command_pane("nvim", &["--listen", socket, "."], None))
         }
-        None => command_pane(agentctl, args, None),
+        None => claude_pane(agentctl, args, cwd, None),
     };
     format!("layout {{\n{}}}\n", indent(&frame(plugins, &body), 1))
 }
@@ -83,4 +94,30 @@ pub fn session_default(plugins: &Plugins) -> String {
         template("default_tab_template", "children"),
         template("new_tab_template", "pane"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PLUGINS: Plugins = Plugins { workspaces: "/w.wasm", agents: "/a.wasm" };
+
+    /// Zellij が読む kdl 4 は、子を持つノードの `}` のあとに改行が要る。書式を固定する。
+    #[test]
+    fn the_claude_pane_is_agentctl_started_in_the_directory_and_closed_when_it_ends() {
+        let text = tab(&PLUGINS, "agentctl", &["run-claude", "--cwd", "/my dir/it's", "--then-shell"], "/my dir/it's", None);
+
+        let pane = "        pane command=\"agentctl\" cwd=\"/my dir/it's\" close_on_exit=true {\n            args \"run-claude\" \"--cwd\" \"/my dir/it's\" \"--then-shell\"\n        }\n";
+        assert!(text.contains(pane), "{text}");
+        assert!(text.starts_with("layout {\n") && text.ends_with("}\n"));
+    }
+
+    #[test]
+    fn with_a_neovim_the_claude_pane_takes_half_and_neovim_stays_a_command_pane() {
+        let text = tab(&PLUGINS, "agentctl", &["run-claude", "--cwd", "/w", "--then-shell"], "/w", Some("/s.sock"));
+
+        let claude = "        pane command=\"agentctl\" size=\"50%\" cwd=\"/w\" close_on_exit=true {\n            args \"run-claude\" \"--cwd\" \"/w\" \"--then-shell\"\n        }\n";
+        assert!(text.contains(claude), "{text}");
+        assert!(text.contains("        pane command=\"nvim\" {\n            args \"--listen\" \"/s.sock\" \".\"\n        }\n"), "{text}");
+    }
 }

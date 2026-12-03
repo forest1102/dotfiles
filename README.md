@@ -95,7 +95,7 @@ claude plugin install coordinator-driven-development@agent-toolkit --scope user
 
 Zellij は Home Manager で導入しています。Ghostty を開いて `zellij` を実行すると起動します。テーマは Ghostty や Neovim に合わせて rose-pine です。
 
-セッションのレイアウトは保存されるため、あとから再開できます。Zellij のセッションを「グループ」、タブを「ワークスペース」として扱います。どのタブにも、左にサイドバー（上が `zellij-workspaces`、下が `agentctl-agents`）、下に 1 行のバーが付きます。エージェントの起動方法は [agentctl](#agentctl) を参照してください。
+セッションのレイアウトは保存され（`session_serialization = true`）、あとから再開できます。Claude のペインは、`agentctl run-claude --cwd <dir> --then-shell` を、そのディレクトリで始まるコマンドのペインとして動かします。agentctl は Claude を、端末の前面のジョブとして（別のプロセスグループで）動かします。Zellij は前面のプロセスの名前（`claude`）で Claude のペインを見つけるためです。Claude が終わると（`Ctrl-c` など）、agentctl が自分をシェル（`zsh`）に置き換えるので、最後の画面が固まって残る（Enter で Claude が再実行される）ことはなく、同じペインが普通のシェルになります。agentctl の準備中（設定・git・Zellij への依頼）の `Ctrl-c` は無視され、Claude はそのまま起動します。起動した後の `Ctrl-c` は前面の Claude に届き、Claude だけが終わって、ペインはシェルになります。そのシェルを抜けると（`exit`）、ペインが閉じます。Claude の実行中は、シェルがないので `Ctrl-z`（一時停止）は効かず、すぐ再開されます。Claude が `SIGKILL` などで死んだときは、agentctl が端末の設定（raw モードなど）を起動前に戻し、代替画面などのモードも戻します。保存したセッションを再開したときも、Claude は自動では起動せず、Claude のペインは worktree で始まる普通のシェルとして復元されます。これは `agentctl run-claude` が、起動の前に `zellij action set-resurrect-command` で「`zsh`（Zellij の `default_shell` と同じ文字列）を worktree で起動する」と宣言しているためです（`pane-cwd record` も、worktree に移るたびに復元先のディレクトリを更新します）。シェルの名前は `agentLauncher.shell`（既定は `zsh`）で、`default_shell` と `AGENTCTL_SHELL` の両方に使われます。以前の設定で保存されたセッションには Claude の待機ペイン（コマンドのペイン）が残っているので、一度 `zellij delete-all-sessions` で消してください（`--force` を付けなければ、動いているセッションは止まりません）。今動いているセッションの、以前の作りのままの Claude のペインは、Claude を起動し直す（ペインを作り直す）まで、古い挙動のままです。Zellij のセッションを「グループ」、タブを「ワークスペース」として扱います。どのタブにも、左にサイドバー（上が `zellij-workspaces`、下が `agentctl-agents`）、下に 1 行のバーが付きます。エージェントの起動方法は [agentctl](#agentctl) を参照してください。
 
 ### キーバインド
 
@@ -103,7 +103,8 @@ herdr と同じ `ctrl+b` プレフィックス方式です。Zellij の既定の
 
 | 操作 | キー（`ctrl+b` の後） |
 | --- | --- |
-| 右に分割 / 下に分割 | `v` / `-` |
+| 右に分割 / 下に分割（Claude が今いる worktree に合わせて開く） | `v` / `-` |
+| 右に分割 / 下に分割（Zellij 既定の開き方。フォーカス中のペインと同じ場所） | `V` / `_` |
 | ペインの移動 | `h` `j` `k` `l` / 矢印 |
 | ペインの入れ替え | `H` `J` `K` `L` |
 | ペインを順に巡る | `Tab` / `Shift+Tab` |
@@ -199,6 +200,8 @@ CLAUDE_CONFIG_DIR=~/.claude-accounts/example claude
 
 zsh の `claude` は関数で、`agentctl run-claude --cwd "$PWD" -- "$@"` を呼ぶだけです。`run-claude` はカレントディレクトリに対応するアカウントを解決し、その起動にだけ `CLAUDE_CONFIG_DIR` を渡します。プロジェクトに一致せず `claude.default_config_dir` も既定のままなら、`CLAUDE_CONFIG_DIR` は設定しません（設定すると、`~/.claude` でも Claude Code の Keychain の項目名と設定の場所が変わるため）。シェルで明示した `CLAUDE_CONFIG_DIR=… claude` は、プロジェクトの設定より優先します。
 
+Zellij のペインの中（`ZELLIJ_SESSION_NAME` と `ZELLIJ_PANE_ID` がある）では、`run-claude` は `claude` に `--settings '<JSON>'` で hooks を足します（利用者の `settings.json` の hooks とは併合されます）。起動の前に、そのペインが保存したセッションの再開で「`zsh` を、そのディレクトリで起動する」ペインになるよう Zellij に頼みます（`zellij action set-resurrect-command`。失敗しても Claude は起動します。入れ子の `claude` では頼みません）。hooks は `agentctl pane-cwd record` / `forget` を呼び、Claude が今いるディレクトリを記録します（EnterWorktree などで worktree に移っても、ペインのプロセスの cwd は変わらないため）。記録は `ctrl+b v` / `-` が、新しいペインを Claude の worktree で開くために使います。利用者が自分で `--settings` を渡したときは hooks を足さず（重ねた場合の扱いを確かめていないため）、そのペインの古い記録を消してから起動します。その場合 `v` / `-` は記録を使わず、フォーカス中のペインの cwd で開きます。hooks を付けた `claude` は、環境変数 `AGENTCTL_PANE_CWD_HOOKED=<セッション>/<ペイン ID>` を付けて起動します。その Claude の Bash ツールなどから入れ子で `claude` を起動しても（同じセッションとペインのときだけ）hooks を重ねず、外側の記録を上書きして消さないためです。値は新しく作ったセッションなどにも引き継がれますが、セッションとペインが違うので効きません（`group new` は、作るセッションの環境から外します）。
+
 `wt-launcher` mod は nix store ではなくリポジトリのチェックアウトから読み込みます。zsh の起動時に、`CLAUDE_CODE_PLUGIN_DIRS` へ `~/dotfiles/modules/home/ai-agents/claude/mods/wt-launcher` を追加します。そのため、リポジトリは `~/dotfiles` に置く前提です。
 
 ### コマンド
@@ -210,18 +213,28 @@ zsh の `claude` は関数で、`agentctl run-claude --cwd "$PWD" -- "$@"` を�
 | `list` | Zellij の全セッションで動いている Claude のペインと状態（`working` / `blocked` / `idle` / `unknown`）。状態の判定の規則は `~/.config/agentctl/detect.toml` で置き換えられる |
 | `launch --target new\|child --branch B [--cwd D] [--base R] [--focus]` | worktree を作り、新しい Zellij タブで Claude と Neovim を起動する。置き場所は設定の `worktree.path`（既定は `{repo}/.claude/worktrees/{name}`） |
 | `workspace --repo R [--focus]` | ディレクトリを Claude 付きの新しいタブで開く |
-| `run-claude [--cwd D] -- args` | アカウントを解決して `claude` に置き換わる |
+| `run-claude [--cwd D] [--then-shell] -- args` | アカウントを解決して `claude` に置き換わる。`--then-shell` は、Claude を端末の前面のジョブとして動かし、終わったら `$AGENTCTL_SHELL` に置き換わる（レイアウトのペインが使う。zsh の `claude` 関数は付けず、今までどおり置き換わる）。Zellij の中では、cwd を記録する hooks と、復元先の宣言も足す（下の説明） |
+| `new-pane --direction right\|down [--pane N] [--session S] [--fallback-cwd D]` | ペイン N（フォーカス中の端末）を分けて、新しい端末ペインを開く。N が今 Claude を動かしていて、記録したディレクトリが残っていればそこで、なければ `--fallback-cwd`、それも無ければ Zellij の既定で開く（`ctrl+b v` / `-` が `agentctl-agents` 経由で呼ぶ） |
+| `pane-cwd record` / `pane-cwd forget` | Claude Code の hook 用（`run-claude` が足す）。`record` は、標準入力の hook の JSON の `cwd`（`CwdChanged` は `new_cwd`）を、このペインの記録にし、保存したセッションの復元先のディレクトリも更新する。`forget` は自分のセッションの記録を消す（復元先は消さない）。Claude を止める終了コード 2 は返さない（失敗しても Claude は止まらない） |
 | `remove --path P [--force] [--delete-branch]` | worktree を消し、その中のペインを閉じる。未コミットの変更（`dirty`）やマージされていないブランチ（`unmerged`）があれば断る |
 | `status-check --path P` | `remove` の前に、未コミットのファイルとマージ状況を調べる |
 | `open --path P[:L[:C]] [--cwd D]` | そのファイルを持つ worktree の Neovim（`launch` が `--listen` で起動したもの）で開く |
 | `group new NAME [--cwd D] [--switch]` | グループ（Zellij のセッション）を、画面を開かずに作る（レイアウトは `workspace`）。`--switch` は、Zellij の中から今のクライアントをそのグループへ移す。名前が空・重複・`-` 始まり・`/` を含むときは `invalid` |
-| `group list` | グループの一覧（現在か、終了済みか、エージェントの数: working / blocked / total） |
+| `group list` | グループの一覧（現在か、終了済みか、エージェントの数: working / blocked / total）。終了済みのセッションは、保存したレイアウトから再開できるもの（`session_serialization = true`）。再開すると Claude のペインは、worktree で始まる普通のシェルになる |
 | `group remove NAME [--force]` | グループを消す（セッションを止めて削除する）。動いているエージェントがあるか、現在のグループなら、`--force` がないと `refused`（エージェントの一覧を `files` に入れる） |
 | `project add PATH [--config-dir D]` / `project remove PATH` / `project list` | 利用者が足すプロジェクト（`~/.config/agentctl/projects.toml`、Nix は触らない）。PATH はディレクトリで、正規のパスにして保存する。`--config-dir` を付けると、そのプロジェクトのアカウントになる。Nix が書いたものは `refused` で、変えられない |
 | `projects` / `config` | プロジェクト（`source` は `nix` / `user`）とアカウント、設定の一覧 |
 | `layout --default` | セッションの既定のレイアウト（KDL）を出力する |
 
-agentctl は記録を持ちません（Claude は毎回 Zellij のペインから見つけます）。サイドバーのプラグインの場所は `AGENTCTL_WORKSPACES_WASM` / `AGENTCTL_AGENTS_WASM` で、`agent-launcher.nix` が `~/.config/zellij/plugins/` 以下の固定のパスを設定します。
+Claude の一覧は、記録を持たずに毎回 Zellij のペインから見つけます。持つ記録は、Claude が今いるディレクトリだけです。`${XDG_STATE_HOME:-~/.local/state}/agentctl/panes/<セッション名>/<ペイン ID>` に、`{"cwd": "/…", "session_id": "…"}`（`session_id` は Claude のセッション。別のセッションの終わりで消さないため）の JSON で書きます。セッションの終わり（SessionEnd）で消しますが、異常終了では残ることがあります。`new-pane` は、そのペインが今 Claude を動かしていて、ディレクトリが残っているときだけ使うので、古い記録を拾うことはありません。
+
+既知の制約:
+
+- 記録はセッション名ごとに置くので、セッションの名前を変えたあとは、すでに動いている Claude では `v` / `-` が記録を見つけられず、フォーカス中のペインの cwd（fallback）で開きます（Claude を起動し直すと、新しい名前で記録します）。復元先の登録も、名前を変えたセッションでは外れることがあります。
+- Claude が `--then-shell` のペインで終わると、agentctl は、そのペインの復元先の宣言を消してからシェルになります（`zellij action set-resurrect-command --clear`。失敗しても続けます）。そのため、終わったあとのシェルは、Zellij が検出したシェル（`default_shell` と一致するので素のペイン）と、実際の cwd で保存されます。`--then-shell` を使わないペイン（zsh の `claude` 関数など）の `forget`（SessionEnd）は、復元先を消しません。
+- 以前のレイアウトのコマンドのペイン（Claude が `command="claude"` として動いているもの）は、起動し直すまで古い挙動のままです。
+
+サイドバーのプラグインの場所は `AGENTCTL_WORKSPACES_WASM` / `AGENTCTL_AGENTS_WASM` で、`agent-launcher.nix` が `~/.config/zellij/plugins/` 以下の固定のパスを設定します。
 
 ## nvw
 

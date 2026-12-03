@@ -6,7 +6,7 @@ use agentctl::core::error::{Error, Kind};
 use agentctl::presentation::{cli, output};
 use serde_json::Value;
 
-use super::{FakeClaude, FakeClock, FakeEditor, FakeFiles, FakeGit, FakeZellij, AGENTS_WASM, WORKSPACES_WASM};
+use super::{FakeClaude, FakeClock, FakeEditor, FakeFiles, FakeGit, FakeJobs, FakeStdin, FakeZellij, AGENTS_WASM, WORKSPACES_WASM};
 
 pub struct World {
     pub root: PathBuf,
@@ -20,6 +20,14 @@ pub struct World {
     pub claude: FakeClaude,
     pub editor: FakeEditor,
     pub claude_config_dir: Option<PathBuf>,
+    pub state_dir: PathBuf,
+    /// `ZELLIJ_SESSION_NAME` と `ZELLIJ_PANE_ID`
+    pub pane: Option<(String, String)>,
+    pub stdin: FakeStdin,
+    pub jobs: FakeJobs,
+    /// 環境変数 `AGENTCTL_PANE_CWD_HOOKED`
+    pub hooked_pane: Option<String>,
+    pub shell: String,
 }
 
 impl World {
@@ -40,7 +48,33 @@ impl World {
             claude: FakeClaude::default(),
             editor: FakeEditor::default(),
             claude_config_dir: None,
+            state_dir: PathBuf::from("/state/agentctl"),
+            pane: None,
+            stdin: FakeStdin::default(),
+            jobs: FakeJobs::default(),
+            hooked_pane: None,
+            shell: "zsh".into(),
         }
+    }
+
+    /// Zellij のペインの中（その環境変数がある）から呼ぶ。
+    pub fn in_pane(&mut self, session: &str, pane: &str) {
+        self.pane = Some((session.into(), pane.into()));
+    }
+
+    /// hook の入力（標準入力）。
+    pub fn hook_input(&self, text: &str) {
+        self.stdin.set(text);
+    }
+
+    /// Claude が書いた記録（JSON）。
+    pub fn set_record(&self, session: &str, pane: &str, cwd: &str) {
+        self.write(&self.record_file(session, pane), &serde_json::json!({"cwd": cwd, "session_id": "s1"}).to_string());
+    }
+
+    /// ペインの記録のファイル。
+    pub fn record_file(&self, session: &str, pane: &str) -> PathBuf {
+        self.state_dir.join("panes").join(session).join(pane)
     }
 
     fn ctx(&self) -> Ctx<'_> {
@@ -58,6 +92,13 @@ impl World {
             agents_wasm: Path::new(AGENTS_WASM),
             self_cmd: "agentctl",
             claude_config_dir: self.claude_config_dir.as_deref(),
+            zellij_session: self.pane.as_ref().map(|(session, _)| session.as_str()),
+            zellij_pane: self.pane.as_ref().map(|(_, pane)| pane.as_str()),
+            state_dir: &self.state_dir,
+            stdin: &self.stdin,
+            jobs: &self.jobs,
+            hooked_pane: self.hooked_pane.as_deref(),
+            shell: &self.shell,
         }
     }
 

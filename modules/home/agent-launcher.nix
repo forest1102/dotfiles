@@ -49,7 +49,8 @@ let
       # 本物の Zellij に当てるテスト（`#[ignore]`）は、サンドボックスにサーバーを起動できないので走らない
       checkPhase = ''
         runHook preCheck
-        RUSTFLAGS="--cfg anodized_panic" cargo test --offline -j "$NIX_BUILD_CORES" -p agentctl -p agentctl-types
+        # 疑似端末の上で動かすテスト（`job_control`）は、疑似端末が開けないときも、飛ばさずに失敗にする
+        AGENTCTL_REQUIRE_PTY=1 RUSTFLAGS="--cfg anodized_panic" cargo test --offline -j "$NIX_BUILD_CORES" -p agentctl -p agentctl-types
         runHook postCheck
       '';
     }
@@ -143,6 +144,12 @@ in
       type = lib.types.attrsOf lib.types.str;
       readOnly = true;
     };
+    # Claude のペインのシェル。Claude が終わったら、同じペインがこのシェルになる。zellij.nix の `default_shell` と同じ値にする
+    # （保存したセッションの再開で、`set-resurrect-command` のコマンドが `default_shell` と文字列で完全に一致すると、素のシェルのペインになる）
+    shell = lib.mkOption {
+      type = lib.types.str;
+      default = "zsh";
+    };
     # flake の checks に出す、テストを走らせる派生物
     checks = lib.mkOption {
       type = lib.types.attrsOf lib.types.package;
@@ -163,6 +170,7 @@ in
     home.sessionVariables = {
       AGENTCTL_WORKSPACES_WASM = pluginPaths.workspaces;
       AGENTCTL_AGENTS_WASM = pluginPaths.agents;
+      AGENTCTL_SHELL = config.agentLauncher.shell;
     };
 
     xdg.configFile =

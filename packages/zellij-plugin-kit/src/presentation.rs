@@ -1,4 +1,5 @@
 pub mod list;
+pub mod palette;
 pub mod popup;
 pub mod text;
 
