@@ -59,7 +59,8 @@ pub fn run(ctx: &Ctx, args: &Input) -> Result<Output> {
     let opened = (|| {
         // ソケットは、あとで `open` が worktree のパスだけから同じ名前を求められるよう、実体のパスから決める
         let real = ctx.files.resolve(&path)?;
-        let socket = nvim_socket(ctx.socket_dir, &real).map_err(Error::invalid)?;
+        let socket = nvim_socket(ctx.socket_dir, &real)
+            .expect("the socket name has a fixed length, so the check before creating the worktree holds for any path");
         ctx.files.private_dir(ctx.socket_dir, ctx.home)?;
         // 前の Neovim が残したソケットは、待ち受けに失敗させるので消す。ただし、まだ生きている Neovim のものは消さない
         let sessions = live_sessions(ctx).unwrap_or_default();
