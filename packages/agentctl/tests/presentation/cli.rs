@@ -101,7 +101,7 @@ fn read_call(argv: &[String]) -> Result<Call, String> {
         }
         Command::NewPane(a) => {
             require(json, "--json")?;
-            Call::NewPane { split: a.direction.into(), pane_id: a.pane, session: a.session, fallback_cwd: a.fallback_cwd }
+            Call::NewPane { split: a.direction, pane_id: a.pane, session: a.session, fallback_cwd: a.fallback_cwd }
         }
         other => return Err(format!("{other:?} is not something agentctl-agents asks for")),
     })

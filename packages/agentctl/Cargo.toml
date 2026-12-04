@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-agentctl-types = { path = "../agentctl-types" }
+agentctl-types = { path = "../agentctl-types", features = ["clap"] }
 clap = { version = "4.5.50", features = ["derive"] }
 libc = "0.2"
 nvw = { path = "../nvw" }

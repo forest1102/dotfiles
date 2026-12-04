@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 /// ペインを分ける向き。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
 pub enum Split {
     Right,
     Down,
