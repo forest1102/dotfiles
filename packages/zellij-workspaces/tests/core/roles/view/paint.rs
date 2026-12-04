@@ -1,11 +1,10 @@
 //! 色: ペイン全体の塗り、今のタブの帯と棒、カーソルの帯。文字の並びは `view.rs` が見る。
 
-use unicode_width::UnicodeWidthStr;
 use zellij_plugin_kit::core::event::{Event, Mouse, SidebarCmd};
 use zellij_plugin_kit::core::role::Role;
-use zellij_plugin_kit::presentation::palette::{bg, fg, CURRENT, FOAM, PANEL, SELECTED};
+use zellij_plugin_kit::presentation::palette::{bg, fg, Rgb, CURRENT, FOAM, PANEL, SELECTED};
 use zellij_plugin_kit::presentation::text::strip_ansi;
-use zellij_plugin_kit::testing::press;
+use zellij_plugin_kit::testing::{assert_painted, press};
 use zellij_workspaces::core::roles::view::View;
 use zellij_workspaces::core::Incoming;
 use zellij_workspaces::presentation::roles::view::{REPO_ICON, TAB_ICON};
@@ -16,32 +15,23 @@ fn click(line: usize, col: usize, at_ms: u64) -> zellij_workspaces::core::Ev {
     Event::Mouse(Mouse::LeftClick { line, col, at_ms })
 }
 
-/// 描かれた行が、ペインの色（`PANEL`）かその上の帯で塗られ、ちょうど `cols` 桁で、全部を戻す SGR は行末の 1 回だけであること。
-fn assert_painted(raw: &[String], rows: usize, cols: usize, context: &str) {
-    assert_eq!(raw.len(), rows, "{context}: the number of rows");
-    for (i, line) in raw.iter().enumerate() {
-        let starts_with_colour = [PANEL, CURRENT, SELECTED].iter().any(|color| line.starts_with(&bg(*color)));
-        assert!(starts_with_colour, "{context}: row {i} is not painted: {line:?}");
-        assert_eq!(strip_ansi(line).width(), cols, "{context}: row {i} is not {cols} columns: {line:?}");
-        assert_eq!(line.matches("\x1b[0m").count(), 1, "{context}: row {i} resets the background inside the line: {line:?}");
-        assert!(line.ends_with("\x1b[0m"), "{context}: row {i}");
-    }
-}
+/// ペインの色（`PANEL`）と、その上の帯（今のタブ、カーソル）。描いた行は、どれかの色で塗り始める。
+const PAINTED: &[Rgb] = &[PANEL, CURRENT, SELECTED];
 
 #[test]
 fn every_screen_paints_the_whole_pane_in_the_panel_colour_to_the_exact_size() {
     for (rows, cols) in [(20, 32), (1, 32), (2, 32), (3, 7), (40, 32)] {
         // まだ何も分からない画面
         let mut pending = View::default();
-        assert_painted(&screen(&mut pending, rows, cols).raw, rows, cols, "pending");
+        assert_painted(&screen(&mut pending, rows, cols).raw, rows, cols, PAINTED, "pending");
         // 畳んだ画面
         let mut collapsed = running(View::default(), 1);
         collapsed.handle(Event::Sidebar(SidebarCmd::Collapse));
-        assert_painted(&screen(&mut collapsed, rows, cols).raw, rows, cols, "collapsed");
+        assert_painted(&screen(&mut collapsed, rows, cols).raw, rows, cols, PAINTED, "collapsed");
         // 木（`+ New` は一番下）
         let mut tree = running(View::default(), 1);
         let shown = screen(&mut tree, rows, cols);
-        assert_painted(&shown.raw, rows, cols, "tree");
+        assert_painted(&shown.raw, rows, cols, PAINTED, "tree");
         if rows > 1 {
             assert_eq!(shown.lines[rows - 1], "+ New");
         }
@@ -49,7 +39,7 @@ fn every_screen_paints_the_whole_pane_in_the_panel_colour_to_the_exact_size() {
     // 高さが分からない（0）ときは、描ける行だけを幅いっぱいに塗る
     let mut tree = running(View::default(), 1);
     let shown = screen(&mut tree, 0, 32);
-    assert_painted(&shown.raw, shown.raw.len(), 32, "unknown height");
+    assert_painted(&shown.raw, shown.raw.len(), 32, PAINTED, "unknown height");
     assert!(shown.raw.len() > 1 && shown.lines.last().is_some_and(|line| line == "+ New"));
 }
 
@@ -97,7 +87,10 @@ fn only_the_tab_the_user_is_on_has_the_band_and_the_bar_even_when_another_expand
 #[test]
 fn repo_rows_and_tab_rows_carry_their_icons_followed_by_a_space() {
     let mut view = running(View::default(), 1);
-    let places = [(1u64, "/r/proj"), (3, "/r/proj")].iter().map(|(id, repo)| (*id, zellij_workspaces::core::model::Place { repo: (*repo).into(), worktree: None })).collect();
+    let places = [(1u64, "/r/proj"), (3, "/r/proj")]
+        .iter()
+        .map(|(id, repo)| (*id, zellij_workspaces::core::model::Place { repo: (*repo).into(), worktree: None }))
+        .collect();
     view.handle(Event::Ext(Incoming::Repos(zellij_workspaces::core::model::Repos { places, overrides: Default::default() })));
     let shown = screen(&mut view, 20, 32);
     let plain = |text: &str| strip_ansi(&shown.raw[shown.line_of(text)]);

@@ -4,21 +4,13 @@ use agentctl_agents::core::cmd::Cmd;
 use agentctl_types::{AgentState, Call, Project};
 use zellij_plugin_kit::core::event::{Event, SidebarCmd};
 use zellij_plugin_kit::core::role::Role;
-use zellij_plugin_kit::presentation::palette::{bg, PANEL, SELECTED};
-use zellij_plugin_kit::presentation::text::display_width;
-use zellij_plugin_kit::testing::{press, screen};
+use zellij_plugin_kit::presentation::palette::{Rgb, PANEL, SELECTED};
+use zellij_plugin_kit::testing::{assert_painted, press, screen};
 
 use crate::common::{agent, running, show};
 
-/// ペインの色（`PANEL`）かカーソルの帯で塗られ、ちょうど `cols` 桁で、全部を戻す SGR は行末の 1 回だけであること。
-fn assert_painted(raw: &[String], rows: usize, cols: usize, context: &str) {
-    assert_eq!(raw.len(), rows, "{context}: the number of rows");
-    for (i, line) in raw.iter().enumerate() {
-        assert!(line.starts_with(&bg(PANEL)) || line.starts_with(&bg(SELECTED)), "{context}: row {i}: {line:?}");
-        assert_eq!(display_width(line), cols, "{context}: row {i}: {line:?}");
-        assert_eq!(line.matches("\x1b[0m").count(), 1, "{context}: row {i}: {line:?}");
-    }
-}
+/// ペインの色（`PANEL`）とカーソルの帯。描いた行は、どれかの色で塗り始める。
+const PAINTED: &[Rgb] = &[PANEL, SELECTED];
 
 #[test]
 fn every_screen_paints_the_whole_pane_in_the_panel_colour_and_the_cursor_is_a_band() {
@@ -30,10 +22,10 @@ fn every_screen_paints_the_whole_pane_in_the_panel_colour_and_the_cursor_is_a_ba
         // 一覧
         let mut view = running();
         show(&mut view, &agents);
-        assert_painted(&screen(&mut view, rows, cols).raw, rows, cols, "list");
+        assert_painted(&screen(&mut view, rows, cols).raw, rows, cols, PAINTED, "list");
         // 畳んだ画面
         view.handle(Event::Sidebar(SidebarCmd::Collapse));
-        assert_painted(&screen(&mut view, rows, cols).raw, rows, cols, "collapsed");
+        assert_painted(&screen(&mut view, rows, cols).raw, rows, cols, PAINTED, "collapsed");
     }
     let mut view = running();
     show(&mut view, &agents);
@@ -54,9 +46,9 @@ fn the_project_picker_paints_every_row_to_the_exact_size() {
         // 読み込み中
         let mut view = running();
         view.handle(press('N'));
-        assert_painted(&screen(&mut view, rows, cols).raw, rows, cols, "loading");
+        assert_painted(&screen(&mut view, rows, cols).raw, rows, cols, PAINTED, "loading");
         // 一覧が届いたあと
         view.handle(Event::CmdDone { cmd: Cmd::Agentctl(Call::Projects), result: Ok(serde_json::to_string(&projects).unwrap()) });
-        assert_painted(&screen(&mut view, rows, cols).raw, rows, cols, "picker");
+        assert_painted(&screen(&mut view, rows, cols).raw, rows, cols, PAINTED, "picker");
     }
 }
