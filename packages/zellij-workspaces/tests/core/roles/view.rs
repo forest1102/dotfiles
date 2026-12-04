@@ -723,6 +723,21 @@ fn borrowing_the_focus_again_while_the_sidebar_has_it_still_gives_it_back_to_the
 }
 
 #[test]
+fn borrowing_the_focus_again_after_it_moved_to_another_terminal_gives_it_back_to_that_terminal() {
+    let mut view = running(View::default(), 1);
+    screen(&mut view, 20, 32);
+    view.handle(Event::Sidebar(SidebarCmd::Focus));
+    // Esc を押さずに、クリックなどで同じタブの別の端末にフォーカスが移った
+    let mut own = plugin(9, URL);
+    own.y = 1;
+    let alone = |id| vec![terminal(id, 32, 0, false)];
+    let tab = vec![own, terminal(10, 32, 0, false), terminal(13, 32, 5, true)];
+    place(&mut view, "main", 9, tabs(1), panes(vec![(0, tab), (1, alone(11)), (2, alone(12))]));
+    view.handle(Event::Sidebar(SidebarCmd::Focus));
+    assert_effects(view.handle(key(Key::Esc)), vec![Fx::SetSelectable(false), Fx::FocusPane { pane_id: 13 }]);
+}
+
+#[test]
 fn a_tab_in_a_worktree_offers_a_new_tab_in_that_worktree() {
     let mut view = running(View::default(), 1);
     view.handle(places(&[(1, "/r/a", Some("/t/x")), (2, "/r/a", None)]));

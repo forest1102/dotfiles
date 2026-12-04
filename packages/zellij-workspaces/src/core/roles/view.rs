@@ -734,9 +734,11 @@ impl View {
             }
             SidebarCmd::Focus => {
                 let (lease, effects) = FocusLease::acquire(&self.model.layout, &mut self.collapsed);
-                // 借りている最中にもう一度借りたときは、最初に借りる前のペインを覚えておく
-                // （今はサイドバーにフォーカスがあるので、新しく求めると戻り先の端末が無い）
-                self.lease.get_or_insert(lease);
+                // サイドバーにフォーカスがあるまま（借りている最中に）もう一度借りたときは、戻り先の端末が求まらないので、前の戻り先を残す。
+                // Esc を押さずに別の端末へ移ってから借りたときは、その端末を新しい戻り先にする
+                if self.lease.is_none() || self.model.layout.focused_terminal().is_some() {
+                    self.lease = Some(lease);
+                }
                 effects
             }
             // グループが分からないうちは、同じ名前のセッションがあるかも分からない
