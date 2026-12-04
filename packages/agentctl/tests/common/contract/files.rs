@@ -31,6 +31,10 @@ pub fn files_contract<H: FilesHarness>(make: impl Fn() -> H) {
     assert_eq!(files.resolve(&root.join("a")).unwrap(), root.join("a"));
     assert_eq!(files.resolve(&file).unwrap(), file);
     assert!(files.resolve(&root.join("nope")).is_err());
+    // 無いパスも、そのまま絶対パスにする
+    assert_eq!(files.absolute(&root.join("nope/x")).unwrap(), root.join("nope/x"));
+    let relative = files.absolute(Path::new("nope/x")).unwrap();
+    assert!(relative.is_absolute() && relative.ends_with("nope/x"), "{}", relative.display());
 
     let target = root.join("a");
     let link = root.join("link");

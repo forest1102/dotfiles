@@ -40,8 +40,10 @@ pub fn add(ctx: &Ctx, args: &AddInput) -> Result<Output> {
         return Err(Error::invalid(format!("{} is not a directory", path.display())));
     }
     refuse_if_nix(ctx, &path)?;
+    // `CLAUDE_CONFIG_DIR` に渡す値なので、`~` を展開し、実行した場所を基準に絶対パスにしてから保存する
+    let config_dir = args.config_dir.as_deref().map(|dir| ctx.files.absolute(&expand_home(dir, ctx.home))).transpose()?;
     let mut projects = config::read_user_projects(ctx)?;
-    projects.upsert(path, args.config_dir.clone());
+    projects.upsert(path, config_dir);
     save(ctx, &projects)?;
     Output::of(&entries(ctx)?)
 }
