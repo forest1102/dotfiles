@@ -77,6 +77,30 @@ fn a_list_that_cannot_be_read_keeps_the_rows_shows_why_and_the_next_good_list_cl
 }
 
 #[test]
+fn a_poll_that_brings_the_same_list_or_the_same_failure_does_not_ask_to_redraw() {
+    let mut view = running();
+    view.take_dirty();
+    let failed = || Event::CmdDone { cmd: Cmd::Agentctl(Call::List), result: Err("exit 1: down".into()) };
+
+    view.handle(listed(&two_agents()));
+    assert!(view.take_dirty(), "a new list is drawn");
+    view.handle(listed(&two_agents()));
+    assert!(!view.take_dirty(), "the same list again changes nothing on the screen");
+
+    view.handle(failed());
+    assert!(view.take_dirty(), "the failure is shown");
+    view.handle(failed());
+    assert!(!view.take_dirty(), "the same failure again changes nothing on the screen");
+    view.handle(listed(&two_agents()));
+    assert!(view.take_dirty(), "the next good list takes the failure away");
+
+    view.handle(listed(&[agent("main", 2, 7, AgentState::Idle)]));
+    assert!(view.take_dirty(), "a changed list is drawn");
+    view.handle(Event::CmdDone { cmd: Cmd::Agentctl(Call::Open { path: "a".into(), cwd: "/w".into() }), result: Ok(String::new()) });
+    assert!(view.take_dirty(), "the result of any other command is drawn as before");
+}
+
+#[test]
 fn a_hint_goes_away_with_the_next_key() {
     let mut view = running();
     view.handle(Event::CmdDone {

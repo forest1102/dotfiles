@@ -476,9 +476,12 @@ impl View {
     }
 
     fn cmd_done(&mut self, cmd: Cmd, result: Result<String, String>) -> Vec<Fx> {
+        // 2 秒ごとの一覧は、一覧かヒントが変わったときだけ描き直す（`listed` が決める）
+        if cmd == Cmd::Agentctl(Call::List) {
+            return self.listed(result);
+        }
         self.dirty = true;
         match (cmd, result) {
-            (Cmd::Agentctl(Call::List), result) => return self.listed(result),
             (Cmd::ShepPs, result) => return self.shep_listed(result),
             (Cmd::Agentctl(Call::Projects), result) => {
                 match result.and_then(|out| serde_json::from_str::<Vec<Project>>(&out).map_err(|e| format!("agentctl projects: {e}"))) {
