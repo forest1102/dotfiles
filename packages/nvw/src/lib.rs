@@ -72,8 +72,38 @@ pub fn sanitize_worktree_name(value: &str) -> String {
     }
 }
 
-pub fn main_root_from_git_common_dir(git_common_dir: &Path) -> Option<PathBuf> {
-    git_common_dir.parent().map(Path::to_path_buf)
+/// `git` に渡すと、今の worktree のルート、git dir、common dir の 3 行を絶対パスで返す引数。
+/// `main_root` に渡す 3 つの値をこの順で読む（後ろに引数を足しても、この 3 行は先頭に来る）。
+pub const REPO_PATHS_ARGS: [&str; 5] = [
+    "rev-parse",
+    "--path-format=absolute",
+    "--show-toplevel",
+    "--git-dir",
+    "--git-common-dir",
+];
+
+/// メインの worktree のルート。`toplevel`、`git_dir`、`common_dir` は `REPO_PATHS_ARGS` の 3 行。
+///
+/// - git dir と common dir が同じなら、メインの worktree の中にいるので `toplevel`。
+/// - 違っていて common dir の名前が `.git` なら、その親（ふつうのリポジトリの linked worktree）。
+///   ここまでは git を余計に起動しない。
+/// - それ以外は、common dir の `core.worktree` から求める（submodule は `.git/modules/<name>` に置かれる）。
+/// - それも無ければ、bare のリポジトリなら今と同じく common dir の親。--separate-git-dir のリポジトリは、
+///   メインの worktree の場所を git dir に残さず git 自身も知らないので、誤ったパスを返さずに `None`。
+pub fn main_root(toplevel: &Path, git_dir: &Path, common_dir: &Path) -> Option<PathBuf> {
+    if git_dir == common_dir {
+        return Some(toplevel.to_path_buf());
+    }
+    if common_dir.file_name() == Some(".git".as_ref()) {
+        return common_dir.parent().map(Path::to_path_buf);
+    }
+    if let Ok(root) = git_output(common_dir, ["rev-parse", "--show-toplevel"]) {
+        return Some(PathBuf::from(root));
+    }
+    let bare = git_output(common_dir, ["rev-parse", "--is-bare-repository"])
+        .is_ok_and(|bare| bare == "true");
+    bare.then(|| common_dir.parent().map(Path::to_path_buf))
+        .flatten()
 }
 
 pub fn worktree_path(main_root: &Path, branch: &str) -> PathBuf {
@@ -134,15 +164,16 @@ pub fn init_environment(
 }
 
 pub fn ensure_worktree(cwd: &Path, branch: &str, base: &str) -> Result<PathBuf, NvwError> {
-    if !git_status(cwd, ["rev-parse", "--show-toplevel"]) {
+    let Ok(paths) = git_output(cwd, REPO_PATHS_ARGS) else {
         return Err(NvwError::new("nvw: not inside a git repository"));
-    }
-
-    let git_common_dir = PathBuf::from(git_output(
-        cwd,
-        ["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )?);
-    let Some(main_root) = main_root_from_git_common_dir(&git_common_dir) else {
+    };
+    let mut lines = paths.lines().map(Path::new);
+    let (Some(toplevel), Some(git_dir), Some(git_common_dir)) =
+        (lines.next(), lines.next(), lines.next())
+    else {
+        return Err(NvwError::new("nvw: not inside a git repository"));
+    };
+    let Some(main_root) = main_root(toplevel, git_dir, git_common_dir) else {
         return Err(NvwError::new(format!(
             "nvw: could not determine main worktree from {}",
             git_common_dir.display()
