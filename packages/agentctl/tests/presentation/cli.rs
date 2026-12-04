@@ -1,7 +1,7 @@
 //! `src/presentation/cli.rs`: clap の定義の整合と、部品どうしの約束（agentctl-agents が `agentctl_types::Call` で組み立てる引数を、agentctl が同じ `Call` に読み戻せる）。
 
 use agentctl::core::commands::Request;
-use agentctl::presentation::cli::{self, Cli, Command, Target};
+use agentctl::presentation::cli::{self, Cli, Command};
 use agentctl_types::contract::calls;
 use agentctl_types::{Call, Split};
 use clap::CommandFactory;
@@ -98,10 +98,6 @@ fn read_call(argv: &[String]) -> Result<Call, String> {
         Command::Open(a) => {
             require(!json, "no --json")?;
             Call::Open { path: a.path, cwd: a.cwd }
-        }
-        Command::Launch(a) => {
-            require(json && a.target == Target::Child && a.base.is_none() && !a.focus, "--json, --target child, no base, no focus")?;
-            Call::Launch { cwd: a.cwd, branch: a.branch }
         }
         Command::NewPane(a) => {
             require(json, "--json")?;
