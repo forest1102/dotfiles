@@ -206,6 +206,26 @@ fn it_refuses_a_socket_directory_too_long_for_a_unix_socket_before_creating_anyt
     assert!(!world.exists(&repo.path.join(".claude")));
 }
 
+/// ソケットの名前はハッシュで長さが決まっているので、収まるかは置き場の長さだけで決まる。
+/// 置き場が `/` と 75 文字なら、ソケットのパスは 76 + `/nvim-<16 桁>.sock` の 27 で上限の 103 バイトちょうど。
+#[test]
+fn the_socket_directory_may_be_as_long_as_a_unix_socket_allows_and_no_longer() {
+    let mut world = World::new();
+    let repo = world.repo("repo");
+    world.socket_dir = PathBuf::from(format!("/{}", "s".repeat(75)));
+
+    let out = launch(&world, &repo.path, "new", "feat", &[]).json();
+
+    assert_eq!(out["nvim_socket"].as_str().unwrap().len(), 103);
+
+    world.socket_dir = PathBuf::from(format!("/{}", "s".repeat(76)));
+    let run = launch(&world, &repo.path, "new", "other", &[]);
+
+    assert_eq!(run.kind(), Kind::Invalid);
+    assert!(run.error().message.contains("104 bytes"), "{}", run.error().message);
+    assert_eq!(repo.branches(), ["feat", "main"]);
+}
+
 #[test]
 fn it_removes_a_stale_socket_left_by_a_neovim_that_is_gone() {
     let world = World::new();
