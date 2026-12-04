@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use agentctl::core::domain::groups::SessionInfo;
+use agentctl::core::domain::pane::PaneInfo;
 use agentctl::core::error::{Error, Result};
-use agentctl::core::ports::zellij::{PaneInfo, Zellij};
+use agentctl::core::ports::zellij::Zellij;
 use agentctl_types::Split;
 
 mod layout;

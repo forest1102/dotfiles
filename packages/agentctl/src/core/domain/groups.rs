@@ -3,7 +3,7 @@ use anodized::spec;
 use serde::Serialize;
 
 /// セッション名の最大の長さ。ソケットのパスに入るため、長すぎると Zellij が作れない。
-pub const MAX_NAME_LEN: usize = 48;
+const MAX_NAME_LEN: usize = 48;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionInfo {

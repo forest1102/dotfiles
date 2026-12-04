@@ -1,6 +1,6 @@
 //! Zellij のレイアウト（KDL）を作る唯一の場所。
 
-pub fn kdl_string(value: &str) -> String {
+fn kdl_string(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     out.push('"');
     for ch in value.chars() {
@@ -87,7 +87,7 @@ pub fn tab(plugins: &Plugins, agentctl: &str, args: &[&str], cwd: &str, nvim_soc
 }
 
 /// セッションの既定のレイアウト。最初のタブと、あとから開くタブにも枠を付ける。
-pub fn session_default(plugins: &Plugins) -> String {
+pub fn default_session(plugins: &Plugins) -> String {
     let template = |name: &str, inner: &str| indent(&format!("{name} {{\n{}}}", indent(&frame(plugins, inner), 1)), 1);
     format!(
         "layout {{\n{}{}    tab {{\n        pane\n    }}\n}}\n",

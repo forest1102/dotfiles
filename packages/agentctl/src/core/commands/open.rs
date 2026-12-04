@@ -9,10 +9,10 @@ use crate::core::domain::nvim::{listens_on, nvim_socket};
 use crate::core::error::{Error, Result};
 
 #[derive(Debug, PartialEq, Eq)]
-pub struct Location {
-    pub path: String,
-    pub line: Option<u32>,
-    pub column: Option<u32>,
+struct Location {
+    path: String,
+    line: Option<u32>,
+    column: Option<u32>,
 }
 
 fn numeric_suffix(value: &str) -> Option<(&str, u32)> {
@@ -23,7 +23,7 @@ fn numeric_suffix(value: &str) -> Option<(&str, u32)> {
     Some((rest, digits.parse().ok()?))
 }
 
-pub fn parse_location(value: &str) -> Location {
+fn parse_location(value: &str) -> Location {
     let (path, line, column) = match numeric_suffix(value) {
         Some((rest, last)) => match numeric_suffix(rest) {
             Some((path, line)) => (path, Some(line), Some(last)),
@@ -39,7 +39,7 @@ fn vim_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
-pub fn remote_expr(path: &str, line: Option<u32>, column: Option<u32>) -> String {
+fn remote_expr(path: &str, line: Option<u32>, column: Option<u32>) -> String {
     let mut expr = format!("execute('edit ' . fnameescape({}))", vim_quote(path));
     if let Some(line) = line {
         expr.push_str(&format!(" . cursor({line},{}) . execute('normal! zz')", column.unwrap_or(1)));
