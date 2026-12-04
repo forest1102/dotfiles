@@ -111,6 +111,8 @@ tasks:
     description: |
       `StatusCheck` に `#[serde(default)] pub ignored: usize` を足し、`files` には変更されたパスだけを入れる（FR-3 の読み替え、research の決定 8）。
       「N ignored files」の行を作るのは WS-B の popup（X5、task-37）で、WS-A では作らない。
+      `StatusCheck` に項目を足すと、agentctl-agents の `tests/core/roles/popup.rs` にある `..StatusCheck::default()` を使わない構造体リテラル 2 か所がコンパイルできなくなる。
+      どのコミットでも `cargo test --workspace` を通すため（NFR-2）、この 2 か所に `..StatusCheck::default()` を足す変更だけを、同じコミットで WS-A が行う（NFR-3 の例外。期待値は変えない）。
     state: "Todo"
     complexity: "Low"
     dependencies: []
@@ -120,12 +122,14 @@ tasks:
       - "`dirty=false` のとき、`files` は空になる"
       - "`ignored` の無い古い JSON を、`ignored=0` として読める"
       - "既存の status_check のテストの期待値を変えたのは、この修正の対象（files の最後の文字列）だけである"
+      - "agentctl-agents がそのままコンパイルでき、テストが期待値を変えずに通る。WS-B の担当のファイルの変更は、`tests/core/roles/popup.rs` の 2 つの構造体リテラルに `..StatusCheck::default()` を足すことだけで、コミットの本文にその理由を書いている"
     tdd:
       red:
         - "`tests/core/commands/status_check.rs` に、変更が無く ignored のファイルが 2 つある worktree で `files` が空、`ignored` が 2 になるテストを足し、今のコードで失敗することを確かめる"
         - "`ignored` の無い JSON を読むテストを足す"
       green:
         - "`StatusCheck` に `ignored` を足し、`files` への文字列の追加を消す"
+        - "agentctl-agents の `tests/core/roles/popup.rs` の 2 つの構造体リテラルに `..StatusCheck::default()` を足す"
       refactor:
         - "コミットの本文に、修正前に失敗したテストと、popup の表示は WS-B の X5 で直すことを書く"
     estimatedEffort: "1.5h"
@@ -217,7 +221,7 @@ tasks:
       red:
         - "`packages/nvw/tests/lib.rs` に、$TMPDIR に submodule と --separate-git-dir のリポジトリを作り、メインと linked worktree の中からルートを求めるテストを足し、今のコードで submodule の場合が `.git/modules` を返して失敗することを確かめる"
         - "`packages/agentctl/tests/infrastructure/git.rs` にも同じ形のテストと、submodule のメインで remove が断るテストを足し、失敗することを確かめる"
-        - "偽の git の呼び出しの記録で、ふつうのリポジトリでは rev-parse を 1 回だけ呼ぶことを確かめるテストを足す"
+        - "`tests/common/real.rs` の `script` で本物の git を包んで起動の回数をファイルに書くスクリプトを作り、PATH の先頭に置いて、ふつうのリポジトリとメインの worktree の中では git を 1 回だけ起動することを確かめるテストを足す（`tests/common/fakes/git.rs` は Git の port の偽物で、本物の実装の git の起動は見えないため）"
       green:
         - "nvw の lib に `main_root` と、rev-parse の 3 つの値を読む関数を置き、agentctl と nvw の両方をそれに乗り換える"
       refactor:
@@ -360,6 +364,7 @@ tasks:
       - "task-4"
     acceptanceCriteria:
       - "`MAX_FILES` の定義が 1 つだけになっている"
+      - "domain に足した切り捨ての関数に `#[spec]` が付き、`--cfg anodized_panic` のテストで検査されている（NFR-4）"
       - "remove と status_check の既存のテストが、期待値を変えずに通る"
     tdd:
       red:
@@ -400,6 +405,7 @@ tasks:
     acceptanceCriteria:
       - "`file_name()` を lossy に文字列にする処理の定義が 1 つだけになっている"
       - "先頭の語の basename を取る処理の定義が 1 つだけになっている"
+      - "domain に足した 2 つの関数に `#[spec]` が付き、`--cfg anodized_panic` のテストで検査されている（NFR-4）"
       - "既存のテストが期待値を変えずに通る"
     tdd:
       red:
@@ -552,8 +558,8 @@ tasks:
       - "`find packages -name mod.rs` の結果が `packages/agentctl/tests/common/mod.rs` だけである"
       - "`nix flake check --impure` と `darwin-rebuild build` が通る（agentctl-types の wasm のビルドを含む）"
       - "`rg 'Call::Launch|session_default' packages/` がコードから何も返さない"
-      - "差分が WS-A の担当のファイルだけで、`specs/` を含まない"
-      - "PR の本文に、A7 で --separate-git-dir の linked worktree ではエラーにすること、A3 の `files` の変更と X5 の WS-B での取り込みを書いている"
+      - "差分が WS-A の担当のファイルと、task-4 の agentctl-agents のテストの 2 つの構造体リテラルだけで、`specs/` を含まない"
+      - "PR の本文に、A7 で --separate-git-dir の linked worktree ではエラーにすること、A3 の `files` の変更と X5 の WS-B での取り込み、agentctl-agents のテストに触れた理由を書いている"
     tdd: null
     estimatedEffort: "1.5h"
 

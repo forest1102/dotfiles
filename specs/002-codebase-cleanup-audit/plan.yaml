@@ -212,7 +212,7 @@ content: |
 
   | 系統 | ブランチ（main から切る） | 担当するファイル | 先に要るマージ |
   | ---- | ------------------------- | ---------------- | -------------- |
-  | WS-A | `feat/002-ws-a-agentctl` | packages/agentctl/**、packages/agentctl-types/**、packages/nvw/src/**、ルートの Cargo.toml と Cargo.lock | なし |
+  | WS-A | `feat/002-ws-a-agentctl` | packages/agentctl/**、packages/agentctl-types/**、packages/nvw/src/**、ルートの Cargo.toml と Cargo.lock（A3 のときだけ、agentctl-agents のテストの構造体リテラル 2 か所） | なし |
   | WS-B | `feat/002-ws-b-zellij-plugins` | packages/zellij-plugin-kit/**、packages/zellij-workspaces/**、packages/agentctl-agents/**（X1 のときだけ、ルートの Cargo.lock の 1 行） | X1、X5 は WS-A |
   | WS-C | `feat/002-ws-c-nix-neovim` | flake.nix、lib/**、modules/**、README.md、packages/nvw/Cargo.toml と Cargo.lock | C7 は WS-A、X3 は WS-B |
 
@@ -303,7 +303,8 @@ content: |
   | `programs.neovim.finalPackage` を `-u NORC` で起動しても、プラグインが packpath に載らない | phase-6 の最初に確かめる。載らなければ、home-manager と同じ plugins の一覧を共有する `pkgs.neovim.override` の派生物で check を走らせる |
   | WS-A の X5 の型の変更だけがマージされ、WS-B のマージまで popup から ignored の行が消える | 本番に入るのは darwin-rebuild のときだけなので、3 つの PR をすべてマージしてから反映する。WS-B の PR の本文にこのことを書く |
   | A7 の修正で、--separate-git-dir の linked worktree の中では agentctl と nvw がエラーを返すようになる | 誤ったパスに worktree を作るより安全な振る舞いとして、research の Open Questions の 2 で決めた。エラー文にメインのルートを求められない理由を含め、コミットの本文と PR に書く |
-  | A7 の修正で、ふつうのリポジトリでの git の呼び出しが増え、`agentctl list` のポーリングが遅くなる | ふつうのリポジトリとメインの worktree の中では git を 1 回しか呼ばないことを、偽の git（`tests/common/fakes/git.rs`）の呼び出しの記録で確かめる |
+  | A7 の修正で、ふつうのリポジトリでの git の呼び出しが増え、`agentctl list` のポーリングが遅くなる | ふつうのリポジトリとメインの worktree の中では git を 1 回しか起動しないことを、本物の git を包んで起動を数えるスクリプト（`tests/common/real.rs` の `script`）を PATH の先頭に置いて確かめる。`tests/common/fakes/git.rs` は port の偽物なので、本物の実装の git の起動は数えられない |
+  | A3 で `StatusCheck` に項目を足すと、agentctl-agents のテストの構造体リテラル 2 か所がコンパイルできなくなり、WS-A のコミットで `cargo test --workspace` が落ちる | 同じコミットで、WS-A が `tests/core/roles/popup.rs` の 2 か所に `..StatusCheck::default()` を足す。NFR-3 の例外として、期待値を変えないテストの 1 行ずつに限り、コミットの本文と WS-A の PR に書く。WS-B は main を取り込むときに、B3 と B9 で動かした popup のテストとの衝突を解く |
   | 削除や構造の変更で、外から見える振る舞いが変わる（NFR-1） | 既存のテストの期待値を変えずに通す。CLI のヘルプと引数（A12、A17、X2）は `tests/presentation/cli.rs`、pipe の名前と中身（B14）は両プラグインのテストで確かめる。足りなければ先に今の振る舞いを固定するテストを足す |
   | B2 の汎用の Host で、`register_plugin!` が型引数付きの型を受けない、または wasm のビルドで問題が出る | B2 の最初に `register_plugin!(Host<Workspaces>)` だけを書いて wasm32-wasip1 向けにビルドする。通らなければ、各プラグインに `type Plugin = Host<Workspaces>;` の別名を置いて渡す |
   | WS-B の X1 で、ルートの Cargo.lock を WS-A 以外が変える | Agent Assignment の「WS-A のマージ後に行う」に当たる例外として、WS-B の PR の本文に書く。変わるのは zellij-workspaces の dependencies の 1 行だけであることを `git diff Cargo.lock` で確かめる |
