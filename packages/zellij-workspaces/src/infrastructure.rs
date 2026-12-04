@@ -71,7 +71,8 @@ fn subscriptions(mode: Mode) -> Vec<EventType> {
             EventType::Mouse,
         ]),
         Mode::Bar => events.push(EventType::ModeUpdate),
-        Mode::Popup => events.extend([EventType::RunCommandResult, EventType::Key, EventType::Mouse]),
+        // 浮動メニューはコマンドを走らせない（問い合わせの項目を持たない）ので、キーとマウスだけを受ける
+        Mode::Popup => events.extend([EventType::Key, EventType::Mouse]),
     }
     events
 }
@@ -390,6 +391,11 @@ mod tests {
 
     use super::*;
     use crate::core::model::Place;
+
+    #[test]
+    fn the_popup_listens_only_to_the_keys_and_the_mouse() {
+        assert_eq!(subscriptions(Mode::Popup), [EventType::PermissionRequestResult, EventType::Key, EventType::Mouse]);
+    }
 
     #[test]
     fn badges_and_repos_sent_through_pipes_are_read_and_a_message_without_a_body_is_ignored() {
