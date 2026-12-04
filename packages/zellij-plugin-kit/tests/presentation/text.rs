@@ -14,6 +14,8 @@ fn every_final_byte_ends_a_csi_and_the_text_after_it_is_kept() {
 }
 
 proptest! {
+    #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::default() })]
+
     #[test]
     fn only_the_csi_is_removed_whatever_its_parameters_and_final_byte(
         before in "[^\x1b]{0,8}",
