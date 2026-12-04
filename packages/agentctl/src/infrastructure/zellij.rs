@@ -12,11 +12,13 @@ use crate::core::domain::pane_cwd::HOOKED_ENV;
 use crate::core::error::{Error, Result};
 use crate::core::ports::zellij::Zellij;
 
-/// 固まったセッションが一覧全体を止めないよう、セッションを指す呼び出しには時間の上限を付ける。
+/// 固まったセッションが一覧全体や Claude の hook を止めないよう、zellij の呼び出しにはすべて時間の上限を付ける。
 const SESSION_TIMEOUT: Duration = Duration::from_secs(5);
 
-fn zellij_ok(mut command: Command, what: &str) -> Result<()> {
-    let output = command.output().map_err(|error| Error::process(format!("failed to run zellij: {error}")))?;
+fn zellij_ok(mut command: Command, what: &str, timeout: Duration) -> Result<()> {
+    let output = run_with_timeout(&mut command, timeout)
+        .map_err(|error| Error::process(format!("failed to run zellij: {error}")))?
+        .ok_or_else(|| Error::process(format!("zellij {what} timed out")))?;
     if output.status.success() {
         return Ok(());
     }
@@ -25,9 +27,16 @@ fn zellij_ok(mut command: Command, what: &str) -> Result<()> {
 
 pub struct RealZellij {
     pub bin: OsString,
+    /// 1 回の呼び出しの上限。
+    pub timeout: Duration,
 }
 
 impl RealZellij {
+    /// 上限は既定の 5 秒。
+    pub fn new(bin: impl Into<OsString>) -> Self {
+        Self { bin: bin.into(), timeout: SESSION_TIMEOUT }
+    }
+
     /// セッションを指して `zellij action …` を実行し、標準出力を返す。名前は `--session=` でつなぎ、`-` 始まりでも取り違えさせない。
     fn session_action(&self, session: &str, args: &[&str]) -> Result<String> {
         let args: Vec<OsString> = args.iter().map(OsString::from).collect();
@@ -48,7 +57,7 @@ impl RealZellij {
         command.arg("action").args(args);
         let what = args.first().map_or_else(|| "action".into(), |arg| arg.to_string_lossy());
         let place = session.map(|session| format!(" in {session}")).unwrap_or_default();
-        let output = run_with_timeout(&mut command, SESSION_TIMEOUT)
+        let output = run_with_timeout(&mut command, self.timeout)
             .map_err(|error| Error::process(format!("failed to run zellij: {error}")))?
             .ok_or_else(|| Error::process(format!("zellij {what} timed out{place}")))?;
         if !output.status.success() {
@@ -84,7 +93,9 @@ impl Zellij for RealZellij {
         with_value("name", Path::new(name));
         with_value("cwd", cwd);
         with_value("layout", layout_file.path());
-        let output = command.output().map_err(|error| Error::process(format!("failed to run zellij: {error}")))?;
+        let output = run_with_timeout(&mut command, self.timeout)
+            .map_err(|error| Error::process(format!("failed to run zellij: {error}")))?
+            .ok_or_else(|| Error::process("zellij new-tab timed out"))?;
         if !output.status.success() {
             return Err(Error::process(format!("zellij new-tab failed: {}", String::from_utf8_lossy(&output.stderr).trim())));
         }
@@ -132,7 +143,7 @@ impl Zellij for RealZellij {
         }
         command.args(["pipe", "--name", name, "--", payload]);
         let place = session.map(|session| format!(" in {session}")).unwrap_or_default();
-        let output = run_with_timeout(&mut command, SESSION_TIMEOUT)
+        let output = run_with_timeout(&mut command, self.timeout)
             .map_err(|error| Error::process(format!("failed to run zellij: {error}")))?
             .ok_or_else(|| Error::process(format!("zellij pipe timed out{place}")))?;
         if !output.status.success() {
@@ -144,7 +155,7 @@ impl Zellij for RealZellij {
     fn sessions(&self) -> Result<Vec<SessionInfo>> {
         let mut command = Command::new(&self.bin);
         command.args(["list-sessions", "--no-formatting"]);
-        let output = run_with_timeout(&mut command, SESSION_TIMEOUT)
+        let output = run_with_timeout(&mut command, self.timeout)
             .map_err(|error| Error::process(format!("failed to run zellij: {error}")))?
             .ok_or_else(|| Error::process("zellij list-sessions timed out"))?;
         let text = String::from_utf8_lossy(&output.stdout);
@@ -187,7 +198,7 @@ impl Zellij for RealZellij {
         // サーバーは作った側の環境を引き継ぐ。`claude` の目印が漏れると、そのセッションの Claude に hooks が付かなくなる
         command.env_remove(HOOKED_ENV);
         // コマンドはサーバーの起動を待たずに戻る。応えるようになるまでは `session_ready` で確かめる
-        zellij_ok(command, "attach --create-background")
+        zellij_ok(command, "attach --create-background", self.timeout)
     }
 
     fn session_ready(&self, name: &str) -> bool {
@@ -204,14 +215,14 @@ impl Zellij for RealZellij {
             command.arg(arg);
         }
         command.arg("--").arg(name);
-        zellij_ok(command, "action switch-session")
+        zellij_ok(command, "action switch-session", self.timeout)
     }
 
     fn delete_session(&self, name: &str) -> Result<()> {
         let mut command = Command::new(&self.bin);
         command.args(["delete-session", "--force", "--"]).arg(name);
         // 作った直後は、止めたあとの削除が「見つからない」で失敗することがある。セッションが消えていれば目的は果たせている
-        zellij_ok(command, "delete-session").or_else(|error| match self.sessions() {
+        zellij_ok(command, "delete-session", self.timeout).or_else(|error| match self.sessions() {
             Ok(sessions) if sessions.iter().all(|session| session.name != name) => Ok(()),
             _ => Err(error),
         })
