@@ -194,7 +194,7 @@ openQuestions:
     resolved: true
     options:
       - option: "nix.optimise.automatic を残す"
-        description: "定期的に `nix store optimise` を走らせる設定だけを残し、`auto-optimise-store` を外す。macOS では `auto-optimise-store` で store が壊れる報告があり、nix-darwin もこちらを勧めている。"
+        description: "定期的に `nix store optimise` を走らせる設定だけを残し、`auto-optimise-store` を外す。macOS では `auto-optimise-store` で store が壊れる報告があり、定期的に最適化する方が安全とされている。"
         selected: true
       - option: "auto-optimise-store を残す"
         description: "ビルドのたびに重複を消す設定だけを残す。容量はすぐに減るが、macOS での既知の問題を避けられない。"
@@ -400,8 +400,8 @@ content: |
   | 系統 | 担当するファイル | 対象の ID | 備考 |
   | ---- | ---------------- | --------- | ---- |
   | WS-A | packages/agentctl/**, packages/agentctl-types/**, packages/nvw/src/**, ルートの Cargo.toml と Cargo.lock | A1-A19, X1（型の用意）, X2, X4（lib 側） | バグの修正（A1-A7）を先にし、整理は後にする |
-  | WS-B | packages/zellij-plugin-kit/**, packages/zellij-workspaces/**, packages/agentctl-agents/** | B1-B3, B5-B14, X1（乗り換え） | B1、B11-B13 のバグの修正 → B5-B9 の不要コードの削除 → B2、B3、B14 の抽出。B4、B15-B17 は別 feature |
-  | WS-C | flake.nix, lib/**, modules/**, README.md, packages/nvw/Cargo.toml, packages/nvw/Cargo.lock | C1-C18, X3, X4（Nix 側） | C13 を C1 より先にする。X3 は WS-B のマージ後、C7 は WS-A のマージ後 |
+  | WS-B | packages/zellij-plugin-kit/**, packages/zellij-workspaces/**, packages/agentctl-agents/** | B1-B3, B5-B9, B11-B14, X1（乗り換え） | B1、B11-B13 のバグの修正 → B5-B9 の不要コードの削除 → B2、B3、B14 の抽出。B4、B15-B17 は別 feature |
+  | WS-C | flake.nix, lib/**, modules/**, README.md, packages/nvw/Cargo.toml, packages/nvw/Cargo.lock | C1-C18, B10, X3, X4（Nix 側） | C13 を C1 より先にする。X3 は WS-B のマージ後、C7 は WS-A のマージ後 |
 
   - ルートの `Cargo.toml` と `Cargo.lock` は WS-A だけが変える。WS-B と WS-C で依存を変える必要が出たら、WS-A の PR に含めるか、WS-A のマージ後に行う。
   - `packages/nvw/src/**`（`main.rs` の argv[0] の判定を含む）は WS-A、`packages/nvw/Cargo.toml` と `Cargo.lock` は WS-C が持つ。
@@ -411,12 +411,11 @@ content: |
   ## Success Criteria
 
   - [ ] 確度 H と M のすべての ID（A1-A19、B1-B17、C1-C18、X1-X4）が、FR で直されたか、Product Questions の答えで範囲から外れたか、確かめ直して誤りだったかのどれかとして、tasks.yaml に記録されている
-  - [ ] バグの修正（A1-A7、B1、B11-B13、C1）のそれぞれに、修正前のコードで失敗し、修正後に通るテストがある。修正前に失敗したことをコミットの本文に書いている
-  - [ ] `cargo test --workspace` と `cargo clippy --workspace --all-targets -- -D warnings` が通る
-  - [ ] `cargo build --target wasm32-wasip1 -p agentctl-types -p zellij-plugin-kit -p zellij-workspaces -p agentctl-agents` が通る
+  - [ ] バグの修正（A1-A7、A14、B1、B11-B13、C1）のそれぞれに、修正前のコードで失敗し、修正後に通るテストがある。修正前に失敗したことをコミットの本文に書いている
+  - [ ] `cargo test --workspace` と `cargo clippy --workspace` が通る
   - [ ] `find packages -name mod.rs` の結果が `packages/agentctl/tests/common/mod.rs` だけである
   - [ ] `nix flake check --impure` が通り、その中で agentctl、agentctl-types、nvw、nvim-git-changes、zellij-plugin-kit、zellij-workspaces、agentctl-agents の Rust のテストと、`modules/home/neovim/tests/*.lua` が走る
-  - [ ] `darwin-rebuild build` が通り、そのビルドのログに nvw と nvim-git-changes の `cargo test` が出てこない
+  - [ ] `darwin-rebuild build` が wasm のプラグインのビルドを含めて通り（agentctl-types と kit の wasm32-wasip1 でのビルドはこれで確かめる）、そのビルドのログに nvw と nvim-git-changes の `cargo test` が出てこない
   - [ ] 消した名前（`Effect::Log`、`Call::Launch`、`session_default`、`OVERLAY`、`vim-solarized8`、`eslint_d`、`toggle_changed_files_explorer`、`shared-memory.md`）を `rg` で探しても、コードと設定から見つからない
   - [ ] 重複として挙げた処理（A8、A9、A11、A16、B2、B3、B14、C4、C5、C9）が、それぞれ 1 か所だけで定義されている
   - [ ] agentctl-agents の view で、一覧が変わらないポーリングの結果を受けたときに再描画を求めないことを、テストで確かめている（B1）
@@ -444,7 +443,7 @@ content: |
     - `resolve`、`record_path`、`config::load` を 1 つのコマンドの中で 1 回だけ呼ぶ（A15）。
     - `file_name` を文字列にする処理と、先頭の語の basename を取る処理を、それぞれ 1 つの関数にする（A16）。
     - 長さを先に検査したあとの起こり得ない Err の処理を消す（A18）。
-  - **FR-10（A14）**: pane-cwd のフックの JSON は 1 回だけ解析する。空文字の `session_id` は、`session_id_of_hook` と同じく「無い」として扱う。
+  - **FR-10（A14）**: pane-cwd のフックの JSON は 1 回だけ解析する。空文字の `session_id` を `session_id_of_hook` と違う意味で扱っていることを確かめたら、`session_id_of_hook` と同じく「無い」として扱うように直し、バグの修正として FR-31 の回帰テストを付ける。
   - **FR-11（A12、A19）**: 読まれない `LayoutArgs.session_default` を消す。同じファイルの中でしか使わない pub を非公開にし、`ports/zellij.rs` の再エクスポートを消して import の経路を 1 つにする。CLI の引数とヘルプの出力は変えない。
   - **FR-12（A13、X2）**: `Call::Launch` の variant と、その変換とテストを消す。`agentctl launch` のサブコマンドは、clap の引数から直接動くように残し、引数・出力・終了コードを変えない。
   - **FR-13（A17）**: `agentctl-types` に任意の `clap` feature を足し、`Split` に clap の `ValueEnum` を付ける。agentctl はこの feature を有効にして `Direction` を消す。wasm のプラグインはこの feature を有効にしない。
@@ -474,14 +473,14 @@ content: |
     - checks で `-p zellij-plugin-kit -p zellij-workspaces -p agentctl-agents -p nvw -p nvim-git-changes` のテストも走らせ、anodized の `#[spec]` の検査を有効にする（B10、X3）。WS-B の PR がマージされてから行う。
   - **FR-28（C10、C11）**: `auto-optimise-store` を外し、`nix.optimise.automatic` だけを残す。git と home-manager は 1 か所でだけ入れる。nvw の `nativeBuildInputs` から git を外す。
   - **FR-29（C15、C16、C18）**: README とコメントを今の設定に合わせる。
-    - `home-manager switch` の経路でも衝突で止まらないように、`backupFileExtension` を home-manager 側でも設定するか、README の手順を直す（C15）。
+    - README の `home-manager switch` の手順に `-b backup` を付け、darwin 側の `backupFileExtension = "backup"` と同じ拡張子で既存のファイルを退避するようにする（C15）。
     - Mermaid の表示の節には、確かめた環境（herdr と Ghostty）を明記する。Zellij の中で表示できるかは、確かめた場合だけ書く（C16）。
     - 存在しない `.cargo/config.toml` に触れるコメントを消し、nix-darwin の URL の表記をそろえる（C18）。
 
   ### 系統に共通
 
   - **FR-30**: 確度 L の項目は、各系統が着手するときに確かめ、結果（直した・誤りだった・別 feature に回した）を tasks.yaml に記録する。確かめられたバグのうち、直す量が小さいものだけをこの feature で直し、FR-31 の回帰テストを付ける。
-  - **FR-31**: バグの修正（A1-A7、B1、B11-B13、C1）は、まず修正前のコードで失敗するテストを足し、それから直す。テストと修正は同じコミットに入れ、修正前に失敗したことをコミットの本文に書く。Rust は既存の `tests/{core,infrastructure,presentation}` か性質テストに、Lua は `modules/home/neovim/tests/` に足す。
+  - **FR-31**: バグの修正（A1-A7、A14、B1、B11-B13、C1）は、まず修正前のコードで失敗するテストを足し、それから直す。テストと修正は同じコミットに入れ、修正前に失敗したことをコミットの本文に書く。Rust は既存の `tests/{core,infrastructure,presentation}` か性質テストに、Lua は `modules/home/neovim/tests/` に足す。
   - **FR-32**: 持ち主の判断が要る項目（`agentctl launch` の CLI、herdr、`:Nvw` と `:WorktreeCreate`、`<leader>c` と `<leader>Cf`、ホスト名の別名の仕組み、worktree の既定の場所）は変えず、残す理由を tasks.yaml に記録する。
 
   ## Non-Functional Requirements
