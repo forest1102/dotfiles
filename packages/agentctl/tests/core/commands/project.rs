@@ -161,3 +161,22 @@ fn list_shows_the_nix_projects_and_yours() {
         list.as_array().unwrap().iter().map(|p| (p["name"].as_str().unwrap(), p["source"].as_str().unwrap())).collect();
     assert_eq!(sources, [("managed", "nix"), ("mine", "user")]);
 }
+
+/// add と remove は、設定（config.toml と projects.toml）をそれぞれ 1 回だけ読み、保存したあとの一覧は読み直さずに作る。
+#[test]
+fn add_and_remove_read_the_config_and_your_projects_once() {
+    let world = World::new();
+    let managed = world.plain_dir("managed");
+    nix_project(&world, &managed);
+    let mine = world.plain_dir("mine");
+    let projects = world.config_dir_file("projects.toml");
+
+    for args in [["project", "add", p(&mine)], ["project", "remove", p(&mine)]] {
+        let (config_before, projects_before) = (world.files.reads_of(&world.config_file), world.files.reads_of(&projects));
+
+        world.run(&args).json();
+
+        assert_eq!(world.files.reads_of(&world.config_file) - config_before, 1, "{args:?}: config.toml");
+        assert_eq!(world.files.reads_of(&projects) - projects_before, 1, "{args:?}: projects.toml");
+    }
+}

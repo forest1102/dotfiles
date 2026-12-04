@@ -22,8 +22,10 @@ pub fn run(ctx: &Ctx, args: Input) -> Result<Output> {
     if then_shell {
         ctx.jobs.ignore_job_signals();
     }
+    // 実体のディレクトリは、アカウントを決めるときと、再開先を宣言するときの両方で使う
+    let real = ctx.files.resolve(&args.cwd);
     let account = || -> Result<Option<PathBuf>> {
-        let cwd = ctx.files.resolve(&args.cwd)?;
+        let cwd = real.clone()?;
         let repo = ctx.git.repo(&cwd);
         let config = config::load(ctx, repo.as_ref().map(|repo| repo.main_root.as_path()))?;
         let roots = repo.as_ref().map(|repo| (repo.toplevel.as_path(), repo.main_root.as_path()));
@@ -34,8 +36,11 @@ pub fn run(ctx: &Ctx, args: Input) -> Result<Output> {
         None
     });
     // Zellij のペインの中では、Claude が今いるディレクトリを記録する hooks を足す（`new-pane` が読む）。
-    let pane =
-        ctx.zellij_session.zip(ctx.zellij_pane).filter(|(session, pane)| pane_cwd::record_path(ctx.state_dir, session, pane).is_some());
+    let record = ctx
+        .zellij_session
+        .zip(ctx.zellij_pane)
+        .and_then(|(session, pane)| Some((session, pane, pane_cwd::record_path(ctx.state_dir, session, pane)?)));
+    let pane = record.as_ref().map(|(session, pane, _)| (*session, *pane));
     let mark = pane.map(|(session, pane)| pane_cwd::mark(session, pane));
     // `claude` の中でさらに起動した `claude`（同じペイン）は、外側の記録を上書きして消してしまうので、hooks を付けない。
     // 目印は、新しいセッションのサーバーなどにも引き継がれる。その場合は別のペインなので、値が一致しない
@@ -43,17 +48,15 @@ pub fn run(ctx: &Ctx, args: Input) -> Result<Output> {
     // 利用者が `--settings` を渡しているときは、重ねた場合の扱いを確かめられていないので足さない
     let own_settings = pane_cwd::has_settings_flag(&args.args);
     let hooked = mark.is_some() && !nested && !own_settings;
-    if let (Some((session, pane)), false, true) = (pane, nested, own_settings) {
+    if let (Some((_, _, file)), false, true) = (&record, nested, own_settings) {
         // 記録を更新する hooks が無いので、古い記録は拾わせない
-        if let Some(file) = pane_cwd::record_path(ctx.state_dir, session, pane) {
-            ctx.files.remove_file(&file);
-        }
+        ctx.files.remove_file(file);
     }
     // 保存したセッションを再開したとき、このペインは Claude の待機ペインではなく、そのディレクトリで始まる普通のシェルになる。
     // 失敗しても、Claude の起動は止めない
     if let (Some((session, pane)), false) = (pane, nested) {
-        if let (Ok(real), Ok(id)) = (ctx.files.resolve(&args.cwd), pane.parse::<u32>()) {
-            if let Err(error) = ctx.zellij.set_resurrect_command(Some(session), id, &real, ctx.shell) {
+        if let (Ok(real), Ok(id)) = (&real, pane.parse::<u32>()) {
+            if let Err(error) = ctx.zellij.set_resurrect_command(Some(session), id, real, ctx.shell) {
                 eprintln!("agentctl: warning: {error}");
             }
         }
