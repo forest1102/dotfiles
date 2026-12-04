@@ -1,7 +1,7 @@
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 
 use clap::Parser;
 use rmpv::Value;
@@ -182,7 +182,6 @@ pub fn ensure_worktree(cwd: &Path, branch: &str, base: &str) -> Result<PathBuf, 
 
     let worktree_dir = main_root.join(".worktree");
     let worktree_path = worktree_path(&main_root, branch);
-    let init_script = worktree_dir.join("init.sh");
 
     fs::create_dir_all(&worktree_dir).map_err(|error| {
         NvwError::new(format!(
@@ -193,7 +192,14 @@ pub fn ensure_worktree(cwd: &Path, branch: &str, base: &str) -> Result<PathBuf, 
 
     if !worktree_path.exists() {
         add_worktree(cwd, &worktree_path, branch, base)?;
-        run_init_script(&init_script, &main_root, &worktree_path, branch, base);
+        match run_init_script(&main_root, &worktree_path, branch, base) {
+            Ok(Some(status)) if !status.success() => eprintln!(
+                "nvw: warning: .worktree/init.sh failed with exit status {}",
+                status.code().unwrap_or(1)
+            ),
+            Err(error) => eprintln!("nvw: warning: failed to run .worktree/init.sh: {error}"),
+            Ok(_) => {}
+        }
     }
 
     Ok(worktree_path)
@@ -276,9 +282,15 @@ fn normalize_function_args(args: Vec<Value>) -> Vec<Value> {
     args
 }
 
-fn git_status<const N: usize>(cwd: &Path, args: [&str; N]) -> bool {
+/// `branch` のローカルの枝があるか（`worktree_add_args` の `branch_exists`）。agentctl と共有する。
+pub fn branch_exists(cwd: &Path, branch: &str) -> bool {
     Command::new("git")
-        .args(args)
+        .args([
+            "show-ref",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{branch}"),
+        ])
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -313,14 +325,9 @@ fn add_worktree(
     branch: &str,
     base: &str,
 ) -> Result<(), NvwError> {
-    let branch_ref = format!("refs/heads/{branch}");
-    let branch_exists = git_status(
-        cwd,
-        ["show-ref", "--verify", "--quiet", branch_ref.as_str()],
-    );
     let output = Command::new("git")
         .args(worktree_add_args(
-            branch_exists,
+            branch_exists(cwd, branch),
             worktree_path,
             branch,
             base,
@@ -339,39 +346,28 @@ fn add_worktree(
     }
 }
 
-fn run_init_script(
-    init_script: &Path,
+/// リポジトリの `.worktree/init.sh`（依存のインストールなど）を、新しい worktree で走らせる。agentctl と共有する。
+/// 標準入力は渡さない（rplugin の標準入力は RPC の通り道）。標準出力は、nvw は RPC の応答に、agentctl は JSON に使うので、
+/// スクリプトの出力は標準エラーへ回す。スクリプトが無ければ `Ok(None)`。失敗しても worktree は残すので、知らせ方は呼ぶ側が決める。
+pub fn run_init_script(
     main_root: &Path,
     worktree_path: &Path,
     branch: &str,
     base: &str,
-) {
+) -> std::io::Result<Option<ExitStatus>> {
+    let init_script = main_root.join(".worktree/init.sh");
     if !init_script.is_file() {
-        return;
+        return Ok(None);
     }
 
-    let mut command = Command::new("sh");
-    command.arg(init_script).current_dir(worktree_path);
-    // rplugin の標準入力は RPC の通り道なので渡さない。標準出力は RPC の応答に使うため、スクリプトの出力は標準エラーへ回す
-    command
+    Command::new("sh")
+        .arg(init_script)
+        .current_dir(worktree_path)
         .stdin(Stdio::null())
-        .stdout(Stdio::from(std::io::stderr()));
-    for (key, value) in init_environment(main_root, worktree_path, branch, base) {
-        command.env(key, value);
-    }
-
-    match command.status() {
-        Ok(status) if status.success() => {}
-        Ok(status) => {
-            eprintln!(
-                "nvw: warning: .worktree/init.sh failed with exit status {}",
-                status.code().unwrap_or(1)
-            );
-        }
-        Err(error) => {
-            eprintln!("nvw: warning: failed to run .worktree/init.sh: {error}");
-        }
-    }
+        .stdout(Stdio::from(std::io::stderr()))
+        .envs(init_environment(main_root, worktree_path, branch, base))
+        .status()
+        .map(Some)
 }
 
 fn command_error(fallback: &str, stderr: &[u8]) -> NvwError {
