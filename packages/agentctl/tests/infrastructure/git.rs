@@ -128,3 +128,38 @@ fn files_with_quoted_names_are_listed_without_the_quotes() {
 
     assert_eq!(RealGit.changed_files(&wt).unwrap(), ["new file.txt"]);
 }
+
+#[test]
+fn a_renamed_file_is_listed_once_by_its_new_path() {
+    let world = RealWorld::new();
+    let (_, wt) = add_worktree(&world, "feat", "HEAD");
+    write(&wt.join("a b.txt"), "x\n");
+    git(&wt, &["add", "a b.txt"]);
+    commit_in(&wt, "add");
+    git(&wt, &["mv", "a b.txt", "c d.txt"]);
+
+    assert_eq!(RealGit.changed_files(&wt).unwrap(), ["c d.txt"]);
+}
+
+#[test]
+fn a_path_with_japanese_or_quote_characters_is_listed_as_it_is() {
+    let world = RealWorld::new();
+    let (_, wt) = add_worktree(&world, "feat", "HEAD");
+    write(&wt.join("日本語のファイル.txt"), "x");
+    write(&wt.join("say \"hi\" \\ there.txt"), "x");
+
+    let mut changed = RealGit.changed_files(&wt).unwrap();
+    changed.sort();
+
+    assert_eq!(changed, ["say \"hi\" \\ there.txt", "日本語のファイル.txt"]);
+}
+
+#[test]
+fn an_untracked_directory_is_still_one_entry() {
+    let world = RealWorld::new();
+    let (_, wt) = add_worktree(&world, "feat", "HEAD");
+    write(&wt.join("dd/a.txt"), "x");
+    write(&wt.join("dd/b.txt"), "x");
+
+    assert_eq!(RealGit.changed_files(&wt).unwrap(), ["dd/"]);
+}

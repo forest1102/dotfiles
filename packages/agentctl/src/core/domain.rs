@@ -7,5 +7,6 @@ pub mod naming;
 pub mod nvim;
 pub mod pane;
 pub mod pane_cwd;
+pub mod porcelain;
 pub mod shell;
 pub mod worktree;
