@@ -23,14 +23,14 @@ pub fn may_be_claude(pane: &PaneInfo, names: &[String]) -> bool {
 
 /// `pane_command`（前面のプロセスの argv を空白でつないだ文字列）の先頭の語の basename が、
 /// `names` のどれかなら Claude のペイン。引数は見ない（`vim claude.txt` を誤認しない）。
-pub fn is_claude_pane(pane_command: &str, names: &[String]) -> bool {
+fn is_claude_pane(pane_command: &str, names: &[String]) -> bool {
     let program = pane_command.split_whitespace().next().unwrap_or("");
     let name = program.rsplit('/').next().unwrap_or("");
     names.iter().any(|candidate| candidate == name)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Region {
+enum Region {
     OscTitle,
     AfterLastHorizontalRule,
     BottomNonEmptyLines(usize),
@@ -74,7 +74,7 @@ fn is_horizontal_rule(line: &str) -> bool {
         _ => true,
     },
 )]
-pub fn region_text(region: Region, title: &str, screen: &str) -> String {
+fn region_text(region: Region, title: &str, screen: &str) -> String {
     let lines: Vec<&str> = screen.lines().collect();
     let rules: Vec<usize> = lines.iter().enumerate().filter(|(_, line)| is_horizontal_rule(line)).map(|(index, _)| index).collect();
     match region {

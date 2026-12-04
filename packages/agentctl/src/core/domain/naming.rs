@@ -1,9 +1,9 @@
 use anodized::spec;
 
-pub const MAX_BRANCH_LEN: usize = 80;
+const MAX_BRANCH_LEN: usize = 80;
 
 /// `git check-ref-format --branch` が受け付ける名前か（`@` 単体や `-` 始まりも除く）。
-pub fn is_valid_branch(name: &str) -> bool {
+fn is_valid_branch(name: &str) -> bool {
     let bad_char = |c: char| c.is_control() || matches!(c, ' ' | '~' | '^' | ':' | '?' | '*' | '[' | '\\');
     !name.is_empty()
         && name != "@"

@@ -225,12 +225,16 @@ pub struct ProjectRemoveArgs {
     pub path: PathBuf,
 }
 
+/// 出せるレイアウトはセッションの既定の 1 つだけなので、`--default` は必須の指定として受け付けるだけで、値は読まない。
 #[derive(Debug, Args)]
-pub struct LayoutArgs {
-    /// The session's default layout (frame for every tab).
-    #[arg(long = "default", required = true)]
-    pub session_default: bool,
-}
+#[command(arg(
+    clap::Arg::new("default")
+        .long("default")
+        .required(true)
+        .action(clap::ArgAction::SetTrue)
+        .help("The session's default layout (frame for every tab)")
+))]
+pub struct LayoutArgs {}
 
 impl From<Target> for usecases::launch::Target {
     fn from(target: Target) -> Self {

@@ -1,6 +1,7 @@
 use std::time::Duration;
 
-use agentctl::core::ports::zellij::{PaneInfo, Zellij};
+use agentctl::core::domain::pane::PaneInfo;
+use agentctl::core::ports::zellij::Zellij;
 
 pub trait ZellijHarness {
     type Z: Zellij;
