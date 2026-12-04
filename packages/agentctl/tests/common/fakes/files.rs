@@ -13,6 +13,8 @@ struct State {
     private: BTreeSet<PathBuf>,
     symlinks: BTreeMap<PathBuf, PathBuf>,
     foreign: BTreeSet<PathBuf>,
+    /// 今のディレクトリ（`absolute` の基準）。既定は `/`。
+    cwd: Option<PathBuf>,
 }
 
 #[derive(Clone, Default)]
@@ -84,6 +86,10 @@ impl FakeFiles {
         resolved
     }
 
+    pub fn set_cwd(&self, dir: &Path) {
+        self.0.borrow_mut().cwd = Some(dir.to_path_buf());
+    }
+
     pub fn is_private(&self, dir: &Path) -> bool {
         self.0.borrow().private.contains(dir)
     }
@@ -118,6 +124,11 @@ impl Files for FakeFiles {
         } else {
             Err(failure("resolve", path, "No such file or directory"))
         }
+    }
+
+    fn absolute(&self, path: &Path) -> Result<PathBuf> {
+        let cwd = self.0.borrow().cwd.clone().unwrap_or_else(|| PathBuf::from("/"));
+        Ok(cwd.join(path))
     }
 
     fn is_dir(&self, path: &Path) -> bool {

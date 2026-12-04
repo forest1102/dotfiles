@@ -64,6 +64,22 @@ fn the_projects_you_add_are_kept_in_projects_toml_next_to_the_config() {
     assert!(saved.contains(p(&mine)), "{saved}");
 }
 
+/// `CLAUDE_CONFIG_DIR` に渡す値なので、`~` を残したり、実行した場所によって意味が変わる相対パスのまま保存したりしない。
+#[test]
+fn add_saves_the_account_directory_with_the_tilde_expanded_and_relative_to_where_it_ran() {
+    let world = World::new();
+    let mine = world.plain_dir("mine");
+    let theirs = world.plain_dir("theirs");
+    let saved = || world.files.text(&world.config_dir_file("projects.toml")).unwrap();
+
+    world.run(&["project", "add", p(&mine), "--config-dir", "~/.claude-mine"]).json();
+    world.run(&["project", "add", p(&theirs), "--config-dir", "accounts/theirs"]).json();
+
+    assert!(saved().contains(&format!("\"{}\"", p(&world.home.join(".claude-mine")))), "{}", saved());
+    assert!(saved().contains(&format!("\"{}\"", p(&world.root.join("accounts/theirs")))), "{}", saved());
+    assert!(!saved().contains('~'), "{}", saved());
+}
+
 #[test]
 fn add_expands_a_tilde_in_the_path() {
     let world = World::new();
