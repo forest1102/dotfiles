@@ -218,11 +218,30 @@ in
         return $__status
       }
 
+      # Zellij 0.46.0 のクライアントは、セッションを切り替えるたびに signal_listener のスレッドを作り直し、古いスレッドとそのソケット 2 つを閉じない（upstream の不具合）。
+      # Ghostty のシェルが受け継ぐ上限（launchd の既定の 256）では、100 回ほど切り替えると "Too many open files" になり、
+      # 次の切り替えでセッションの索引が開けずに別名のサーバーを立てようとして、クライアントが panic する。
+      # zellij（とそこから立ち上がるサーバー）だけ、開けるファイルの数の上限を上げて起動する。シェル自身の上限は変えない
+      __zellij_with_nofile() {
+        (
+          local __want=10240 __soft __hard
+          __soft="$(ulimit -Sn)"
+          __hard="$(ulimit -Hn)"
+          if [[ "$__hard" != unlimited ]] && (( __hard < __want )); then
+            __want=$__hard
+          fi
+          if [[ "$__soft" != unlimited ]] && (( __soft < __want )); then
+            ulimit -Sn "$__want" 2>/dev/null
+          fi
+          command zellij "$@"
+        )
+      }
+
       # 引数なしの zellij は、カレントディレクトリ名のセッション（グループ）に入る（無ければ作る）。
       # Zellij の中ではネストさせない。引数があればそのまま zellij に渡す。
       zellij() {
         if (( $# > 0 )); then
-          command zellij "$@"
+          __zellij_with_nofile "$@"
           return
         fi
         if [[ -n "''${ZELLIJ:-}" ]]; then
@@ -236,7 +255,7 @@ in
         while [[ "$__name" == -* ]]; do __name="''${__name#-}"; done
         while [[ "$__name" == *- ]]; do __name="''${__name%-}"; done
         [[ -z "$__name" ]] && __name=home
-        command zellij attach --create "$__name"
+        __zellij_with_nofile attach --create "$__name"
       }
     '';
   };
