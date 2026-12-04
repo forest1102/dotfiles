@@ -67,11 +67,13 @@ impl RealPorts {
         let plugin = |var: &str, file: &str| env_path(var).unwrap_or_else(|| config_home.join("zellij/plugins").join(file));
         let workspaces_wasm = plugin("AGENTCTL_WORKSPACES_WASM", "zellij-workspaces.wasm");
         let agents_wasm = plugin("AGENTCTL_AGENTS_WASM", "agentctl-agents.wasm");
+        // claude を直接起動する経路（RealClaude）と、端末の前面のジョブとして起動する経路（RealJobs）で同じものを使う
+        let claude_bin = env_or("AGENTCTL_CLAUDE_BIN", "claude");
         Ok(Self {
             git: RealGit,
             zellij: RealZellij::new(env_or("AGENTCTL_ZELLIJ_BIN", "zellij")),
             clock: RealClock,
-            claude: RealClaude { bin: env_or("AGENTCTL_CLAUDE_BIN", "claude") },
+            claude: RealClaude { bin: claude_bin.clone() },
             editor: RealEditor::new(env_or("AGENTCTL_NVIM_BIN", "nvim")),
             files: RealFiles,
             config_file: env_path("AGENTCTL_CONFIG").unwrap_or_else(|| config_home.join("agentctl/config.toml")),
@@ -83,7 +85,7 @@ impl RealPorts {
             stdin: RealStdin,
             hooked_pane: env_string(pane_cwd::HOOKED_ENV),
             shell: env_or("AGENTCTL_SHELL", "zsh").to_string_lossy().into_owned(),
-            jobs: RealJobs::new(env_or("AGENTCTL_CLAUDE_BIN", "claude")),
+            jobs: RealJobs::new(claude_bin),
             workspaces_wasm,
             agents_wasm,
             socket_dir: nvim::socket_dir(env_path("XDG_RUNTIME_DIR").as_deref(), &home),
