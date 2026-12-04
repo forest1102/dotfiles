@@ -134,9 +134,11 @@ herdr にあって Zellij に対応がないもの: 設定画面（herdr の `s`
 | プラグイン | 場所 | 役割 |
 | --- | --- | --- |
 | `zellij-workspaces` | 左の列の上 / 下のバー / セッションに 1 つの daemon | グループ（セッション）→ リポジトリ → worktree → タブの木（worktree の行は、そこでタブが開いている間だけ出る）。タブの切り替え・名前変更・閉じる・リポジトリでの新規タブ・worktree の作成と削除（メニューの `New worktree` / `Delete worktree`）。daemon はタブ名の自動付けと、閉じたときの移動 |
-| `agentctl-agents` | 左の列の下 | Zellij の中で動いている Claude の一覧（`agentctl list`）と状態（作業中・許可待ち・待機）。`o` か先頭の `order:` の行で並べ方（grouped / priority）を切り替える。ペインへの移動・閉じる、worktree の削除、パスのクリックで Neovim を開く |
+| `agentctl-agents` | 左の列の下 | Zellij の中で動いている Claude の一覧（`agentctl list`）と状態（作業中・許可待ち・待機）。`o` か先頭の `order:` の行で並べ方（grouped / priority）を切り替える。ペインへの移動・閉じる、worktree の削除、パスのクリックで Neovim を開く。その下に、shep が今動かしているもの（`shep ps --json` の feature のエージェントと実行。daemon は出さない）を `shep ↗` の見出しの下に並べる。見出しのクリック、shep の行のダブルクリックか `Enter` で、`shep tui` を浮動ペインで開く |
 
 `zellij-workspaces` は agentctl に依存しません（agentctl の crate を使いません）。agentctl を呼ぶのは、worktree の置き場所を読む `agentctl config --cwd <dir> --json` だけで、agentctl が無い・失敗したときは既定の置き場所（`~/.worktrees/{repoName}/{name}`）で作ります。外のプログラムは `workspaces-badges` という pipe で、タブの印と下部のバーの右端の文字を出せます（`agentctl-agents` はこれでエージェントの件数を出しています）。
+
+shep の一覧は、アクティブなタブの view が定期のタイマーで、10 秒に 1 回だけ `shep ps --json` で尋ねます（タブが前に出たときにはすぐには尋ねません）（shep は node の CLI で、1 回に 1 秒ほどかかるため。答えを待つのは 30 秒まで）。`shep` が Zellij から見つからない・失敗した・読めないときと、何も動いていないときは、shep の節ごと出しません（エラーのヒントも出しません）。
 
 ```sh
 zellij pipe --name workspaces-badges -- '{"source":"agents","tabs":{"3":"●"},"bar":"2● 1!"}'

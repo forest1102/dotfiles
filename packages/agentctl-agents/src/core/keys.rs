@@ -19,6 +19,10 @@ impl RowKey {
 pub enum Row {
     Order,
     Agent(RowKey),
+    /// shep の節の見出し。押すと shep の TUI を開く。
+    ShepTitle,
+    /// shep が動かしているもの（pid で区別する）。
+    Shep(u32),
 }
 
 /// メニューの対象。メニューは別のプラグインのペインで開くので、JSON にして渡す。

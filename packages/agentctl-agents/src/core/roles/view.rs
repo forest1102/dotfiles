@@ -6,7 +6,7 @@ use zellij_plugin_kit::core::badges as badge_pipe;
 use zellij_plugin_kit::core::event::{Event, Key, Mouse, SidebarCmd};
 use zellij_plugin_kit::core::layout::Layout;
 use zellij_plugin_kit::core::lease::FocusLease;
-use zellij_plugin_kit::core::list::{visible, Click, ListState, Shown};
+use zellij_plugin_kit::core::list::{visible, Click, ListState, Shown, DOUBLE_CLICK_MS};
 use zellij_plugin_kit::core::popup::{MenuResult, MenuSpec};
 use zellij_plugin_kit::core::push::Pushed;
 use zellij_plugin_kit::core::role::Role;
@@ -17,7 +17,8 @@ use crate::core::keys::{MenuTarget, Row, RowKey};
 use crate::core::menu::Action;
 use crate::core::model::{sorted, Model, Order};
 use crate::core::path::clean_path;
-use crate::core::roles::{IN_FLIGHT_SECS, REFRESH_SECS};
+use crate::core::roles::{IN_FLIGHT_SECS, REFRESH_SECS, SHEP_IN_FLIGHT_SECS, SHEP_REFRESH_SECS};
+use crate::core::shep::{self, ShepProcess};
 use crate::core::{Ev, Fx, Incoming, Outgoing, WORKSPACES_WASM};
 
 pub struct Picker {
@@ -29,8 +30,18 @@ pub struct Picker {
 /// 描画に要る、今の画面の中身。
 pub enum Screen<'a> {
     Collapsed,
-    Picker { hint: Option<&'a str>, picker: &'a Picker },
-    List { hint: Option<&'a str>, order: Order, agents: Vec<(&'a Observation, bool)>, selected: Option<usize> },
+    Picker {
+        hint: Option<&'a str>,
+        picker: &'a Picker,
+    },
+    /// `selected` は本体の行の位置（Claude の行、空なら `(no agents)` の 1 行、続いて shep の見出しと行）。
+    List {
+        hint: Option<&'a str>,
+        order: Order,
+        agents: Vec<(&'a Observation, bool)>,
+        shep: &'a [ShepProcess],
+        selected: Option<usize>,
+    },
 }
 
 /// 結果を表示し、zellij-workspaces にタブの印を送る。セッションに複数あるので、取りに行く役は 1 つに絞る。
@@ -56,11 +67,31 @@ pub struct View {
     was_active: bool,
     badges: Pushed,
     highlighted: BTreeMap<u32, PathBuf>,
+    /// shep が今動かしているもの。shep が無い・答えが読めないときは空で、節ごと出さない。
+    shep: Vec<ShepProcess>,
+    shep_in_flight_since: Option<u64>,
+    shep_asked_at: Option<u64>,
+    /// shep の見出しを最後に押した時刻（ミリ秒）。素早い 2 回目で TUI を 2 つ開かないため。
+    shep_title_clicked_at: Option<u64>,
 }
 
 impl View {
+    /// 本体の行の並び。`None` は選べない行（Claude がいないときの `(no agents)`）。描画も同じ並びで描く。
+    fn body(&self) -> Vec<Option<Row>> {
+        let mut rows: Vec<Option<Row>> =
+            sorted(&self.model.agents, self.order).into_iter().map(|agent| Some(Row::Agent(RowKey::of(agent)))).collect();
+        if rows.is_empty() {
+            rows.push(None);
+        }
+        if !self.shep.is_empty() {
+            rows.push(Some(Row::ShepTitle));
+            rows.extend(self.shep.iter().map(|process| Some(Row::Shep(process.pid))));
+        }
+        rows
+    }
+
     fn selectable_keys(&self) -> Vec<Row> {
-        sorted(&self.model.agents, self.order).into_iter().map(|agent| Row::Agent(RowKey::of(agent))).collect()
+        self.body().into_iter().flatten().filter(|row| matches!(row, Row::Agent(_) | Row::Shep(_))).collect()
     }
 
     fn selected_agent(&self) -> Option<RowKey> {
@@ -79,11 +110,12 @@ impl View {
             return Screen::Picker { hint: self.hint.as_deref(), picker };
         }
         let agents = sorted(&self.model.agents, self.order);
-        let selected = self.selected_agent().and_then(|key| agents.iter().position(|agent| RowKey::of(agent) == key));
+        let selected = self.list.selected.as_ref().and_then(|selected| self.body().iter().position(|row| row.as_ref() == Some(selected)));
         Screen::List {
             hint: self.hint.as_deref(),
             order: self.order,
             agents: agents.into_iter().map(|agent| (agent, self.model.in_current_group(agent))).collect(),
+            shep: &self.shep,
             selected,
         }
     }
@@ -91,19 +123,17 @@ impl View {
     /// 画面に出ている行。クリックの当たり判定と描画が、同じ並びを使う。
     fn shown(&self) -> Vec<Shown> {
         match self.screen() {
-            Screen::List { hint, agents, selected, .. } => {
-                visible(usize::from(hint.is_some()) + 1, agents.len().max(1), selected, self.height)
-            }
+            Screen::List { hint, selected, .. } => visible(usize::from(hint.is_some()) + 1, self.body().len(), selected, self.height),
             Screen::Collapsed | Screen::Picker { .. } => Vec::new(),
         }
     }
 
     fn target_at(&self, line: usize) -> Option<Row> {
-        let Screen::List { hint, agents, .. } = self.screen() else { return None };
+        let Screen::List { hint, .. } = self.screen() else { return None };
         match self.shown().get(line)? {
             Shown::Header(at) if *at == usize::from(hint.is_some()) => Some(Row::Order),
             Shown::Header(_) => None,
-            Shown::Body(at) => agents.get(*at).map(|(agent, _)| Row::Agent(RowKey::of(agent))),
+            Shown::Body(at) => self.body().get(*at).cloned().flatten(),
         }
     }
 
@@ -130,6 +160,12 @@ impl View {
     }
 
     fn refresh(&mut self) -> Vec<Fx> {
+        let mut effects = self.refresh_agents();
+        effects.extend(self.refresh_shep());
+        effects
+    }
+
+    fn refresh_agents(&mut self) -> Vec<Fx> {
         let now = self.model.layout.now;
         let waiting = self.in_flight_since.is_some_and(|since| now.saturating_sub(since) < IN_FLIGHT_SECS);
         if self.unwatched || waiting {
@@ -137,6 +173,43 @@ impl View {
         }
         self.in_flight_since = Some(now);
         vec![Fx::Run(Cmd::Agentctl(Call::List))]
+    }
+
+    /// shep は、前に尋ねてから `SHEP_REFRESH_SECS` たったときだけ尋ねる（タブが前に出たときも、間隔は守る）。
+    fn refresh_shep(&mut self) -> Vec<Fx> {
+        let now = self.model.layout.now;
+        let waiting = self.shep_in_flight_since.is_some_and(|since| now.saturating_sub(since) < SHEP_IN_FLIGHT_SECS);
+        let fresh = self.shep_asked_at.is_some_and(|at| now.saturating_sub(at) < SHEP_REFRESH_SECS);
+        if self.unwatched || waiting || fresh {
+            return Vec::new();
+        }
+        self.shep_in_flight_since = Some(now);
+        self.shep_asked_at = Some(now);
+        vec![Fx::Run(Cmd::ShepPs)]
+    }
+
+    /// shep が無い・失敗した・読めないときは、節ごと隠す（agents のヒントは上書きしない）。
+    fn shep_listed(&mut self, result: Result<String, String>) -> Vec<Fx> {
+        self.shep_in_flight_since = None;
+        let processes = result.and_then(|out| shep::parse(&out)).unwrap_or_default();
+        self.dirty |= self.shep != processes;
+        self.shep = processes;
+        if let Some(Row::Shep(pid)) = self.list.selected {
+            if !self.shep.iter().any(|process| process.pid == pid) {
+                self.list.selected = None;
+            }
+        }
+        Vec::new()
+    }
+
+    fn open_shep_tui(&mut self) -> Vec<Fx> {
+        match self.model.layout.session.clone() {
+            Some(session) => vec![Fx::Run(Cmd::ShepTui { session })],
+            None => {
+                self.set_hint(Some("session unknown".into()));
+                Vec::new()
+            }
+        }
     }
 
     fn activated(&mut self) -> Vec<Fx> {
@@ -148,7 +221,8 @@ impl View {
             self.badges = Pushed::default();
             self.loaded = false;
         }
-        let mut effects = if became_active { [vec![Fx::Ext(Outgoing::LoadOrder)], self.refresh()].concat() } else { Vec::new() };
+        // shep は次の定期で尋ねる（タブやペインが届く前の view が、背景のタブでも一斉に node の CLI を走らせないように）
+        let mut effects = if became_active { [vec![Fx::Ext(Outgoing::LoadOrder)], self.refresh_agents()].concat() } else { Vec::new() };
         if active && self.loaded {
             effects.extend(self.push());
         }
@@ -320,11 +394,11 @@ impl View {
         match key {
             Key::Down | Key::Char('j') => self.dirty |= self.list.step(&self.selectable_keys(), true),
             Key::Up | Key::Char('k') => self.dirty |= self.list.step(&self.selectable_keys(), false),
-            Key::Enter => {
-                if let Some(selected) = self.selected_agent() {
-                    return self.go_to(&selected.session, selected.pane_id);
-                }
-            }
+            Key::Enter => match self.list.selected.clone() {
+                Some(Row::Agent(selected)) => return self.go_to(&selected.session, selected.pane_id),
+                Some(Row::Shep(_)) => return self.open_shep_tui(),
+                _ => {}
+            },
             Key::Char('m') => {
                 if let Some(selected) = self.selected_agent() {
                     let line = self.line_of(&Row::Agent(selected.clone()));
@@ -382,11 +456,18 @@ impl View {
             }
             Mouse::LeftClick { at_ms, .. } => {
                 self.dirty = true;
-                if clicked == Some(Row::Order) {
-                    return self.toggle_order();
+                match clicked {
+                    Some(Row::Order) => return self.toggle_order(),
+                    Some(Row::ShepTitle) => {
+                        let again = self.shep_title_clicked_at.is_some_and(|at| at_ms.saturating_sub(at) < DOUBLE_CLICK_MS);
+                        self.shep_title_clicked_at = Some(at_ms);
+                        return if again { Vec::new() } else { self.open_shep_tui() };
+                    }
+                    _ => {}
                 }
                 return match self.list.click(clicked, at_ms, &self.selectable_keys()) {
                     Some(Click::Double(Row::Agent(key))) => self.go_to(&key.session, key.pane_id),
+                    Some(Click::Double(Row::Shep(_))) => self.open_shep_tui(),
                     _ => Vec::new(),
                 };
             }
@@ -398,6 +479,7 @@ impl View {
         self.dirty = true;
         match (cmd, result) {
             (Cmd::Agentctl(Call::List), result) => return self.listed(result),
+            (Cmd::ShepPs, result) => return self.shep_listed(result),
             (Cmd::Agentctl(Call::Projects), result) => {
                 match result.and_then(|out| serde_json::from_str::<Vec<Project>>(&out).map_err(|e| format!("agentctl projects: {e}"))) {
                     Ok(projects) => {
@@ -420,10 +502,10 @@ impl View {
             // ペインや worktree が変わったので、次の定期を待たずに取り直す
             (Cmd::ClosePane { .. } | Cmd::Agentctl(Call::Remove { .. }), result) => {
                 self.hint = result.err();
-                return self.refresh();
+                return self.refresh_agents();
             }
             // 開けたら、前の失敗のヒントは消す
-            (Cmd::Agentctl(Call::NewPane { .. }), result) => self.hint = result.err(),
+            (Cmd::Agentctl(Call::NewPane { .. }) | Cmd::ShepTui { .. }, result) => self.hint = result.err(),
             (_, Err(error)) => self.hint = Some(error),
             (_, Ok(_)) => {}
         }

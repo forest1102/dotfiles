@@ -12,6 +12,12 @@ pub const REFRESH_SECS: f64 = 2.0;
 /// `agentctl list` の答えを待つ上限（秒）。これを過ぎたら、答えが来ないものとして次を始める。
 pub const IN_FLIGHT_SECS: u64 = 10;
 
+/// `shep ps --json` を尋ねる間隔（秒）。shep は node の CLI で 1 回に 1 秒ほどかかるので、agentctl より間をあける。
+pub const SHEP_REFRESH_SECS: u64 = 10;
+
+/// `shep ps --json` の答えを待つ上限（秒）。
+pub const SHEP_IN_FLIGHT_SECS: u64 = 30;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     View,

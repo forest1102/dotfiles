@@ -5,6 +5,7 @@ pub mod menu;
 pub mod model;
 pub mod path;
 pub mod roles;
+pub mod shep;
 
 use std::path::PathBuf;
 
