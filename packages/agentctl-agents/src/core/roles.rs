@@ -1,10 +1,14 @@
+use agentctl_types::{Call, StatusCheck};
 use zellij_plugin_kit::core::layout::Layout;
+use zellij_plugin_kit::core::popup::Expansion;
+use zellij_plugin_kit::core::popup_role::{PopupQuery, PopupRole};
 use zellij_plugin_kit::core::role::Role;
 
 use crate::core::cmd::Cmd;
+use crate::core::keys::MenuTarget;
+use crate::core::menu::removal_choices;
 use crate::core::{Ev, Fx, Incoming, Outgoing};
 
-pub mod popup;
 pub mod view;
 
 pub const REFRESH_SECS: f64 = 2.0;
@@ -52,5 +56,27 @@ impl Role<Cmd, Incoming, Outgoing> for Inert {
 
     fn layout_mut(&mut self) -> &mut Layout {
         &mut self.layout
+    }
+}
+
+/// 浮動メニュー。エージェントの worktree を消す前に、`agentctl status-check` で状態を問い合わせ、その答えから選択肢を作る。
+pub type Popup = PopupRole<StatusQuery>;
+
+pub struct StatusQuery;
+
+impl PopupQuery for StatusQuery {
+    type Cmd = Cmd;
+    type In = Incoming;
+    type Out = Outgoing;
+
+    fn query(target: &str) -> Option<Fx> {
+        let MenuTarget::Agent { cwd, .. } = serde_json::from_str(target).ok()?;
+        Some(Fx::Run(Cmd::Agentctl(Call::StatusCheck { path: cwd })))
+    }
+
+    fn expanded(cmd: &Cmd, result: Result<String, String>) -> Option<Result<Expansion, String>> {
+        let Cmd::Agentctl(Call::StatusCheck { .. }) = cmd else { return None };
+        let check = result.and_then(|out| serde_json::from_str::<StatusCheck>(&out).map_err(|e| format!("status-check: {e}")));
+        Some(check.map(|c| removal_choices(&c)))
     }
 }

@@ -1,7 +1,7 @@
 use crate::common::{agent, running, show};
 use agentctl_agents::core::cmd::Cmd;
-use agentctl_agents::core::roles::popup::Popup;
 use agentctl_agents::core::roles::view::View;
+use agentctl_agents::core::roles::Popup;
 use agentctl_agents::core::{Ev, Fx};
 use agentctl_types::{AgentState, Call, StatusCheck};
 use zellij_plugin_kit::core::event::{Event, Key};
@@ -131,6 +131,17 @@ fn events_other_than_keys_clicks_and_the_status_check_are_ignored() {
     let mut popup = Popup::new(spec, FROM_PANE);
     assert!(popup.handle(Event::Timer).is_empty() && popup.handle(Event::Granted).is_empty());
     assert!(popup.handle(right_click(2)).is_empty());
+}
+
+#[test]
+fn the_answer_of_a_command_other_than_the_status_check_is_ignored_and_asks_for_no_redraw() {
+    let (spec, _) = agent_menu(&mut running());
+    let mut popup = Popup::new(spec, FROM_PANE);
+    press_keys(&mut popup, &[Key::Down, Key::Enter]);
+    popup.take_dirty();
+    assert!(popup.handle(Event::CmdDone { cmd: Cmd::Agentctl(Call::List), result: Ok("[]".into()) }).is_empty());
+    assert!(!popup.take_dirty(), "nothing changed");
+    assert!(screen(&mut popup, 20, 40).shows("checking..."), "still waiting for the status check");
 }
 
 #[test]

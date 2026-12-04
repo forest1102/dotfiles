@@ -2,8 +2,8 @@ use crate::common::{arrange, sessions, URL};
 use zellij_plugin_kit::core::event::{Event, Key};
 use zellij_plugin_kit::core::role::Role;
 use zellij_plugin_kit::testing::{choose, left_click, press_keys, result_of, right_click, screen};
-use zellij_workspaces::core::roles::popup::Popup;
 use zellij_workspaces::core::roles::view::View;
+use zellij_workspaces::core::roles::Popup;
 use zellij_workspaces::core::Fx;
 
 const FROM_PANE: u32 = 9;

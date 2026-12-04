@@ -11,7 +11,7 @@ use zellij_tile::prelude::*;
 
 use crate::core::cmd::Cmd;
 use crate::core::model::{attach_places, sessions_from, Fold, Group, LiveSession, Repos, SavedFolds, SavedRepos, SessionTab};
-use crate::core::roles::{bar::Bar, daemon::Daemon, popup::Popup, view::View, Mode};
+use crate::core::roles::{bar::Bar, daemon::Daemon, view::View, Mode, Popup};
 use crate::core::{pipes, Incoming, Outgoing};
 
 /// API を足すときは、Zellij の `zellij-server/src/plugins/zellij_exports.rs`（`required_permission`）の対応表で要る権限を確かめる。

@@ -4,5 +4,6 @@ pub mod layout;
 pub mod lease;
 pub mod list;
 pub mod popup;
+pub mod popup_role;
 pub mod push;
 pub mod role;

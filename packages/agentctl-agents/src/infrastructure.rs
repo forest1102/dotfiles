@@ -14,7 +14,7 @@ use zellij_tile::prelude::*;
 use crate::core::cmd::Cmd;
 use crate::core::model::Order;
 use crate::core::path::PATH_REGEX;
-use crate::core::roles::{popup::Popup, view::View, Inert, Mode};
+use crate::core::roles::{view::View, Inert, Mode, Popup};
 use crate::core::{Fx, Incoming, Outgoing};
 
 /// API を足すときは、Zellij の `zellij-server/src/plugins/zellij_exports.rs`（`required_permission`）の対応表で要る権限を確かめる。

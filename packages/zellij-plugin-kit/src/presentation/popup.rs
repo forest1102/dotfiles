@@ -5,6 +5,7 @@ use super::palette::SELECTED;
 use super::text::{paint, strip_ansi, Seg, Style};
 use super::Draw;
 use crate::core::popup::{Button, PopupRow, PopupState, Stage, BUTTONS};
+use crate::core::popup_role::PopupRole;
 
 fn frame(lines: &[String], inner: usize) -> Vec<String> {
     let bar = "─".repeat(inner);
@@ -12,6 +13,12 @@ fn frame(lines: &[String], inner: usize) -> Vec<String> {
     framed.extend(lines.iter().map(|line| format!("│{line}{}│", " ".repeat(inner.saturating_sub(strip_ansi(line).width())))));
     framed.push(format!("╰{bar}╯"));
     framed
+}
+
+impl<Q> Draw for PopupRole<Q> {
+    fn draw(&self, rows: usize, cols: usize) -> Vec<String> {
+        self.state().draw(rows, cols)
+    }
 }
 
 impl Draw for PopupState {

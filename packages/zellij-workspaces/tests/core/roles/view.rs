@@ -16,8 +16,8 @@ use zellij_plugin_kit::testing::{
 };
 use zellij_workspaces::core::cmd::Cmd;
 use zellij_workspaces::core::model::{Fold, Folds, Group, Place, Repos, SavedFolds, SessionTab};
-use zellij_workspaces::core::roles::popup::Popup;
 use zellij_workspaces::core::roles::view::View;
+use zellij_workspaces::core::roles::Popup;
 use zellij_workspaces::core::worktree::Job;
 use zellij_workspaces::core::{Ev, Fx, Incoming, Outgoing};
 

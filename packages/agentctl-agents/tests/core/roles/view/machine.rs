@@ -16,8 +16,8 @@
 use crate::common::{agent, arrange, listed, running};
 use agentctl_agents::core::cmd::Cmd;
 use agentctl_agents::core::model::Order;
-use agentctl_agents::core::roles::popup::Popup;
 use agentctl_agents::core::roles::view::View;
+use agentctl_agents::core::roles::Popup;
 use agentctl_agents::core::{Ev, Fx, Incoming, Outgoing};
 use agentctl_types::{AgentState, Call, Observation, Project};
 use proptest::prelude::*;
