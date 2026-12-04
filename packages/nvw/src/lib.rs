@@ -352,8 +352,10 @@ fn run_init_script(
 
     let mut command = Command::new("sh");
     command.arg(init_script).current_dir(worktree_path);
-    // 標準出力は JSON / msgpack RPC の応答に使うため、スクリプトの出力は標準エラーへ回す
-    command.stdout(Stdio::from(std::io::stderr()));
+    // rplugin の標準入力は RPC の通り道なので渡さない。標準出力は RPC の応答に使うため、スクリプトの出力は標準エラーへ回す
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(std::io::stderr()));
     for (key, value) in init_environment(main_root, worktree_path, branch, base) {
         command.env(key, value);
     }
