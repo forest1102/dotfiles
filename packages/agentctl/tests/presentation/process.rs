@@ -36,6 +36,18 @@ fn without_json_an_error_goes_to_stderr_with_the_program_name_and_stdout_stays_e
     assert!(String::from_utf8_lossy(&output.stderr).starts_with("agentctl: "), "{}", String::from_utf8_lossy(&output.stderr));
 }
 
+/// `--` より後ろは、ほかのコマンドに渡す引数なので、そこにある `--json` では JSON にしない。
+#[test]
+fn a_json_flag_after_the_double_dash_does_not_turn_a_usage_error_into_json() {
+    let world = RealWorld::new();
+
+    let output = world.binary(&["nope", "--", "--json"]).output().unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty(), "{}", String::from_utf8_lossy(&output.stdout));
+    assert!(String::from_utf8_lossy(&output.stderr).starts_with("agentctl: "), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
 #[test]
 fn help_succeeds_even_without_a_home_directory() {
     let world = RealWorld::new();
