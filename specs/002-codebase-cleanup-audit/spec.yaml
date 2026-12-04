@@ -1,0 +1,277 @@
+# Feature Specification (YAML)
+# This is the source of truth. Markdown is auto-generated from this file.
+
+name: "codebase-cleanup-audit"
+number: 2
+branch: "feat/002-codebase-cleanup-audit"
+oneLiner: "dotfiles 全体（Rust workspace・Zellij プラグイン・Nix・Neovim）の不要コード・重複・バグを洗い出し、ファイルの担当が重ならない 3 系統に分けてエージェントに割り振る"
+userQuery: >
+  無駄な実装や冗長なもの・バグを調査して適宜エージェント割り振って
+summary: >
+  nix-darwin / home-manager の flake と、7 crate の Rust workspace（agentctl CLI、Zellij wasm プラグイン 2 つと共通 kit、Neovim rplugin 2 つ）を監査し、
+  不要コード・重複実装・バグの候補を約 70 件見つけた。
+  これを「agentctl 系」「Zellij プラグイン系」「Nix・Neovim・ドキュメント系」の 3 系統（ファイルの担当が重ならない）に分け、
+  系統をまたぐ項目の順序と、持ち主の判断が要る項目を分けて示す。
+phase: "Analysis"
+sizeEstimate: "L"
+
+# Relationships
+relatedFeatures: []
+
+technologies:
+  - "Rust (edition 2021, Cargo workspace, resolver 2)"
+  - "clap (agentctl / nvw の CLI)"
+  - "serde / serde_json / toml"
+  - "anodized (#[spec] による契約検査)"
+  - "proptest / proptest-state-machine (性質テスト・状態機械テスト)"
+  - "zellij-tile 0.46 (Zellij の wasm プラグイン API, wasm32-wasip1)"
+  - "rmpv (Neovim の msgpack-rpc)"
+  - "Nix flakes / nix-darwin / home-manager"
+  - "nixpkgs rustPlatform.buildRustPackage / pkgsCross.wasi32"
+  - "Neovim (Lua 設定、snacks.nvim、which-key、conform、LSP)"
+  - "Zellij (KDL レイアウト)"
+
+relatedLinks: []
+
+# Open questions (must be resolved before implementation)
+openQuestions: []
+
+# Markdown content (the actual spec)
+content: |
+  ## Problem Statement
+
+  この dotfiles は、短い期間に Zellij のサイドバープラグインや agentctl、worktree の運用を足してきた（直近は 2aa8e3d、70be40d、a7eb8f3）。
+  その結果、次のような状態になっている。
+
+  - **使われなくなったコードが残っている。** 例として、`Call::Launch` を作る本番のコードが無い、`Effect::Log` を作るコードが無い、allowUnfree に `vim-solarized8` が残っている。
+  - **同じ処理が 2 か所以上にある。** 2 つの Zellij プラグインのホスト・popup・view の周り、agentctl と nvw の git の処理、Lua の `get_git_root` など。
+  - **再描画、名前の解析、worktree の削除などにバグがある。**
+  - **テストの一部が自動で走らない。** kit と 2 つのプラグインのテストは Nix の checks に入っていない。
+
+  ここでの目的は、これらの候補を一覧にし、並行して直せるようにエージェントへ割り振れる単位に分けることにある。
+
+  ## Codebase Analysis
+
+  ### Project Structure
+
+  - `flake.nix` と `lib/{env,outputs,rust-workspace-source}.nix`
+    - darwinConfigurations、homeConfigurations、checks、formatter を出す。
+    - ホスト名とユーザー名は、環境変数から `--impure` で読む。
+  - `modules/darwin/default.nix`: システム設定、nix の GC と optimise、Homebrew の連携。
+  - `modules/home/*.nix`: home-manager のモジュール。
+    - `agent-launcher.nix`: agentctl と wasm プラグインのビルド、checks。
+    - `neovim.nix`: nvw と nvim-git-changes のビルド、LSP やツール類。
+    - その他: `zellij.nix`、`ai-agents.nix`、`ghostty.nix`、`terminal-browser.nix`。
+  - `modules/home/neovim/`: `init.lua` と `lua/dotfiles/*.lua`（git、worktree、snacks、links、symbols、ui など）、`tests/*.lua`。
+  - `packages/`（Cargo workspace）
+    - `agentctl`: worktree・Zellij のセッション・Claude の起動を管理する CLI。
+    - `agentctl-types`: プラグインと CLI のあいだの `Call` 型。wasm でもビルドできる。
+    - `zellij-plugin-kit`: Zellij プラグインの共通部分。
+    - `zellij-workspaces`: サイドバー、daemon、bar、popup の wasm。
+    - `agentctl-agents`: エージェント一覧の view と popup の wasm。
+    - `nvw`: Neovim から worktree を作る rplugin と CLI。Nix では単独でビルドするので、専用の `Cargo.lock` を持つ。
+    - `nvim-git-changes`: 変更ファイルを Neovim に送る rplugin。
+  - `README.md`（360 行）: セットアップ、Zellij、agentctl、nvw、Mermaid 表示などの説明。
+
+  ### Architecture Patterns
+
+  - **Rust の crate はレイヤーに分ける。** `core`（domain、commands、ports）、`infrastructure`（`Real*` の実装）、`presentation`（CLI と描画）の 3 つで、依存の向きは presentation → core ← infrastructure。
+  - **`mod.rs` は使わない。** `foo.rs` と `foo/` の形にし、workspace の lint で `clippy::mod_module_files = deny` にしている。例外は `tests/common/mod.rs` だけ。
+  - **契約と性質テストで確かめる。**
+    - domain は anodized の `#[spec]` で検査する。
+    - agentctl のテストは `tests/{core,infrastructure,presentation}/main.rs` の 3 バイナリで、`tests/common/{fakes,contract,real,world}` を共有する。偽物のポートと本物の実装を同じ contract で確かめ、proptest-state-machine で状態機械を確かめる。
+  - **Zellij プラグインは「役割」で動く。**
+    - 1 つの wasm が設定の `mode` で役割（view、daemon、bar、popup、inert）を選ぶ。
+    - kit の `Event` / `Effect` / `Role` / `ListState` / `PopupState` / `FocusLease` の上に、各プラグインの `infrastructure.rs` が `Plugin` のホストを持つ。
+    - プラグインどうしは pipe（`workspaces-repos`、`workspaces-badges`、`menu_result`）でつながる。
+  - **Nix でのビルドは 3 通りある。**
+    - agentctl と wasm: `workspaceCrate` と `-p`。テストは `agentctlTests` として `nix flake check --impure` で走る。
+    - nvim-git-changes: `buildAndTestSubdir`。`doCheck` が既定のままなので、darwin-rebuild のたびにテストが走る。
+    - nvw: 単独の src と専用の lock。
+  - **コミットの決まり**: Conventional Commits を日本語で書く。設計ドキュメントは PR に含めない。
+
+  ### Relevant Technologies
+
+  - Rust: clap、serde、anodized、proptest(-state-machine)、zellij-tile 0.46、rmpv、unicode-width、tempfile、kdl（テストだけ）。
+  - Nix: `rustPlatform.buildRustPackage`、`pkgsCross.wasi32`、wasm-ld、`lib.fileset`、`vimUtils.buildVimPlugin`。
+  - Neovim: Lua、snacks.nvim（picker、explorer、image）、which-key、conform（prettierd）、LSP（vscode-langservers-extracted）。
+
+  ## Audit Findings
+
+  - 行番号は 2aa8e3d の時点のもの。
+  - 確度は H（高）、M（中）、L（低）で示す。
+  - ✔ の付いた項目は、この分析でコードを直接読んで確かめた。それ以外はサブエージェントの報告で、着手する前に確かめ直すこと。
+
+  ### WS-A: agentctl / agentctl-types / nvw の lib との境界
+
+  | ID | 場所 | 種別 | 内容 | 確度 |
+  | -- | ---- | ---- | ---- | ---- |
+  | A1 | packages/agentctl/src/core/domain/groups.rs:17-24 | bug | `parse_sessions` は行全体に対して `contains("EXITED")` と `contains("(current)")` を調べるので、名前にその文字列を含むと誤判定する。`validate_name` は `[`、空白、`EXITED` を通すので、`group new` が 10 秒待って失敗したり、`group remove` が動いているエージェントの確認を飛ばしたりする ✔ | H |
+  | A2 | packages/agentctl/src/infrastructure/git.rs:96-97 | bug | `status --porcelain` v1 を `line[3..]` で読むので、リネーム（`old -> new`）やエスケープされたパスが壊れる。`-z` で読むべき | H |
+  | A3 | packages/agentctl/src/core/commands/status_check.rs:19-24 | bug | 10 件に切ったあと、`"N ignored files"` という文字列をファイル名として `files` に足している。`dirty=false` なのに `files` が空でない状態にもなる | M |
+  | A4 | packages/agentctl/src/core/commands/group.rs:78 | bug | `--force` を判定する前に `config::load()?` を呼ぶので、config が壊れていると強制削除もできない | M |
+  | A5 | packages/agentctl/src/core/commands/project.rs:44 | bug | `--config-dir` を、`~` の展開も絶対パス化もせずに保存している | M |
+  | A6 | packages/agentctl/src/infrastructure/zellij.rs:87,183-218 / editor.rs:14-19 | bug | `new_tab`、`create_session`、`switch_session`、`delete_session`、`nvim --remote-expr` に時間切れが無い。「固まったセッションには上限を付ける」というコメントと食い違う | M |
+  | A7 | packages/agentctl/src/infrastructure/git.rs:50（nvw/src/lib.rs:75） | bug | メインのルートを git-common-dir の親として求めるので、submodule や `--separate-git-dir` では誤る | M |
+  | A8 | packages/agentctl/src/infrastructure/git.rs:17-30,68-90 | redundant | `run_init_script` と `add_worktree` の枝の確認が、nvw/src/lib.rs の非公開の関数とほぼ同じ | H |
+  | A9 | packages/agentctl/src/infrastructure/zellij.rs:32-40,87-90,126-142 | redundant | 素通しのラッパーが何段も重なり、時間切れの処理が写され、`--cwd=` を組む処理が 3 か所にある | H |
+  | A10 | packages/agentctl/src/infrastructure.rs:74,86 | redundant | `AGENTCTL_CLAUDE_BIN` を 2 回読み、2 つの構造体に別々に持たせている | H |
+  | A11 | packages/agentctl/src/core/commands/remove.rs:11 / status_check.rs:9 | redundant | `MAX_FILES = 10` を 2 回定義している | H |
+  | A12 | packages/agentctl/src/presentation/cli.rs:228-233,283 | dead | `LayoutArgs.session_default` は required の bool なのに、一度も読まれない | H |
+  | A13 | packages/agentctl-types/src/call.rs:47-50,78-91 | dead/要判断 | `Call::Launch` を作る本番のコードが無い（2aa8e3d で agentctl-agents から外れた）。`agentctl launch` の CLI は README に手動の手順として載っているので、variant を消すかどうかだけを判断する ✔ | H |
+  | A14 | packages/agentctl/src/core/domain/pane_cwd.rs:60-65 | redundant/bug | JSON を 2 回解析している。`session_id` の空文字の扱いが `session_id_of_hook` と食い違う | M |
+  | A15 | run_claude.rs:26,38,48,55 / project.rs:24,46 | redundant | `resolve`、`record_path`、`config::load` を重ねて呼んでいる | M |
+  | A16 | projects.rs:19 / workspace.rs:21 / domain/worktree.rs:23 / launch.rs:72 / detect.rs:27 / nvim.rs:52 | redundant | `file_name` を lossy に変換する処理と、先頭の語の basename を取る処理が重複している | M |
+  | A17 | packages/agentctl/src/presentation/cli.rs:78-82,244-251 | redundant | `Direction` は `agentctl_types::Split` と同じ形。types に任意の clap feature を付ければ一つにできる | M |
+  | A18 | packages/agentctl/src/core/commands/launch.rs:55,62 | redundant | 長さを先に検査しているので、起こり得ない Err を処理している | M |
+  | A19 | naming / groups / detect / layout / open の pub の項目 | dead（公開範囲） | 同じファイルの中でしか使われない pub がある。`ports/zellij.rs:6` の再エクスポートで import の経路が 2 つになっている | M |
+
+  要確認（L）:
+
+  - `nvim.rs:50-57` が空白を含むソケットのパスを扱えない。
+  - `main.rs:18` の `wants_json` が `--` より後ろの `--json` にも一致する。
+  - HOME が無いと `pane-cwd` が終了コード 1 になり、ヘルプの「Always exits 0」と食い違う。
+  - `Error::process` が `Kind::Io` を作るので、名前と中身が一致しない。
+
+  ### WS-B: zellij-plugin-kit / zellij-workspaces / agentctl-agents
+
+  | ID | 場所 | 種別 | 内容 | 確度 |
+  | -- | ---- | ---- | ---- | ---- |
+  | B1 | packages/agentctl-agents/src/core/roles/view.rs:398 | bug | `cmd_done` が最初に `self.dirty = true` にするので、`listed()` の「変わったときだけ再描画」（:185）が効かない。2 秒ごとのポーリングのたびに必ず再描画する ✔ | H |
+  | B2 | zellij-workspaces/src/infrastructure.rs:18-28,44-49,256-317 / agentctl-agents/src/infrastructure.rs:21-27,53-54,69-74,160-218 | duplicate | `PERMISSIONS`、`Pane`、`Plugin`、`dispatch`、`load`/`update`/`pipe`/`render` のホストがほぼ同じ。kit に汎用の Host を置ける | H |
+  | B3 | 両プラグインの core/roles/popup.rs と presentation/roles/popup.rs | duplicate | popup の役割が同じ形で、描画側はまったく同じ。kit に `PopupRole<Q>` として置ける | H |
+  | B4 | 両プラグインの core/roles/view.rs（open_menu、sidebar_cmd、Resize、MenuFailed、lease、set_hint、line_of） | duplicate | サイドバーの共通の状態と処理を kit の構造体に移せる | H |
+  | B5 | packages/zellij-plugin-kit/src/core/event.rs:108 | dead | `Effect::Log` を作るコードが無い（infrastructure.rs:177,214,245 の処理も要らなくなる） ✔ | H |
+  | B6 | packages/zellij-plugin-kit/src/core/layout.rs:20,24-25 | dead | `PaneRef` の `exited`、`title`、`terminal_command` は値を入れるだけで、どこも読まない | H |
+  | B7 | packages/zellij-plugin-kit/src/presentation/palette.rs:8,44 | dead | `OVERLAY` は使われず、`contrast` はテストでしか使われない | H |
+  | B8 | packages/zellij-workspaces/src/infrastructure.rs:72 | dead | popup モードが `RunCommandResult` を購読しているが、コマンドを走らせない | H |
+  | B9 | 両プラグインの tests（assert_painted、press、result_of、同じ内容の popup のテスト） | duplicate | テストの部品を `zellij_plugin_kit::testing` に移せる | H |
+  | B10 | modules/home/agent-launcher.nix:53,74 | test-gap | Nix で走るテストは `-p agentctl -p agentctl-types` だけ。kit と 2 つのプラグインのテスト、および `#[spec]` の検査は自動では走らない ✔ | H |
+  | B11 | packages/agentctl-agents/src/core/roles/view.rs:353-357 | bug | ピッカーで実行中かどうかを見ないので、Enter を連打すると `agentctl workspace --focus` が 2 回走る | M |
+  | B12 | packages/agentctl-agents/src/core/roles/view.rs:363-395 | bug | `on_mouse` がピッカーかどうかを見ないので、ピッカーの上でスクロールすると裏の一覧の選択が動く | M |
+  | B13 | packages/zellij-plugin-kit/src/presentation/text.rs:49-53 | bug | `strip_ansi` は CSI の終わりを英字だけで判定する。終端バイトは 0x40-0x7E で `~` や `@` も含むので、後ろの文字まで消える | M |
+  | B14 | zellij-workspaces/src/core.rs:40-50 / infrastructure.rs:210-227 | duplicate | `Push*` の 3 variant と送信ループが 3 つある。agents の汎用の `Push` と kit の `Pushed` に統一できる | M |
+  | B15 | zellij-plugin-kit/src/core/event.rs:43-44 / core/badges.rs:21 | 設計の漏れ | workspaces 固有の `SidebarCmd::NewGroup`/`NewWorktree` と pipe の名前が kit に入っている | M |
+  | B16 | packages/zellij-workspaces/src/core/roles/view.rs（1358 行） | size | 30 フィールドに 5 つの関心が混ざっている。`view.rs` と `view/{menu,folds,listing,worktree_flow}.rs` に分けられる（mod.rs は使わない）。`target_at` と `line_of` が呼ぶたびに木を作り直す | M |
+  | B17 | packages/zellij-workspaces/tests/core/roles/view.rs（2178 行、112 本） | size | B16 の分割に合わせて、テストもファイルを分ける | M |
+
+  要確認（L）:
+
+  - `FocusLease::release` がプラグイン独自の効果によるフォーカスの移動を見ない。
+  - Focus を 2 回受けると lease が上書きされる。
+  - popup のボタンの当たり判定が `popup_size()` を基準にしている。
+  - `draw_input` の幅を 1 文字ずつ足している。
+  - daemon の `cwds`、`cwd_attempts`、`auto_names` と、agents の `highlighted` が増え続ける。
+  - 知らない `mode` の既定、`/cache/order` の書き込み方、状態の優先順が、2 つのプラグインでそろっていない。
+  - 内部でしか使わない pub が kit にある（`execute`、`plan`、`buttons_width` など）。workspaces の `Layout.now` を読む所が無い。
+
+  ### WS-C: Nix / Neovim Lua / nvw・nvim-git-changes のビルド / README
+
+  | ID | 場所 | 種別 | 内容 | 確度 |
+  | -- | ---- | ---- | ---- | ---- |
+  | C1 | modules/home/neovim/lua/dotfiles/worktree.lua:141 | bug | `<leader>wd` が `/.worktree/` を含むパスしか許さないので、agentctl と zellij-workspaces が作る `~/.worktrees/...` を「main worktree」と誤って扱い、削除を断る。直後の `main_root == root` の検査で足りる ✔ | H |
+  | C2 | flake.nix:57 | dead | allowUnfree の `vim-solarized8` は参照が無い ✔。`terraform`（:56）は neovim.nix:156 で使っているので残す | H |
+  | C3 | modules/home/neovim.nix:135 | dead | `eslint_d` は参照が無い。conform は prettierd、LSP は eslint を使っている ✔ | H |
+  | C4 | lua/dotfiles/git.lua:223 / worktree.lua:32 | redundant | `get_git_root` が同じ実装で 2 か所にある | H |
+  | C5 | git.lua:82,89 / snacks.lua:21,29,50 / links.lua:172 | redundant | Changed files の picker、explorer を閉じる処理、explorer にフォーカスするか開く処理が重複している | H |
+  | C6 | lua/dotfiles/git.lua:671 | dead | `M.toggle_changed_files_explorer` を参照する所が無い | H |
+  | C7 | packages/nvw/Cargo.lock / neovim.nix:4-41 | redundant | nvw だけ専用の lock で単独ビルドしている。今はずれていないが、ルートで `cargo update` しても追従しない。`[lints.clippy]` も重複している | H |
+  | C8 | neovim.nix:67-91 / agent-launcher.nix:12-21 | redundant | 同じ workspace のビルドが 3 通りの書き方になっている。nvw と nvim-git-changes は、darwin-rebuild のたびにテストを走らせる | H |
+  | C9 | neovim.nix:42-61,92-112 | redundant | rplugin の `.vim` を作る部分がほぼ同じ形で 2 つある。関数の spec も Rust と Nix で二重に管理している | M |
+  | C10 | modules/darwin/default.nix:28,32 | redundant | `nix.optimise.automatic` と `auto-optimise-store` が両方有効 | M |
+  | C11 | darwin/default.nix:41-42 / neovim.nix:139 / home/default.nix:24 / neovim.nix:17-23 | redundant | git と home-manager を 2 か所で入れている。nvw の `nativeBuildInputs` に git は要らない | M |
+  | C12 | modules/home/ai-agents.nix:102 | dead | 配置している `shared-memory.md` を読むものが無い（中身は CLAUDE.md と AGENTS.md に埋め込み済み） | M |
+  | C13 | modules/home/neovim/tests/*.lua | test-gap | Lua のテスト 3 本を走らせる手順も checks も無い | M |
+  | C14 | lua/dotfiles/which-key.lua:4-47 | redundant | `util.map` で付けた desc をもう一度登録している | M |
+  | C15 | README.md:79 / flake.nix:74-86 | doc-drift | `backupFileExtension` は darwin 側にしか無い。README の `home-manager switch` の経路では衝突して止まる | M |
+  | C16 | README.md:313-325 / snacks.lua:141-149 | doc-drift/要確認 | Mermaid の表示の節が herdr と Ghostty を前提にしている。Zellij の中で画像が出るかは確かめていない | M |
+  | C17 | flake.nix:17,27-34 / lib/outputs.nix | dead（実質） | ホスト名の別名を作る仕組みはほぼ使われない。`inputs@` の束縛も使われていない | M |
+  | C18 | agent-launcher.nix:72 / README.md:26 | doc-drift | コメントが存在しない `.cargo/config.toml` に触れている。nix-darwin の URL の表記がそろっていない | L |
+
+  要確認（L）:
+
+  - nvw の `wrapProgram --prefix PATH` で、素の `pkgs.neovim` が優先されていないか。
+  - `prisma-engines` を別に入れる必要があるか。
+  - bat、fzf、terraform をシェルで使っているか。
+  - `ui.lua:89` の `apply_transparency()` を先に呼ぶ必要があるか。
+  - `nvw/main.rs:33-37` の argv[0] による判定が要るか。
+
+  ### 系統をまたぐ項目（順序が要るもの）
+
+  - **X1: worktree の置き場所の規則の重複。**
+    - `zellij-workspaces/src/core/worktree.rs:9,29-71` と `agentctl/src/core/domain/worktree.rs:22-30` の 2 か所にある。
+    - 既定値も違う。workspaces は `~/.worktrees/{repoName}/{name}`、agentctl は `{repo}/.claude/worktrees/{name}`。
+    - 共通の規則を `agentctl-types`（wasm でもビルドできる）に移す。
+    - WS-A と WS-B の両方が触るので、先に WS-A が型を用意し、そのあと WS-B が乗り換える。
+  - **X2: `Call::Launch`（A13）。** types、agentctl の CLI とテスト、README にまたがる。WS-A の担当にする。
+  - **X3: Nix で走るテストを広げる（B10、C8、C13）。** `agent-launcher.nix` は WS-C の担当にする。WS-B の Rust の変更が終わってから kit とプラグインを checks に足す。
+  - **X4: agentctl と nvw の lib の境界（A8、C7）。** nvw を agentctl の依存のまま整理する（A8）のは WS-A、nvw を Nix で単独ビルドするのをやめる（C7）のは WS-C が担当する。`packages/nvw/src/lib.rs` を同時に触らないように順序を決める。
+
+  ### 持ち主の判断が要る項目（不要コードとして扱わない）
+
+  - `agentctl launch` のサブコマンドそのもの: README に手動の手順として載っている。不要と言えるのは `Call::Launch` の variant だけ。
+  - herdr（`default.nix:19`、`ghostty.nix:18`、`ui.lua:91`、`snacks.lua:141`）: baf5499 で意図して残した可能性がある。
+  - `:Nvw` と `:WorktreeCreate`、`<leader>c` と `<leader>Cf` の重複: README に載っている。
+  - B2〜B4 の kit への抽出と B16 の分割: 振る舞いは変えないが、規模が大きい。
+
+  ## Agent Assignment
+
+  | 系統 | 担当するファイル | 対象の ID | 備考 |
+  | ---- | ---------------- | --------- | ---- |
+  | WS-A | packages/agentctl/**, packages/agentctl-types/**, packages/nvw/src/lib.rs（A8 のみ） | A1-A19, X1（型の用意）, X2 | バグの修正（A1-A7）を先にし、整理は後にする |
+  | WS-B | packages/zellij-plugin-kit/**, packages/zellij-workspaces/**, packages/agentctl-agents/** | B1-B17, X1（乗り換え） | B1、B11-B13 のバグの修正 → B5-B9 の不要コードの削除 → B2-B4、B14-B17 の抽出と分割 |
+  | WS-C | flake.nix, lib/**, modules/**, README.md, packages/nvw/Cargo.{toml,lock} | C1-C18, X3, X4（Nix 側） | X3 は WS-B が終わってから |
+
+  1 つの系統の中でも、まず「バグの修正」「振る舞いを変えない削除」「構造の変更（抽出や分割）」でコミットを分ける。
+  そのうえで、Conventional Commits の日本語で 1 つの意味ごとに 1 コミットにする。
+
+  ## Success Criteria
+
+  - [ ] H の項目と、確かめ直して有効だった M の項目が、直されたか、判断して残す理由が記録されている
+  - [ ] バグの修正（A1-A7、B1、B11-B13、C1）には、それぞれ直す前に失敗する回帰テストがある（Rust は既存の core のテストか性質テスト、Lua は `modules/home/neovim/tests/`）
+  - [ ] 不要コードの削除と重複の統合で、外から見える振る舞い（CLI の出力、プラグインの表示、キーマップ）が変わらない
+  - [ ] `cargo test --workspace` と `cargo clippy --workspace` が通る（`mod.rs` を新しく作らず、`#[spec]` の検査も通す）
+  - [ ] `nix flake check --impure` が通り、`darwin-rebuild build` が成功する
+  - [ ] kit、zellij-workspaces、agentctl-agents のテストが、Nix の checks から自動で走る（X3）
+  - [ ] README の記述が、今のコードと設定に合っている（C15、C16、C18）
+
+  ## Affected Areas
+
+  | Area | Impact | Reasoning |
+  | ---- | ------ | --------- |
+  | packages/agentctl | High | バグ 7 件（グループ名の解析、porcelain の解析、時間切れなど）と、infrastructure の重複の整理 |
+  | packages/agentctl-types | Medium | `Call::Launch` の扱い、worktree の置き場所の規則を共通化する先、clap feature の追加の候補 |
+  | packages/zellij-plugin-kit | High | Host、PopupRole、サイドバーの共通部品とテストの部品の受け皿。不要な Effect、フィールド、色の削除 |
+  | packages/zellij-workspaces | High | 1358 行の view.rs の分割、ホストと popup の重複の削除、Push の統一 |
+  | packages/agentctl-agents | High | 再描画のバグ、ピッカーの入力のバグ、ホストと popup の重複の削除 |
+  | packages/nvw | Medium | agentctl との git の処理の重複、単独ビルド用の Cargo.lock と lints の重複 |
+  | packages/nvim-git-changes | Low | ビルド方法の統一（doCheck）だけ |
+  | modules/home/agent-launcher.nix | Medium | checks の範囲を広げる、ビルドの書き方の統一、古いコメント |
+  | modules/home/neovim.nix | Medium | 不要なパッケージ（eslint_d）、rplugin の生成の重複、nvw のビルドの統一 |
+  | modules/home/neovim/lua/dotfiles | Medium | worktree の削除のバグ、`get_git_root` と picker と explorer の重複、不要な export、which-key の二重登録 |
+  | modules/darwin/default.nix, modules/home/default.nix, ai-agents.nix | Low | optimise の二重設定、パッケージの重複、読まれないファイルの配置 |
+  | flake.nix, lib/outputs.nix | Low | allowUnfree の不要な項目、ほぼ使われないホスト名の別名と `inputs@` |
+  | README.md | Low | backupFileExtension、Mermaid 表示、URL の表記のずれ |
+
+  ## Dependencies
+
+  - **Cargo workspace**: ルートの `Cargo.toml` と `Cargo.lock`（`clippy::mod_module_files = deny`、anodized の cfg）。nvw は Nix で単独ビルドするため、専用の `packages/nvw/Cargo.lock` に依存している。
+  - **crate の依存関係**: agentctl → nvw（lib の関数 5 個）と agentctl-types。agentctl-agents → zellij-plugin-kit と agentctl-types。zellij-workspaces → zellij-plugin-kit。
+  - **Nix のビルド**
+    - `lib/rust-workspace-source.nix`（workspace の src を切り出す）。
+    - `modules/home/agent-launcher.nix`（`workspaceCrate`、`buildWasmPlugin`、`agentLauncher.checks`）。
+    - `modules/home/neovim.nix`（nvw と nvim-git-changes、`vimUtils.buildVimPlugin`）。
+  - **外部のツール**: zellij（list-sessions の出力形式、pipe、`zellij-tile 0.46` の API）、git（porcelain、worktree）、Neovim の rplugin（msgpack-rpc）、snacks.nvim。
+  - **テストの土台**: `packages/agentctl/tests/common`（fakes、contract、real、world）、`zellij_plugin_kit::testing`、`agentctl_agents::testing`（`testing` feature）、proptest-state-machine。
+
+  ## Size Estimate
+
+  **L** — 根拠は次のとおり。
+
+  - **候補の数**: H と M だけで約 55 件、L の要確認を含めると約 70 件あり、7 crate、Nix のモジュール 6 つ、Lua の 6 ファイル、README に広がっている。
+  - **バグの修正**: 個々は S 程度だが、それぞれに回帰テストが要る。
+  - **大きい変更**: 振る舞いを変えない構造の変更のうち、kit への Host・PopupRole・サイドバー部品の抽出（B2-B4）と、1358 行の view.rs と 2178 行のテストの分割（B16、B17）は、それぞれ数日かかる。
+  - **Nix の変更**: ビルドの統一と checks の拡大（C7、C8、X3）は、darwin-rebuild と `nix flake check` で確かめるのに時間がかかる。
+  - **並行と順序**: 3 系統に分ければ並行して進められるが、系統をまたぐ項目（X1-X4）には順序がある。
+
+  B2-B4、B16、B17、C7、C8 を後回しにすれば、残りは **M** に収まる。
