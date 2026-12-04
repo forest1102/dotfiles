@@ -60,7 +60,8 @@ impl Record {
     pub fn parse(text: &str) -> Option<Self> {
         let value: Value = serde_json::from_str(text).ok()?;
         let cwd = cwd_of_hook(text)?;
-        let session_id = value.get("session_id").and_then(Value::as_str).map(str::to_string);
+        // 空は、hook の入力（`session_id_of_hook`）と同じく無いのと同じ
+        let session_id = value.get("session_id").and_then(Value::as_str).filter(|id| !id.is_empty()).map(str::to_string);
         Some(Self { cwd, session_id })
     }
 }
@@ -163,6 +164,7 @@ mod tests {
         assert_eq!(Record::parse(&record.to_text()), Some(record));
         let bare = Record { cwd: "/w/feat".into(), session_id: None };
         assert_eq!(Record::parse(&bare.to_text()), Some(bare.clone()));
+        assert_eq!(Record::parse(r#"{"cwd":"/w/feat","session_id":""}"#), Some(bare.clone()));
         for bad in ["", "/w/feat", "rel/dir", "{", r#"{"session_id":"a"}"#, r#"{"cwd":"rel"}"#] {
             assert_eq!(Record::parse(bad), None, "{bad:?}");
         }
