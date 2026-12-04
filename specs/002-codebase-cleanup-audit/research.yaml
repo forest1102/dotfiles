@@ -1,0 +1,653 @@
+# Research Artifact (YAML)
+# This is the source of truth. Markdown is auto-generated from this file.
+
+name: "codebase-cleanup-audit"
+summary: >
+  監査の各 ID について、既存の crate と Nix の構成に沿った実装方法を決めた。新しい crate の依存は agentctl-types の任意の clap feature だけで、
+  ほかは既存の関数（run_with_timeout、Pushed、PopupState、workspaceCrate）を使い回す。
+  調べた結果、要件が前提にしている事実が 2 か所で誤っていた。1 つ目は FR-7 で、`git worktree list --porcelain` の最初の項目は、
+  submodule と `--separate-git-dir` のどちらでも worktree のルートを返さない（git 2.56.1 で再現）。そのため求め方を変え、
+  求められない場合はエラーにする。2 つ目は FR-28 と Product Questions 13 で、C10 は重複ではない。dd96b5a が意図して両方を有効にしているので、
+  監査の誤りとして記録し、設定は変えない。
+  ほかに、Zellij のホストと popup は kit の汎用の `Host<D>` と `PopupRole<Q>` に寄せ、Nix の checks は `dotfiles.checks` という 1 つの option に集めて、
+  Rust の workspace のテストと headless Neovim の Lua のテストをそこで走らせる。
+
+relatedFeatures: []
+
+technologies:
+  - "Rust (edition 2021, Cargo workspace, resolver 2)"
+  - "clap 4.5（derive、ValueEnum）"
+  - "anodized 0.8（#[spec]、--cfg anodized_panic）"
+  - "proptest / proptest-state-machine"
+  - "zellij-tile 0.46（ZellijPlugin、register_plugin!、wasm32-wasip1）"
+  - "zellij 0.46 の list-sessions --no-formatting の出力形式"
+  - "git 2.56（status --porcelain -z、rev-parse --git-dir / --git-common-dir / --show-toplevel、worktree remove）"
+  - "ECMA-48 の CSI（終端バイト 0x40-0x7E）"
+  - "Nix flakes / nix-darwin / home-manager（programs.neovim.finalPackage、attrsOf の option の結合）"
+  - "nixpkgs rustPlatform.buildRustPackage / pkgsCross.wasi32 / runCommand"
+  - "Neovim headless（--headless、remote#host#RegisterPlugin）"
+
+relatedLinks:
+  - title: "git-status の porcelain 形式（-z でのリネームの順序と引用符を付けない扱い）"
+    url: "https://git-scm.com/docs/git-status#_porcelain_format_version_1"
+  - title: "git-rev-parse（--git-dir、--git-common-dir、--show-toplevel、--path-format）"
+    url: "https://git-scm.com/docs/git-rev-parse"
+  - title: "git-worktree（list --porcelain と、メインの working tree を remove しない扱い）"
+    url: "https://git-scm.com/docs/git-worktree"
+  - title: "ECMA-48 Control Functions for Coded Character Sets（CSI の終端バイト）"
+    url: "https://ecma-international.org/publications-and-standards/standards/ecma-48/"
+  - title: "clap の ValueEnum の derive"
+    url: "https://docs.rs/clap/latest/clap/trait.ValueEnum.html"
+  - title: "Cargo の features と resolver 2 の feature の統合"
+    url: "https://doc.rust-lang.org/cargo/reference/features.html#feature-resolver-version-2"
+  - title: "zellij-tile の register_plugin! と ZellijPlugin"
+    url: "https://docs.rs/zellij-tile/0.46.0/zellij_tile/"
+  - title: "home-manager の programs.neovim（finalPackage）"
+    url: "https://nix-community.github.io/home-manager/options.xhtml#opt-programs.neovim.finalPackage"
+
+decisions:
+  - title: "A1: zellij list-sessions の 1 行の読み方"
+    chosen: "行末から読む純粋な関数を domain に置く。`(current)` か `(EXITED ...)` の括弧を行末からはがし、残りの最後の ` [Created ` より左を名前にする"
+    rejected:
+      - "名前を validate_name で制限する — 既にある名前のセッションを救えず、名前の制限は外から見える振る舞いの変更になる（Product Questions 4）"
+      - "`zellij list-sessions --short` で名前だけ読む — 名前は正しく取れるが current と exited が分からず、2 回呼ぶと 2 つの出力のあいだで一覧が変わりうる"
+      - "regex で 1 つの式にまとめる — agentctl は regex に依存済みだが、行末の 2 段の括弧は文字列の操作で足り、#[spec] の ensures を書きやすい形にならない"
+    rationale: >
+      zellij 0.46.0 の実際の出力は `strk [Created 3days 1h 12m 30s ago] (EXITED - attach to resurrect)` や
+      `shep [Created 3h 8m 18s ago] (current)` で、状態の印はいつも行末にある。今の `line.split(" [")` と `contains("EXITED")` は
+      名前の中の ` [`、`EXITED`、`(current)` に左右される。行末から 1 段ずつはがせば、名前に何が入っていても名前と状態が決まる。
+      `parse_sessions` は domain の純粋な関数のままにし、`#[spec]` で「名前に ` [Created ` を含まない行では、名前が行の先頭からの部分文字列になる」ことを確かめる。
+      proptest で、validate_name を通る任意の名前と 3 つの状態から行を組み、読み戻すと同じ名前と状態になることを確かめる（FR-1）。
+
+  - title: "A2: worktree の変更ファイルの読み方"
+    chosen: "`git status --porcelain -z`（v1）を agentctl の domain の純粋な関数で読む。リネームとコピーは `XY 新しいパス NUL 古いパス NUL` の新しい方だけを返す"
+    rejected:
+      - "nvim-git-changes の porcelain v2 の parser を使う — agentctl から nvim-git-changes（rmpv を含む）への新しい依存になり NFR-6 に反する。nvim-git-changes はどの系統の担当にも入っていない"
+      - "parser を nvw の lib に移して 3 つの crate で共有する — v1 と v2 の違いを吸収する設計が要り、この feature の範囲を超える"
+      - "`-c core.quotePath=false` だけを足す — 日本語のパスは直るが、空白を含むパスの引用符とリネームの ` -> ` は残る"
+    rationale: >
+      手元で確かめた `git status --porcelain -z` の出力は `R  c d.txt NUL a b.txt NUL ?? dd/ NUL ?? u.txt NUL` で、
+      リネームは新しいパスが先に来る。`-z` では引用符もエスケープも付かないので、空白や日本語のパスもそのまま読める。
+      v1 のままにするのは、今と同じく untracked のディレクトリを `dd/` の 1 件にまとめるためで、件数（MAX_FILES の切り捨て）が変わらない。
+      `nvw::git_output` は lossy に UTF-8 にして末尾の改行だけを削るので、NUL で区切った中身はそのまま残る。
+      parser は `fn parse_porcelain_z(text: &str) -> Vec<String>` として domain に置き、`#[spec]` と proptest で
+      「出力の件数は R と C 以外のレコードの数と同じ」「どのパスも NUL を含まない」を確かめる。本物の git でのテストは `tests/infrastructure/git.rs` に足す（FR-2）。
+
+  - title: "A6: zellij と nvim の呼び出しの時間切れ"
+    chosen: "すべての呼び出しを既存の `process::run_with_timeout` に通す。上限は `RealZellij` と `RealEditor` の値として持ち、`new(bin)` が既定の 5 秒を入れる"
+    rejected:
+      - "環境変数で上限を変えられるようにする — テストのためだけに外から見える設定が増える"
+      - "`new_tab` などだけを個別に包む — 時間切れの処理の写しが増え、A9（重複）と逆向きになる"
+      - "上限を const のまま、テストで 30 秒止まる偽のコマンドを使う — 1 本 5 秒かかり NFR-9 に反する。今の `tests/infrastructure/zellij.rs:22` も 5 秒かかっている"
+    rationale: >
+      `action_os` と `pipe` と `sessions` は既に `run_with_timeout(SESSION_TIMEOUT)` を使っていて、`new_tab`、`create_session`、
+      `switch_session`、`delete_session` と `RealEditor::eval` だけが `Command::output()` のまま止まりうる。
+      1 つの関数（例: `fn run(&self, command, what, place) -> Result<Output>`）に寄せれば、時間切れのエラー文（コマンド名を含む）も 1 か所になり、A9 と同時に片づく。
+      上限を値にすれば、テストは `RealZellij { bin, timeout: Duration::from_millis(100) }` で 1 秒以内に終わる。
+      `RealPorts::from_env` は `RealZellij::new(bin)` を使うので本番の上限は変わらない。
+      `create_session` の `attach --create-background` はサーバーの起動を待たずに戻るので、5 秒の上限で正常系が切られることは無い。
+
+  - title: "A7 と A8: メインの worktree のルートの求め方（FR-7 の訂正）"
+    chosen: "`rev-parse --path-format=absolute --show-toplevel --git-dir --git-common-dir` の結果から決める。git-dir と common-dir が同じならメインの中なので show-toplevel。違えば、common-dir の名前が `.git` のときはその親、そうでなければ `git -C <common-dir> rev-parse --show-toplevel` で core.worktree から求める。それも失敗したら None（エラー）にする。この判定は nvw の lib に 1 つだけ置く"
+    rejected:
+      - "FR-7 のとおり `git worktree list --porcelain` の最初の項目を使う — git 2.56.1 で試すと、--separate-git-dir では `store.git`、submodule では `.git/modules/s` を返し、どちらも worktree のルートではない"
+      - "`git --git-dir=<common-dir> rev-parse --show-toplevel` を使う — submodule では正しいが、--separate-git-dir では今のディレクトリを返すので誤る"
+      - "今の git-common-dir の親のまま — submodule では `.git/modules` を返し、A7 のバグが残る"
+    rationale: >
+      $TMPDIR に --separate-git-dir のリポジトリと submodule を作って確かめた結果:
+      - `git worktree list --porcelain` の 1 行目は、--separate-git-dir では gitdir（`store.git`）、submodule では `.git/modules/s` だった。FR-7 の方法は、直したい 2 つの場合のどちらでも誤る。
+      - submodule では `git -C .git/modules/s rev-parse --show-toplevel` が core.worktree（`../../../s`）を読み、正しく `super/s` を返した。
+      - --separate-git-dir のリポジトリは、メインの worktree のパスを gitdir のどこにも残していない（`store.git/worktrees/*/gitdir` にあるのは linked worktree だけ）。
+        そのため linked worktree の中からは git 自身もメインのルートを知ることができず、`-C store.git` は「must be run in a work tree」で失敗する。
+      このため FR-7 の成功条件のうち「--separate-git-dir の linked worktree の中から正しいルートを返す」は満たせない。誤ったパスを返さずにエラーにすることを、新しい成功条件にする（Open Questions の 2）。
+      ふつうのリポジトリ（common-dir が `.git`）とメインの worktree の中では、git を余計に 1 回も呼ばない。`agentctl list` は 2 秒ごとのポーリングで cwd ごとに `repo()` を呼ぶので（list.rs:86）、ここで git の呼び出しを増やさないことが要る。
+      FR-8 に合わせて、`main_root(toplevel, git_dir, common_dir)` の判定と `run_init_script`、`add_worktree` の枝の確認を nvw の lib に置き、agentctl と nvw の `ensure_worktree` はそれを呼ぶ。
+      nvw の lib の公開関数を変えるだけなので、nvw の Cargo.toml と Cargo.lock には触らない（WS-A と WS-C の担当の境界を保つ）。
+
+  - title: "X1: worktree のパスの規則の置き場所と契約"
+    chosen: "`agentctl_types::worktree::place(template, repo, branch, home) -> PathBuf` を、serde 以外に依存しない純粋な関数として置く。agentctl の `domain::worktree::path` と zellij-workspaces の `core::worktree::place` は、今の `#[spec]` を付けたまま中身をこの関数の呼び出しにする"
+    rejected:
+      - "agentctl-types に anodized を足して #[spec] ごと移す — NFR-6（新しい依存は clap だけ）に反する"
+      - "#[spec] の付いた 2 つの関数を消して呼ぶ側が直接使う — NFR-4（domain の関数には #[spec]）の契約の検査が外れる"
+      - "nvw の `.worktree/{sanitize(branch)}` の規則も一緒にまとめる — nvw は agentctl-types に依存せず、名前の作り方（sanitize）も違う。C1 の Lua とも結び付いているので別に扱う"
+    rationale: >
+      2 つの実装は、テンプレートの置き換えの順序、`{name}` の作り方（`/` を `-` に）、相対パスをメインのルートにつなぐところまで同じで、
+      違いは `~` の展開を `expand_home` で行うか `strip_prefix("~")` で行うかだけで、結果は同じになる。
+      規則の本体を 1 つにし、#[spec] は今の 2 つの境界に残せば、「規則の定義は 1 か所」（成功条件）と NFR-4、NFR-6 を同時に満たせる。
+      ensures の中身が 2 つの関数で少し違う（agentctl は置き換え残りが無いこと、workspaces は `.` と `..` の扱い）ので、それぞれの契約をそのまま残す方が既存のテストの期待値を変えずに済む。
+      既定値は呼ぶ側に残す（Product Questions 2）。なお、home-manager の設定（agent-launcher.nix の `worktree.path`）は既に `~/.worktrees/{repoName}/{name}` を書いているので、
+      このマシンでは 2 つの既定値が食い違っても実際の置き場所は同じになっている。agentctl-types は依存が増えないので、wasm32-wasip1 でのビルドは今と同じく通る（NFR-5）。
+
+  - title: "A13 と X2: Call::Launch の消し方"
+    chosen: "`Call::Launch` の variant と `argv` の枝、contract の Strategy とそのテストを消す。CLI の `launch` は clap の引数から `launch::Args` を直接作るので、そちらは変えない"
+    rejected:
+      - "variant を `#[deprecated]` にして残す — 作るコードが無いので警告を出す相手もおらず、境界の型に使われない形が残る"
+      - "`agentctl launch` の CLI も消す — README の手動の手順が使えなくなる（Product Questions 3）"
+    rationale: >
+      2aa8e3d 以降、`Call::Launch` を作る本番のコードは無く、プラグインと CLI の境界（agentctl-types の `Call`）にだけ残っている。
+      contract の Strategy から variant を外しても、ほかの variant の往復のテストはそのまま通る。README の `agentctl launch` は変えない。
+
+  - title: "A17: Split の CLI 用の型を 1 つにする方法"
+    chosen: "agentctl-types に `clap = { version = \"4.5.50\", features = [\"derive\"], optional = true }` と `clap = [\"dep:clap\"]` の feature を足し、`Split` に `#[cfg_attr(feature = \"clap\", derive(clap::ValueEnum))]` を付ける。agentctl だけがこの feature を有効にする"
+    rejected:
+      - "agentctl の `Direction` を残して `From` で変換する — 今の形で、同じ 2 つの値の enum が 2 つある"
+      - "clap を agentctl-types の必須の依存にする — wasm のプラグインが clap をビルドすることになり NFR-5 に反する"
+      - "`Split` に `FromStr` を手で書き、clap の `value_parser` で読む — `--help` の possible values の表示が変わりうるので NFR-1 に反するおそれがある"
+    rationale: >
+      ValueEnum の derive は variant の名前を kebab-case にするので、`Right` と `Down` は今の `Direction` と同じ `right` と `down` になる。
+      `--help` の表示と引数の値は変わらない（NFR-1、FR-11 の確認に `cli.rs` の既存のテストを使う）。
+      Cargo の resolver 2 は、同じビルドの中の依存の feature を統合する。`cargo test --workspace` のホストのビルドでは agentctl-types に clap が入るが、
+      wasm のプラグインは Nix で `-p zellij-workspaces` か `-p agentctl-agents` だけを wasm32-wasip1 向けにビルドするので、agentctl が無いそのグラフには clap は入らない。
+      clap は workspace で既に使っている 4.5.50 なので、Cargo.lock の新しい項目は増えない。
+
+  - title: "A3: 切り捨てたファイルの件数の表し方"
+    chosen: "`StatusCheck` に `#[serde(default)] pub omitted: usize` を足し、`files` にはパスだけを入れる。人が読む表示は `omitted > 0` のときに今と同じ「N ignored files」の行を出す"
+    rejected:
+      - "`files` の最後の文字列のまま残す — `dirty=false` なのに `files` が空でない状態が残る（Product Questions 5）"
+      - "`files` を `Vec<FileEntry>` のような列挙型にする — JSON の形が大きく変わり、popup の `removal_choices` も書き直しになる"
+    rationale: >
+      `StatusCheck` は `#[serde(default)]` 付きなので、項目を足しても古い JSON はそのまま読める。プラグインの popup（`removal_choices`）は
+      `files` を表示に使うので、件数の行を popup 側で足すかどうかは、表示が変わらないように既存のテストで確かめる。
+      A11（MAX_FILES の二重定義）も、切り捨てを status_check と remove で 1 つの関数にすると同時に片づく。
+
+  - title: "B1: agentctl-agents の view の再描画の判定"
+    chosen: "`cmd_done` の最初の `self.dirty = true` を外し、一覧（listed）の結果が今と違うとき、またはエラーの表示が変わったときだけ `dirty` を立てる"
+    rejected:
+      - "ホスト側で前回の描画の文字列と比べる — 描画のたびに全行を作ることになり、役の `take_dirty` の約束とも二重になる"
+    rationale: >
+      `listed()` は既に「変わったときだけ再描画」を実装しているが（view.rs:185）、その前に `cmd_done` が無条件に dirty を立てるので効いていない。
+      ほかの Cmd（focus、remove など）の結果は今と同じく dirty を立てる。テストは「同じ一覧を 2 回受けたら 2 回目は `take_dirty()` が false」を先に足して失敗させる（FR-31）。
+
+  - title: "B2: 2 つのプラグインのホストを kit に寄せる形"
+    chosen: "kit の infrastructure に `trait PluginDef` と、それを受ける汎用の `Host<D: PluginDef>` を置き、`impl<D: PluginDef> ZellijPlugin for Host<D>` を kit で書く。各プラグインの main.rs は `register_plugin!(Host<Workspaces>)` のように型を渡す"
+    rejected:
+      - "macro_rules! でホストを生成する — 2 つのプラグインの違いが macro の引数に埋もれ、型の検査とテストがしにくい"
+      - "load、update、pipe などの部品の関数だけを kit に置き、ホストは各プラグインに残す — `Plugin` の構造体と ZellijPlugin の実装が 2 つ残り、重複が消えない"
+      - "Box<dyn PluginDef> で実行時に切り替える — wasm ごとにプラグインは 1 種類なので、動的な切り替えは要らない"
+    rationale: >
+      zellij-tile 0.46 の `register_plugin!($t:ty)` は `$t` が Default を持てばよく、`Host<Workspaces>` のような型を受けられる。
+      orphan rule の点でも、kit が自分の型 `Host<D>` に外部の trait `ZellijPlugin` を実装するので問題ない。
+      2 つのホストの違いは次のとおりで、これを `PluginDef` の関連型と関数（既定の実装付き）にする:
+      - `Mode` の型と `from_config`、`build(mode, config)`、`subscriptions(mode)`（PermissionRequestResult は kit が足す）、`is_popup(mode)`。
+      - agents の Inert の早期 return（権限も購読も求めない）→ `fn inert(mode) -> bool { false }`。
+      - workspaces の load での SavedFolds の dispatch → `fn on_load(mode) -> Vec<Event> { vec![] }`。
+      - `translate(&event, json_error)` の 2 つ目の引数（agents は `Some(json_error)`、workspaces は None）→ 関連定数 `JSON_ERROR`。
+      - `translate_own` と `translate_pipe_own`。
+      - `Outgoing` を実行する関数。今は agents が自由関数、workspaces が `&mut self` のメソッドだが、workspaces の `run` も `self` のフィールドを読まないので、
+        `fn run(out: Self::Out) -> Vec<Event>` の関連関数にそろえられる。
+      `PERMISSIONS`（4 つとも同じ）、`dispatch` の待ち行列、`layout_mut().now` の更新、`render` の Resize の dispatch と描画、`popup_denied` の確認は kit に 1 つだけ置く。
+      `Pane` trait（`Role + Draw`）も、型引数付きで kit に移す。
+      振る舞いを変えないことは、両プラグインの既存のテスト（`tests/` と `infrastructure.rs` の単体テスト）の期待値を変えずに通すことで確かめる（NFR-1）。
+
+  - title: "B3: popup の役割を kit に寄せる形"
+    chosen: "kit の core に `PopupRole<Q: PopupQuery>` を置く。`PopupQuery` は `fn query(target) -> Option<Effect>` と `fn expanded(cmd, result) -> Option<Result<Vec<Choice>, String>>` を持ち、既定ではどちらも None。workspaces は既定のまま、agents は StatusCheck を問い合わせて removal_choices を返す実装を渡す。`impl Draw for PopupRole<Q>` も kit に置く"
+    rejected:
+      - "クロージャ（Box<dyn Fn>）を構造体に持たせる — 状態を持たない 2 つの関数なので、型引数の方が単純で、Default や Debug も付けやすい"
+      - "workspaces の popup だけを kit に移し、agents は自前の popup を残す — 描画側と Key/Mouse の処理の重複が残る"
+    rationale: >
+      2 つの popup.rs は、Key と LeftClick を `PopupState` に渡し、dirty を立て、`effects(origin, outs, ...)` を返すところまで同じで、
+      違いは agents が CmdDone（StatusCheck）を受けて `state.expanded` を呼ぶことと、`effects` の 3 つ目の引数で問い合わせの Effect を作ることだけ。
+      presentation の popup.rs（9 行）は 2 つとも中身が同じ。kit には既に `PopupState`、`effects`、`popup_config` があるので、役割の構造体を足すだけで済む。
+      B9 で、同じ内容の popup のテストを kit に 1 つだけ置けるのもこの形が前提になる。
+
+  - title: "B14: zellij-workspaces の Push の統一"
+    chosen: "workspaces の `Outgoing::{PushRepos, PushFolds, PushSessions}` を agents と同じ `Outgoing::Push { to: Vec<u32>, name: &'static str, json: String }` に置き換え、送信のループを 1 つにする。宛先の計算は今の kit の `Pushed` のまま"
+    rejected:
+      - "kit の `Effect` に `Push` を足す — 2 つのプラグインとも `Ext(Outgoing)` で扱えていて、kit の Effect を広げる理由が無い。B15（kit の境界）とも絡む"
+    rationale: >
+      3 つの variant は pipe の名前が違うだけで、`for id in to { send(id, NAME, Some(json.clone())) }` が 3 回写されている。
+      agents は既に汎用の `Push` を使っている。pipe の名前（`pipes::REPOS`、`pipes::FOLDS`、`pipes::SESSIONS`）と中身は変えない（FR-21）。
+
+  - title: "B9: テストの部品の置き場所"
+    chosen: "kit の既存の `testing` モジュール（`testing` feature）に `assert_painted`、`press`、`result_of` を移す。両プラグインは既に dev-dependencies で kit の testing feature を有効にしている"
+    rejected:
+      - "新しいテスト用の crate を作る — workspace の member が増え、Nix の src の切り出しと checks も変える必要がある"
+    rationale: >
+      kit の `testing.rs`（180 行）は既にあり、wasm のビルドでは有効にしない feature になっているので、部品を足しても本番の wasm には入らない。
+
+  - title: "B13: strip_ansi の CSI の終わりの判定"
+    chosen: "ESC [ のあと、0x40-0x7E（`@` から `~`）の終端バイトが来たら CSI を終える。途中の 0x20-0x3F（引数と中間バイト）は読み飛ばす"
+    rejected:
+      - "今の `is_ascii_alphabetic` に `~` と `@` を足す — `[`、`]`、`^`、`_`、`{`、`}` など、ほかの終端バイトでの誤りが残る"
+      - "外部の crate（strip-ansi-escapes など）を使う — NFR-6 に反し、wasm に依存が増える"
+    rationale: >
+      ECMA-48 では CSI の終端バイトは 0x40-0x7E で、`ESC [ 2 ~`（Delete キー）や `ESC [ 1 @` のように英字以外で終わるものがある。
+      今の実装はこれらの後ろの文字を英字が来るまで消す。性質テストで「`ESC [ 数字 終端バイト` を挟んだ文字列から消えるのは CSI だけ」を確かめる（FR-18）。
+      今の `#[spec]`（出力に ESC を含まない）はそのまま残す。
+
+  - title: "B10 と X3: Nix の checks で Rust のテストを走らせる範囲"
+    chosen: "今の `agentctlTests` を `cargo test --workspace` を走らせる 1 つの派生物（例: `rust-workspace`）に広げる。RUSTFLAGS の `--cfg anodized_panic`、`--target` を付けない自前の checkPhase、PROPTEST_CASES=24、AGENTCTL_REQUIRE_PTY=1 はそのまま使う"
+    rejected:
+      - "crate ごとに派生物を分ける — src は workspace 全体なので、どの crate の変更でも全部が作り直しになり、分けても速くならない。target のキャッシュも共有できない"
+      - "FR-27 の文言どおり `-p` を 7 つ並べる — `--workspace` と同じ集合だが、crate を足したときに checks から漏れる"
+    rationale: >
+      agent-launcher.nix の今の checkPhase は、cargoCheckHook が `--target` を付けると RUSTFLAGS が proc-macro に届かず anodized の検査が外れる、という理由で自前で cargo test を走らせている。
+      これを `--workspace` に広げるだけで、kit と 2 つのプラグイン、nvw、nvim-git-changes のテストと `#[spec]` の検査が同じ条件で走る。
+      nvim-git-changes と nvw のテストは本物の git を使うので、`nativeCheckInputs = [ pkgs.git ]` は今のまま要る。
+      要確認: zellij-tile を含む 2 つのプラグインのテストを、Nix のサンドボックスの中でネイティブ（aarch64-darwin）向けにビルドできるかは、まだ確かめていない。
+      `cargo test --workspace` は手元で通っているので、通らないとすればサンドボックスの中のビルドスクリプトの問題になる。最初の WS-C のコミットで `nix flake check --impure` を走らせて確かめる。
+
+  - title: "C7 と C8: nvw と nvim-git-changes のビルドの書き方"
+    chosen: "`workspaceCrate` を `lib/rust-workspace-crate.nix` に移し、agent-launcher.nix と neovim.nix の両方から使う。nvw と nvim-git-changes はどちらも `workspaceCrate \"<name>\" // { doCheck = false; ... }` でビルドし、`packages/nvw/Cargo.lock` と nvw の `[lints.clippy]` の写しを消して `[lints] workspace = true` にする"
+    rejected:
+      - "neovim.nix の中に workspaceCrate の写しを書く — C8 の「書き方が 3 通り」を 2 通りに減らすだけで、重複が残る"
+      - "agent-launcher.nix の option として workspaceCrate を公開する — ビルドの関数を home-manager の option に載せると、module の評価順に縛られる。lib の Nix 関数の方が既存の rust-workspace-source.nix と同じ形になる"
+      - "nvw だけ単独ビルドのまま lock を同期する check を足す — lock を 2 つ管理し続ける（Product Questions 6）"
+    rationale: >
+      今は agentctl と wasm が `workspaceCrate`（`-p`）、nvim-git-changes が `buildAndTestSubdir`、nvw が単独の src と専用の lock の 3 通りになっている。
+      lib に置いた関数を 2 つの module が import すれば 1 通りになる。`lib/` は WS-C の担当なので担当の境界も変わらない。
+      nvw の `nativeBuildInputs` の git は、ビルドでは使わず（テストは checks に移る）、実行時の git は `wrapProgram --prefix PATH` で入るので外せる（C11）。
+      `packages/nvw/Cargo.lock` を消すのは WS-A の PR のマージ後（X4）。nvw の lib を変える WS-A の PR が、ルートの Cargo.lock だけを更新すればよくなる。
+
+  - title: "C9: rplugin の .vim を作る部分"
+    chosen: "`mkRemotePlugin { name, host, bin, functions }` という Nix の関数を 1 つ作り、`functions` の各要素（name と sync）から `remote#host#RegisterPlugin` の行を組む。nvw と nvim-git-changes はこの関数に値を渡すだけにする"
+    rejected:
+      - "ビルドの中で rplugin を起動して `specs` を問い合わせ、.vim を生成する — msgpack-rpc のクライアントが要り、ビルドの中で実行ファイルを動かすのでクロスビルドとも相性が悪い"
+      - "今のまま 2 つの runCommand を残す — 同じ形のヒアドキュメントが 2 つ残る"
+    rationale: >
+      2 つの .vim は、ガード変数の名前、host の名前、実行ファイルのパス、関数の一覧だけが違う。
+      関数の spec は Rust（`rplugin_specs()`）と Nix の二重管理のまま残るが、C13 の headless Neovim の check で
+      `exists('*NvwEnsure')`、`exists('*NvimGitChangesList')`、`exists('*NvimGitChangesHead')` を確かめれば、Nix 側の登録が壊れたときに気づける。
+      Rust 側の spec とのずれは、それぞれの crate の既存の rpc のテストで確かめる。
+
+  - title: "C13: Lua のテストを走らせる check の置き場所と形"
+    chosen: "home-manager の module に共通の option `dotfiles.checks`（attrsOf package）を 1 つ置き、agent-launcher.nix は Rust の check を、neovim.nix は Lua の check をそこに足す。flake.nix は `checks.${targetSystem} = homeConfiguration.config.dotfiles.checks` だけを読む。Lua の check は `config.programs.neovim.finalPackage` の nvim を `--headless -u NORC` で起動し、`modules/home/neovim` をコピーした作業ディレクトリで `tests/*.lua` を 1 本ずつ走らせる"
+    rejected:
+      - "Lua の check を `agentLauncher.checks` に足す — agent-launcher.nix の option に Neovim の check が載り、担当が分かりにくい"
+      - "neovim.nix に別の option を作り、flake.nix で 2 つを `//` で結ぶ — check を持つ module が増えるたびに flake.nix を変える必要がある"
+      - "素の `pkgs.neovim` で走らせる — links.lua は treesitter の markdown の parser を使うので、home-manager と同じプラグインの集合が要る"
+    rationale: >
+      今の flake.nix の checks は `homeConfiguration.config.agentLauncher.checks` だけを読んでいる。
+      attrsOf の option は、複数の module で定義すると結合されるので、各 module が自分の check を足すだけでよい。
+      既存の 3 本のテストは、`vim.fn.getcwd()` を `modules/home/neovim` の親とみなして runtimepath と package.path を組み、失敗すると `cquit 1` で終わる。
+      そのため check はリポジトリと同じディレクトリの形（`modules/home/neovim/...`）を作業ディレクトリに置き、そこから nvim を起動する。
+      worktree.lua は git でリポジトリを作るので、`nativeBuildInputs` に git を入れ、`HOME` と `GIT_CONFIG_GLOBAL=/dev/null` を設定する（手元の git の設定は 1Password の署名を使うため、隔離しないとコミットが失敗する）。
+      要確認: `programs.neovim.finalPackage` が、ユーザーの init.lua を読まずにプラグインを packpath に載せる形になっているか（`-u NORC` でプラグインが読み込まれるか）は、まだ確かめていない。
+      載らなければ、`pkgs.neovim.override` に同じ plugins を渡す派生物を neovim.nix に作り、home-manager の plugins の一覧と共有する。
+
+  - title: "C10: nix の store の最適化の設定（FR-28 の訂正）"
+    chosen: "変えない。`nix.optimise.automatic` と `nix.settings.auto-optimise-store` の両方を残し、C10 を監査の誤りとして tasks.yaml に記録する"
+    rejected:
+      - "要件どおり auto-optimise-store を外す — 根拠の「macOS で store が壊れる」は、dd96b5a のコミットメッセージによれば Nix 2.31.3 / 2.32.5 / 2.33 以降で直っている。この構成の Nix は 2.34.9"
+      - "auto-optimise-store だけを残す — dd96b5a は、有効にする前から store にあったパスを重複排除するために週 1 回の optimise を残している。外すかどうかは持ち主の判断になる"
+    rationale: >
+      94373c9 では「macOS では auto-optimise-store に既知の不具合がある」として定期実行だけを有効にしていたが、その後の dd96b5a で
+      「不具合は Nix 2.31.3 / 2.32.5 / 2.33 以降で直っており、この構成の Nix は 2.34.9 なので有効にできる。古い Nix では nix-darwin のアサーションで止まる」として auto-optimise-store を足し、
+      「それまでに store にあったパスを重複排除するため、週 1 回の nix.optimise はそのまま残す」と書いている。手元の `nix --version` も 2.34.9。
+      Nix の修正のバージョンと nix-darwin のアサーションは、このコミットメッセージによる。nix-darwin のソースはこの調査では読めていない。
+      両方の設定は意図して残されているので、重複ではない。持ち主に確認を求めたところ、期限までに答えが無く、推奨の「誤りとして記録し両方残す」で進める（Open Questions の 1）。
+
+  - title: "C1 と NFR-8: Neovim の <leader>wd がメインの worktree を消さないことの確かめ方"
+    chosen: "`/.worktree/` の検査を外し、メインかどうかは `git rev-parse --absolute-git-dir` と `--git-common-dir` が同じかどうかで判定する。今の `main_root == root` の検査も残す。最後の砦として、git の `worktree remove` 自体がメインの working tree を断ることに頼る"
+    rejected:
+      - "FR-23 のとおり `main_root == root` だけで判定する — Lua の `get_main_worktree_root` も git-common-dir の親を使うので、submodule のメインの worktree では `main_root` が `.git/modules` になり、`main_root ~= root` で通ってしまう"
+      - "`~/.worktrees/` も許すようにパスの規則を足す — 置き場所の設定（worktree.path）を変えると同じバグが起きる"
+    rationale: >
+      手元で確かめたところ、git 2.56.1 の `git worktree remove <メインのパス>` は、ふつうのリポジトリでは「is a main working tree」、--separate-git-dir では「is not a working tree」で断る。
+      そのため Lua の判定を誤っても、メインの worktree の中身が消えることは無い。ただし判定を誤ると、削除の確認を出したあとに `tcd` で `.git/modules` に移ってから失敗するので、
+      git-dir と common-dir を比べる判定を先に置く。これは A7 の判定（メインの中なら git-dir と common-dir が同じ）と同じ考え方で、Lua と Rust で判定の規則がそろう。
+      回帰テストは `modules/home/neovim/tests/worktree.lua` に、`~/.worktrees/...` の形の linked worktree を消せることと、メインの worktree では断ることを足す（FR-23、FR-31）。
+
+openQuestions:
+  - question: "C10 は重複ではなく、要件の答え（Product Questions 13、FR-28）の前提が古い。どう扱うか"
+    resolved: true
+    options:
+      - option: "誤りとして記録し両方残す"
+        description: "dd96b5a の意図どおり、auto-optimise-store と週 1 回の nix.optimise の両方を残す。C10 は確かめ直して誤りだった項目として tasks.yaml に記録し、FR-28 からは C10 を外す。設定は何も変わらない。"
+        selected: true
+      - option: "auto-optimise-store だけ残す"
+        description: "有効にする前のパスの重複排除は済んだとみなして、週 1 回の nix.optimise を外す。設定は 1 つになるが、いつ済んだかを確かめる手段が無く、持ち主が残した理由を覆すことになる。"
+        selected: false
+      - option: "要件どおり nix.optimise だけ残す"
+        description: "Product Questions 13 の答えのまま auto-optimise-store を外す。根拠の「macOS で store が壊れる」は Nix 2.34.9 では当たらず、store に足したパスがその場で重複排除されなくなる。"
+        selected: false
+    selectionRationale: >
+      dd96b5a のコミットメッセージは、両方を有効にする理由（不具合の修正済みのバージョンと、以前のパスの重複排除）を明記している。
+      要件の答えは、その前の 94373c9 の時点の理由に基づいている。shep の判断の問い合わせで持ち主に確認を求めたが、期限までに答えが無かったため、推奨の答えで進める。
+      どちらにしても、この feature の目的（不要なものを減らす）から見て、意図して残された設定を変える理由は無い。
+
+  - question: "A7 で、--separate-git-dir のリポジトリの linked worktree の中からはメインのルートを求められない。この場合をどう扱うか"
+    resolved: true
+    options:
+      - option: "求められないとしてエラーにする"
+        description: "`main_root` を None にし、agentctl は `is not inside a git repository` と同じ種類のエラー、nvw は `could not determine main worktree` を返す。誤ったパスに worktree を作ったり、init.sh を探したりしない。FR-7 のテストは「メインの中からは正しいルート」「linked worktree の中からはエラー」とする。"
+        selected: true
+      - option: "今と同じく git-common-dir の親を使う"
+        description: "gitdir の親（`store.git` の親）を返す。この形のリポジトリでは worktree の置き場所と init.sh の場所を誤り、A7 のバグがこの場合だけ残る。"
+        selected: false
+      - option: "メインのルートを設定ファイルで指定させる"
+        description: "agentctl の config にリポジトリごとのメインのルートを書けるようにする。正しく動くが、設定の項目が増える新しい機能で、この feature（整理とバグの修正）の範囲を超える。"
+        selected: false
+    selectionRationale: >
+      --separate-git-dir のリポジトリは、メインの worktree のパスを gitdir に残さないので、git 自身も linked worktree の中からは知ることができない（`git worktree list` も gitdir を返す）。
+      誤ったパスを返すと、worktree を思わぬ場所に作るので、エラーにする方が安全。submodule とふつうのリポジトリ、メインの worktree の中では正しいルートを返せる。
+      FR-7 の成功条件は「--separate-git-dir のメインの中と submodule の中で正しいルートを返し、--separate-git-dir の linked worktree の中ではエラーを返す」に読み替える。
+
+  - question: "Nix の checks で Rust のテストをどの単位で走らせるか"
+    resolved: true
+    options:
+      - option: "workspace 全体を 1 つの派生物で"
+        description: "今の agentctlTests を `cargo test --workspace` に広げる。依存のビルドを 1 回で済ませられ、crate を足したときにも漏れない。どこか 1 つが落ちると全体が落ちる。"
+        selected: true
+      - option: "crate ごとに派生物を分ける"
+        description: "7 つの派生物にして、どれが落ちたかを名前で分かるようにする。src は workspace 全体なので、どの変更でもすべてが作り直しになり、依存のビルドを 7 回繰り返す。"
+        selected: false
+      - option: "agentctl 系とプラグイン系の 2 つに分ける"
+        description: "`-p agentctl -p agentctl-types -p nvw -p nvim-git-changes` と `-p zellij-plugin-kit -p zellij-workspaces -p agentctl-agents` に分ける。系統の担当とそろうが、新しい crate をどちらにも入れ忘れる可能性がある。"
+        selected: false
+    selectionRationale: >
+      `lib/rust-workspace-source.nix` は workspace 全体を src にするので、派生物を分けてもキャッシュが効く範囲は変わらない。
+      成功条件の `cargo test --workspace` と同じ集合を Nix でも走らせる方が、手元と Nix の結果が食い違わない。
+      失敗した crate はログの `Running` の行で分かる。
+
+content: |
+  ## Status
+
+  - **Phase:** Research
+  - **Updated:** 2026-12-04
+
+  ## 要件から外れる点（先に読むこと）
+
+  調べた結果、要件の 2 か所が誤った前提に立っていた。plan の段階では、次の読み替えを前提にする。
+
+  - **FR-7（A7）**: 要件は「メインのルートを `git worktree list --porcelain` の最初の項目から求める」としている。
+    - git 2.56.1 で試すと、この項目は --separate-git-dir では gitdir（`store.git`）、submodule では `.git/modules/s` を返した。直したい 2 つの場合のどちらでも誤る。
+    - 代わりに、git-dir と common-dir を比べて求める（決定の 4）。
+    - --separate-git-dir の linked worktree の中からは、git 自身もメインのルートを知らない。この場合は誤ったパスを返さず、エラーにする（Open Questions の 2）。
+  - **FR-28 と Product Questions 13（C10）**: 要件は「macOS では auto-optimise-store で store が壊れる」として、auto-optimise-store を外すことにしている。
+    - dd96b5a は、不具合が Nix 2.31.3 / 2.32.5 / 2.33 以降で直っていること（この構成は 2.34.9）を理由に、意図して両方を有効にしている。
+    - そのため C10 は重複ではない。監査の誤りとして記録し、設定は変えない（決定の 19、Open Questions の 1）。
+    - 持ち主に確認を求めたが、期限までに答えが無かったため、推奨の答えで進める。
+
+  そのほかの 12 の Product Questions の答えは、そのまま前提にする。
+
+  ## Technology Decisions
+
+  ### 1. A1: zellij list-sessions の 1 行の読み方
+
+  **Chosen:** 行末から読む純粋な関数を domain に置く。`(current)` か `(EXITED ...)` をはがし、残りの最後の ` [Created ` より左を名前にする。
+
+  **Rejected:**
+  - validate_name で名前を制限する — 既にある名前のセッションを救えない。
+  - `--short` で名前だけ読む — 状態が分からず、2 回呼ぶと一覧が食い違いうる。
+  - regex にする — 文字列の操作で足り、#[spec] を書きにくくなる。
+
+  **Rationale:**
+  - zellij 0.46.0 の出力は `name [Created 3h 8m 18s ago] (current)` の形で、状態の印はいつも行末にある。
+  - 行末から 1 段ずつはがせば、名前に ` [`、`EXITED`、`(current)` が入っていても誤らない。
+  - proptest で、validate_name を通る任意の名前と 3 つの状態から組んだ行を、読み戻すと同じになることを確かめる。
+
+  ### 2. A2: worktree の変更ファイルの読み方
+
+  **Chosen:** `git status --porcelain -z`（v1）を、agentctl の domain の純粋な関数で読む。リネームは新しいパスだけを返す。
+
+  **Rejected:**
+  - nvim-git-changes の v2 の parser を使う — 新しい依存になり NFR-6 に反する。
+  - parser を nvw の lib で共有する — 範囲を超える。
+  - `core.quotePath=false` だけを足す — 空白とリネームが直らない。
+
+  **Rationale:**
+  - 手元の出力は `R  c d.txt NUL a b.txt NUL ?? dd/ NUL` で、新しいパスが先に来る。引用符は付かない。
+  - v1 のままにして、untracked のディレクトリを 1 件にまとめる今の数え方を保つ。
+
+  ### 3. A6: zellij と nvim の呼び出しの時間切れ
+
+  **Chosen:** すべてを `run_with_timeout` に通す。上限は `RealZellij` と `RealEditor` の値にし、`new(bin)` が既定の 5 秒を入れる。
+
+  **Rejected:**
+  - 上限を環境変数で変えられるようにする — テストのためだけに外から見える設定が増える。
+  - 呼び出しごとに個別に包む — 重複が増える。
+  - const のまま長く止まる偽のコマンドで試す — 1 本 5 秒かかり、NFR-9 に反する。
+
+  **Rationale:**
+  - 時間切れの処理とエラー文を 1 つの関数に寄せれば、A9 も同時に片づく。
+  - テストは上限を 100ms にして、1 秒以内に終える。
+
+  ### 4. A7 と A8: メインの worktree のルート
+
+  **Chosen:** 次の順で決める。判定は nvw の lib に 1 つだけ置く。
+
+  1. `rev-parse --show-toplevel --git-dir --git-common-dir` で 3 つの値を読む。
+  2. git-dir と common-dir が同じなら、メインの worktree の中なので show-toplevel を返す。
+  3. 違っていて、common-dir の名前が `.git` なら、その親を返す。
+  4. それ以外は `git -C <common-dir> rev-parse --show-toplevel` で core.worktree から求める。
+  5. それも失敗したらエラーにする。
+
+  **Rejected:**
+  - `worktree list` の最初の項目を使う — 2 つの場合のどちらでも誤る（実測）。
+  - `--git-dir=<common-dir>` を使う — --separate-git-dir では今のディレクトリを返す。
+  - 今のまま common-dir の親を使う — submodule で誤る。
+
+  **Rationale:**
+  - ふつうのリポジトリとメインの worktree の中では、git を余計に呼ばない。
+  - `agentctl list` は 2 秒ごとのポーリングで cwd ごとに `repo()` を呼ぶので、ここで呼び出しを増やさないことが要る。
+
+  ### 5. X1: worktree のパスの規則
+
+  **Chosen:** `agentctl_types::worktree::place` を、serde 以外に依存しない純粋な関数として置く。agentctl と zellij-workspaces の今の関数は `#[spec]` を残したまま、この関数を呼ぶ。
+
+  **Rejected:**
+  - anodized を agentctl-types に足す — NFR-6 に反する。
+  - 2 つの関数を消す — 契約の検査が外れる。
+  - nvw の `.worktree/` の規則も一緒にまとめる — 名前の作り方が違い、依存の向きも合わない。
+
+  **Rationale:**
+  - 2 つの実装は `~` の展開の書き方以外は同じ。
+  - home-manager の設定で、このマシンでは既に両方とも `~/.worktrees/{repoName}/{name}` になっている。
+
+  ### 6. A13 と X2: Call::Launch
+
+  **Chosen:** variant と contract の Strategy、そのテストを消す。CLI の `launch` は残す。
+
+  **Rejected:**
+  - `#[deprecated]` にして残す — 使われない型が境界に残る。
+  - CLI も消す — README の手動の手順が使えなくなる。
+
+  ### 7. A17: Split と Direction
+
+  **Chosen:** agentctl-types に任意の `clap` feature を足し、`Split` に `cfg_attr` で ValueEnum を付ける。
+
+  **Rejected:**
+  - Direction を残す — 同じ値の enum が 2 つ残る。
+  - clap を必須にする — wasm に入る。
+  - FromStr を手で書く — `--help` の表示が変わりうる。
+
+  **Rationale:**
+  - ValueEnum は `right` と `down` を出すので、引数と `--help` は変わらない。
+  - wasm は `-p <plugin>` だけでビルドするので、resolver 2 の feature の統合で clap が入ることはない。
+
+  ### 8. A3: 切り捨てたファイルの件数
+
+  **Chosen:** `StatusCheck` に `#[serde(default)] omitted: usize` を足す。人が読む表示は今と同じ行を出す。
+
+  **Rejected:**
+  - 今の文字列のまま残す — データの形のバグが残る。
+  - `files` を列挙型にする — JSON の形が大きく変わる。
+
+  ### 9. B1: agents の view の再描画
+
+  **Chosen:** `cmd_done` の無条件の dirty を外し、一覧かエラーの表示が変わったときだけ dirty を立てる。
+
+  **Rejected:**
+  - ホストで描画の文字列を比べる — 毎回全行を作ることになり、`take_dirty` の約束と二重になる。
+
+  ### 10. B2: ホストの共通化
+
+  **Chosen:** kit に `trait PluginDef` と汎用の `Host<D>` を置き、`ZellijPlugin` を kit で実装する。main.rs では `register_plugin!(Host<Workspaces>)` のように型を渡す。
+
+  **Rejected:**
+  - macro_rules! で生成する — 違いが macro の引数に埋もれる。
+  - 部品の関数だけを共有する — 構造体と trait の実装が 2 つ残る。
+  - Box<dyn> で切り替える — 動的に切り替える必要が無い。
+
+  **Rationale:** `PluginDef` で受ける違いは次のとおり。
+
+  | 違い | agents | workspaces | PluginDef での受け方 |
+  | ---- | ------ | ---------- | -------------------- |
+  | mode の種類 | View, Popup, Inert | View, Daemon, Bar, Popup | 関連型 `Mode` と `from_config` |
+  | 知らない mode | Inert で権限も購読も求めない | なし | `fn inert(mode) -> bool`（既定は false） |
+  | load での初期化 | なし | SavedFolds を dispatch | `fn on_load(mode) -> Vec<Event>`（既定は空） |
+  | translate の json_error | `Some(json_error)` | `None` | 関連定数 `JSON_ERROR` |
+  | 自前の翻訳 | HighlightClicked、SessionUpdate、`new_pane` の pipe | 4 つの pipe と CwdChanged など | `translate_own`、`translate_pipe_own` |
+  | Outgoing の実行 | 自由関数 | `&mut self` のメソッド（self は読まない） | 関連関数 `run(out) -> Vec<Event>` |
+
+  `PERMISSIONS`、`dispatch`、`render`、`popup_denied` の確認、`Pane` trait は kit に 1 つだけ置く。
+
+  ### 11. B3: popup の役割
+
+  **Chosen:** kit に `PopupRole<Q: PopupQuery>` と、その `Draw` の実装を置く。`PopupQuery` の `query` と `expanded` は、既定ではどちらも None を返す。
+
+  **Rejected:**
+  - クロージャを持たせる — 状態の無い関数なので、型引数で足りる。
+  - 片方だけを寄せる — 重複が残る。
+
+  ### 12. B14: Push の統一
+
+  **Chosen:** workspaces の Push の 3 つの variant を、agents と同じ `Outgoing::Push { to, name, json }` にする。
+
+  **Rejected:**
+  - kit の Effect に Push を足す — kit の境界（B15）に触れる。
+
+  ### 13. B9: テストの部品
+
+  **Chosen:** 部品を kit の既存の `testing` feature のモジュールに移す。
+
+  **Rejected:**
+  - テスト用の新しい crate を作る — workspace の member と Nix の構成が増える。
+
+  ### 14. B13: strip_ansi
+
+  **Chosen:** CSI は、0x40-0x7E の終端バイトで終える。
+
+  **Rejected:**
+  - `~` と `@` だけを足す — ほかの終端バイトで誤りが残る。
+  - 外部の crate を使う — NFR-6 に反する。
+
+  ### 15. B10 と X3: checks の範囲
+
+  **Chosen:** agentctlTests を `cargo test --workspace` に広げる。anodized の cfg と、自前の checkPhase はそのまま使う。
+
+  **Rejected:**
+  - crate ごとに派生物を分ける — 速くならない。
+  - `-p` を並べる — crate を足したときに漏れる。
+
+  **要確認:** zellij-tile を含むプラグインのテストを、Nix のサンドボックスの中でネイティブ向けにビルドできるか。
+
+  ### 16. C7 と C8: nvw と nvim-git-changes のビルド
+
+  **Chosen:** `workspaceCrate` を `lib/rust-workspace-crate.nix` に移し、2 つの module で共有する。nvw の専用の lock と lints の写しを消す。nvw と nvim-git-changes は `doCheck = false` にする。
+
+  **Rejected:**
+  - neovim.nix に関数の写しを書く — 重複が残る。
+  - module の option として関数を公開する — 評価の順序に縛られる。
+  - lock を同期する check を足す — lock を 2 つ管理し続けることになる。
+
+  ### 17. C9: rplugin の .vim
+
+  **Chosen:** Nix の関数 `mkRemotePlugin` を 1 つ作る。登録された関数が存在することを、headless Neovim の check で確かめる。
+
+  **Rejected:**
+  - ビルドの中で rplugin を起動して spec を問い合わせる — msgpack のクライアントが要る。
+  - 2 つの runCommand のまま残す — 同じ形のヒアドキュメントが 2 つ残る。
+
+  ### 18. C13: Lua のテストの check
+
+  **Chosen:**
+  - 共通の option `dotfiles.checks`（attrsOf package）を作る。各 module はそこに自分の check を足し、flake.nix はこの option だけを読む。
+  - Lua のテストは `programs.neovim.finalPackage` を `--headless -u NORC` で走らせる。作業ディレクトリには、リポジトリと同じ形でファイルを置く。
+
+  **Rejected:**
+  - agentLauncher.checks に足す — 担当がずれる。
+  - flake.nix で 2 つの option を結ぶ — check を持つ module が増えるたびに flake.nix を変えることになる。
+  - 素の pkgs.neovim で走らせる — treesitter の parser が無い。
+
+  **要確認:** `finalPackage` が、ユーザーの init.lua を読まずにプラグインを packpath に載せる形になっているか。
+
+  ### 19. C10: store の最適化（訂正）
+
+  **Chosen:** 変えない。両方の設定を残し、C10 を監査の誤りとして記録する。
+
+  **Rejected:**
+  - auto-optimise-store を外す — 前提が古い。
+  - nix.optimise を外す — 持ち主が残した理由を覆す。
+
+  ### 20. C1 と NFR-8: <leader>wd の安全
+
+  **Chosen:**
+  - `/.worktree/` の検査を外す。
+  - メインかどうかは、git-dir と common-dir が同じかで判定する。`main_root == root` の検査も残す。
+  - 最後の砦として、git がメインの working tree の remove を断ることに頼る。
+
+  **Rejected:**
+  - `main_root == root` だけで判定する — submodule で誤って通る。
+  - パスの規則を足す — 設定を変えると同じバグが起きる。
+
+  ## Library Analysis
+
+  | Library | Purpose | Decision | Reasoning |
+  | ------- | ------- | -------- | --------- |
+  | clap 4.5.50（agentctl-types の任意の feature） | `Split` に ValueEnum を付け、`Direction` を消す | Use | workspace で既に使っている版なので、lock は増えない。wasm には入らない |
+  | anodized 0.8 | 新しく置く domain の関数（parse_sessions、parse_porcelain_z）の契約 | Use（agentctl、kit、workspaces の中だけ） | 既存の依存。agentctl-types には足さない（NFR-6） |
+  | proptest / proptest-state-machine | A1、A2、B13 の性質テスト | Use | 既存の dev-dependencies |
+  | regex（agentctl の既存の依存） | A1 の解析 | Reject | 行末から 2 段の括弧をはがすだけなので、文字列の操作で足りる |
+  | nvim-git-changes の porcelain v2 の parser | A2 | Reject | agentctl から新しい依存になる。v2 は v1 と数え方も違う |
+  | strip-ansi-escapes などの外部の crate | B13 | Reject | NFR-6 に反し、wasm に依存が増える |
+  | zellij-tile 0.46 の `register_plugin!` | B2 の汎用の Host の登録 | Use | `$t:ty` を受けるので、`Host<D>` のような型をそのまま渡せる |
+  | tempfile（既存） | A6 のテストの偽のコマンド、A7 のテストのリポジトリ | Use | `tests/common/world.rs` の script と real.rs の git の隔離を使い回す |
+  | home-manager の `programs.neovim.finalPackage` | C13 の check の nvim | Use（要確認） | 本番と同じプラグインの集合を、二重に書かずに使える |
+
+  ## Security Considerations
+
+  - **worktree の削除（NFR-8）**
+    - git 2.56.1 の `git worktree remove` は、メインの working tree を断る。ふつうのリポジトリでは「is a main working tree」、--separate-git-dir では「is not a working tree」で止まる。
+    - agentctl、zellij-workspaces、Neovim のどれの判定が誤っても、メインの中身を git が消すことはない。
+    - ただし Neovim は、削除を確かめる前に `tcd` で移動する。判定を誤ると、利用者を `.git/modules` のような場所に移してしまう。
+    - そのため、C1 の修正では git-dir と common-dir を比べる判定を先に置く（決定の 20）。
+  - **メインのルートの誤り（A7）**
+    - 誤ったルートを返すと、worktree を思わぬ場所に作り、そこにある `.worktree/init.sh` を実行してしまう。
+    - 求められないときはエラーにして、推測したパスを使わない（Open Questions の 2）。
+  - **group remove の確認（A4、NFR-8）**
+    - `--force` のときだけ config の読み込みを飛ばす。
+    - `--force` が無いときは、今と同じく config を読み、動いているエージェントを確認する。
+  - **セッション名の解析（A1）**
+    - 今は、名前に `EXITED` を含むと exited と誤判定し、`group remove` が動いているエージェントの確認を飛ばしうる。
+    - 行末から読むことで、名前を使って確認を飛ばさせることができなくなる。
+  - **引数の取り違え**
+    - 時間切れの処理を 1 つに寄せる（A6、A9）ときも、今の `--session=`、`--cwd=`、`--` の付け方を変えない。`-` で始まる名前やパスを、オプションと取り違えさせないためである。
+    - `--cwd=` を組む関数は、OsString のまま扱い、UTF-8 でないパスも崩さない。
+  - **`--config-dir` の展開（A5）**
+    - `~` の展開と絶対パス化は、保存するときに 1 回だけ行う。展開した値を Claude の `CLAUDE_CONFIG_DIR` に渡すので、相対パスのまま保存すると、cwd によって別のアカウントの設定を読む。
+  - **Nix の checks**
+    - Lua のテストは `GIT_CONFIG_GLOBAL=/dev/null` と一時的な HOME で走らせる。利用者の git の設定（1Password の署名など）や実際のホームに触れない。
+
+  ## Performance Implications
+
+  - **ポーリング（B1）**: agents の view は 2 秒ごとに `agentctl list` の結果を受ける。変わらない一覧では再描画しないので、Zellij の描画が 1 秒に 0.5 回ぶん減る。
+  - **`repo()` の git の呼び出し（A7）**: ふつうのリポジトリでは呼び出しの回数は今と同じ 1 回。submodule と --separate-git-dir の linked worktree の中だけ、1 回増える。
+  - **時間切れ（A6）**: `run_with_timeout` は 5ms ごとに `try_wait` する。正常に終わるコマンドが遅くなる量は 5ms 以内で、固まったセッションに当たったときの待ちは 5 秒が上限になる。
+  - **darwin-rebuild（C8、NFR-7）**: nvw と nvim-git-changes のパッケージのビルドで、テストのビルドと実行が無くなる。テストは `nix flake check --impure` でだけ走る。
+  - **checks（X3）**: workspace 全体を 1 回ビルドしてテストするので、依存のビルドは 1 回で済む。PROPTEST_CASES=24 は今のまま使う。
+  - **`target_at` と `line_of` の木の作り直し（B16）**: 別の feature に回したので、ここでは扱わない。
+
+  ## Architecture Notes
+
+  - **レイヤーの向き**
+    - 新しく置く純粋な関数（A1 の `parse_sessions`、A2 の `parse_porcelain_z`、A3 の切り捨て）は、agentctl の `core/domain` に置いて `#[spec]` を付ける。
+    - git や zellij の呼び出しは `infrastructure` に残す。presentation → core ← infrastructure の向きは変えない。
+  - **crate の境界**
+    - nvw の lib: agentctl と nvw が共有する git の手順（メインのルート、init.sh、worktree add）を置く。
+    - agentctl-types: プラグインと CLI が共有する純粋な型と関数（worktree のパスの規則、`Split`）を置く。
+    - zellij-plugin-kit: 2 つのプラグインが共有する Zellij の土台（Host、PopupRole、testing）を置く。
+  - **mod.rs を使わない**
+    - kit に足すファイルは `infrastructure/host.rs` と `core/popup_role.rs` のように、既存の `foo.rs` + `foo/` の形にする。
+    - `infrastructure.rs` は今は 1 ファイルなので、`host.rs` を足すときは `infrastructure.rs` と `infrastructure/host.rs` の形にする。
+  - **系統のあいだの順序**
+    - WS-A: nvw の lib（A8）と agentctl-types の `worktree::place`（X1）、clap feature（A17）を入れる。ルートの Cargo.lock を変えるのは WS-A だけ。
+    - WS-B: WS-A のマージ後に `worktree::place` に乗り換える（X1）。
+    - WS-C: WS-A のマージ後に nvw の専用の lock を消し（C7）、WS-B のマージ後に checks を `--workspace` に広げる（X3）。
+  - **Nix の構成**
+    - `lib/` に置くもの: `rust-workspace-source.nix` と、新しい `rust-workspace-crate.nix`。どちらも Nix の関数で、module はこれを import する。
+    - checks: home-manager の `dotfiles.checks` に集め、flake.nix はこの option だけを読む。
+  - **要確認（plan の前に確かめること）**
+    - `programs.neovim.finalPackage` を `-u NORC` で起動したとき、プラグインが packpath に載るか。
+    - zellij-tile を含むプラグインのテストを、Nix のサンドボックスの中でネイティブ向けにビルドできるか。
