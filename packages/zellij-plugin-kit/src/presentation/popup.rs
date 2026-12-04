@@ -1,5 +1,5 @@
 use anodized::spec;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
 use super::palette::SELECTED;
 use super::text::{paint, strip_ansi, Seg, Style};
@@ -62,17 +62,10 @@ impl PopupState {
             Stage::Input(text) => text.as_str(),
             _ => "",
         };
-        let mut width = 0;
-        let kept: Vec<char> = format!("{text}▏")
-            .chars()
-            .rev()
-            .take_while(|c| {
-                width += c.width().unwrap_or(0);
-                width < inner
-            })
-            .collect();
-        let typed: String = kept.into_iter().rev().collect();
-        paint(&[Seg::new(format!(" {typed}"), Style::Bold)], inner, None)
+        // 残す末尾の幅は、文字列全体で測る（文字ごとの幅の合計では VS16 を含む絵文字の幅が足りず、はみ出た分が `…` になってカーソルが消える）
+        let full = format!("{text}▏");
+        let start = full.char_indices().map(|(at, _)| at).find(|at| full[*at..].width() < inner).unwrap_or(full.len());
+        paint(&[Seg::new(format!(" {}", &full[start..]), Style::Bold)], inner, None)
     }
 
     /// ボタンは `button_ranges` の桁に置く（クリックの当たり判定と同じ）。
@@ -126,6 +119,19 @@ mod tests {
             popup.key(Key::Char(c));
         }
         assert!(screen(&popup).contains("xxEND▏"));
+    }
+
+    #[test]
+    fn typing_emoji_with_a_variation_selector_still_keeps_the_cursor_in_view() {
+        let mut popup = dialog();
+        // `❤` と VS16 で 2 桁の絵文字になる（文字ごとの幅では 1 + 0 桁）
+        for _ in 0..40 {
+            popup.key(Key::Char('\u{2764}'));
+            popup.key(Key::Char('\u{fe0f}'));
+        }
+        let shown = screen(&popup);
+        let input = shown.lines().nth(3).expect("the input line");
+        assert!(input.ends_with("\u{fe0f}▏│"), "the end of the text and the cursor are drawn, not an ellipsis: {input:?}");
     }
 
     #[test]
