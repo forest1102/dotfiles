@@ -54,11 +54,11 @@ fn ignored_files_are_counted_not_listed_because_remove_deletes_them_too() {
 
     let out = world.run(&["status-check", "--path", p(&wt)]).json();
 
-    assert_eq!(out, json!({"dirty": false, "files": ["2 ignored files"], "branch_merged": true}));
+    assert_eq!(out, json!({"dirty": false, "files": [], "ignored": 2, "branch_merged": true}));
 }
 
 #[test]
-fn ignored_files_come_after_the_changed_files() {
+fn ignored_files_are_counted_apart_from_the_changed_files() {
     let world = World::new();
     let repo = world.repo("repo");
     repo.ignore("target/");
@@ -68,7 +68,14 @@ fn ignored_files_come_after_the_changed_files() {
 
     let out = world.run(&["status-check", "--path", p(&wt)]).json();
 
-    assert_eq!(out, json!({"dirty": true, "files": ["new.txt", "1 ignored files"], "branch_merged": true}));
+    assert_eq!(out, json!({"dirty": true, "files": ["new.txt"], "ignored": 1, "branch_merged": true}));
+}
+
+#[test]
+fn a_status_check_without_the_ignored_count_is_read_as_none_ignored() {
+    let check: agentctl_types::StatusCheck = serde_json::from_str(r#"{"dirty": true, "files": ["a.rs"], "branch_merged": false}"#).unwrap();
+
+    assert_eq!((check.files, check.ignored), (vec!["a.rs".to_string()], 0));
 }
 
 #[test]
