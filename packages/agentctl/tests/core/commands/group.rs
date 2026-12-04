@@ -257,3 +257,27 @@ fn remove_reports_an_io_error_when_zellij_cannot_delete_the_group() {
     assert_eq!(world.run(&["group", "remove", "work"]).kind(), Kind::Io);
     assert_eq!(world.zellij.group_names(), ["work"]);
 }
+
+#[test]
+fn remove_with_force_deletes_the_group_even_when_the_config_cannot_be_read() {
+    let world = World::new();
+    let repo = world.repo("repo");
+    world.config("[detect\ncommands = ");
+    world.zellij.session("work").claude(0, &repo.path, IDLE_SCREEN);
+
+    let run = world.run(&["group", "remove", "work", "--force"]);
+
+    // 読めない設定の代わりに既定の名前（claude）で数える
+    assert_eq!(run.json(), json!({"removed": "work", "agents": 1}));
+    assert!(world.zellij.group_names().is_empty());
+}
+
+#[test]
+fn remove_without_force_stops_at_a_config_that_cannot_be_read() {
+    let world = World::new();
+    world.config("[detect\ncommands = ");
+    world.zellij.session("work");
+
+    assert_eq!(world.run(&["group", "remove", "work"]).kind(), Kind::Invalid);
+    assert_eq!(world.zellij.group_names(), ["work"]);
+}
