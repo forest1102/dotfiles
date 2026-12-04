@@ -1,4 +1,4 @@
-//! agentctl とサイドバーが共有する型。serde のみに依存し、wasm32-wasip1 でもビルドできる。
+//! agentctl とサイドバーが共有する型と規則。serde のみに依存し、wasm32-wasip1 でもビルドできる。
 
 use std::path::PathBuf;
 
@@ -69,6 +69,8 @@ pub struct Project {
 
 mod call;
 pub use call::{Call, Split};
+
+pub mod worktree;
 
 #[cfg(feature = "contract")]
 pub mod contract;

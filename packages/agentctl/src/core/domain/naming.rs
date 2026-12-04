@@ -9,7 +9,8 @@ const MAX_BRANCH_LEN: usize = 80;
     ensures: |ref out| out.is_some() == path.file_name().is_some() && out.as_deref().is_none_or(|name| !name.contains('/')),
 )]
 pub fn leaf_name(path: &Path) -> Option<String> {
-    path.file_name().map(|name| name.to_string_lossy().into_owned())
+    // worktree の置き場所の `{repoName}` と同じ名前にするため、規則と同じ関数を使う
+    agentctl_types::worktree::leaf_name(path)
 }
 
 /// コマンドライン（argv を空白でつないだ文字列）の先頭の語の basename。空なら空。
