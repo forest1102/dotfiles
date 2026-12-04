@@ -362,3 +362,23 @@ fn the_resurrect_command_of_a_pane_is_cleared_with_the_pane_id_in_the_session() 
     assert_eq!(args[..5], ["--session=main", "action", "set-resurrect-command", "--pane-id", "terminal_3"]);
     assert_eq!(args[5..], ["--clear", "action", "set-resurrect-command", "--pane-id", "terminal_4", "--clear"]);
 }
+
+/// 名前に `EXITED` を含む動いているグループを、終わったものと取り違えて、動いているエージェントの確認を飛ばさない。
+#[test]
+fn a_running_group_whose_name_contains_exited_is_not_removed_without_checking_its_agents() {
+    let world = RealWorld::new();
+    let deleted = world.root.join("deleted");
+    // 一覧には動いているセッションとして出し、ペインの一覧は読めない（確かめられない）ものにする
+    let body = format!(
+        "case \"$1\" in list-sessions) echo 'work-EXITED [Created 1m ago]';; --session=*) echo 'cannot list' >&2; exit 1;; delete-session) touch '{}';; esac",
+        deleted.display()
+    );
+    let fake = world.script("fake-zellij", &body);
+
+    let output = world.binary(&["group", "remove", "work-EXITED", "--json"]).env("AGENTCTL_ZELLIJ_BIN", &fake).output().unwrap();
+
+    assert_eq!(output.status.code(), Some(1), "{}", String::from_utf8_lossy(&output.stdout));
+    let error: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(error["error"]["kind"], "refused", "{error}");
+    assert!(!deleted.exists(), "the group was not deleted");
+}
