@@ -9,7 +9,7 @@ use agentctl_agents::core::roles::REFRESH_SECS;
 use agentctl_agents::core::{Ev, Fx, Incoming, Outgoing};
 use agentctl_types::{AgentState, Call, Observation, Project, Split};
 use zellij_plugin_kit::core::badges::Badges;
-use zellij_plugin_kit::core::event::{Event, Key, SidebarCmd};
+use zellij_plugin_kit::core::event::{Event, Key, Mouse, SidebarCmd};
 use zellij_plugin_kit::core::popup::MenuResult;
 use zellij_plugin_kit::core::role::Role;
 use zellij_plugin_kit::presentation::palette;
@@ -513,6 +513,36 @@ fn enter_in_the_picker_opens_one_workspace_until_agentctl_answers_whether_it_suc
         view.handle(press('N'));
         projects_arrive(&mut view);
         assert_eq!(view.handle(key(Key::Enter)), [opening("/p/x")], "the answer lets the next one run");
+    }
+}
+
+#[test]
+fn the_mouse_over_the_picker_does_not_move_the_selection_of_the_list_behind_it() {
+    // (操作、ピッカーを開く前に選ぶ行)。どれも、ピッカーが無ければ選択を動かす向き
+    let cases = |line| {
+        [
+            (Event::Mouse(Mouse::ScrollDown), "wt/7"),
+            (Event::Mouse(Mouse::ScrollUp), "wt/8"),
+            (left_click(line, 1000), "wt/7"),
+            (right_click(line), "wt/7"),
+        ]
+    };
+    let mut probe = running();
+    show(&mut probe, &[agent("main", 2, 7, AgentState::Working), agent("main", 2, 8, AgentState::Idle)]);
+    let line = screen(&mut probe, 20, 40).line_of("wt/8");
+    for (event, chosen) in cases(line) {
+        let mut view = running();
+        show(&mut view, &[agent("main", 2, 7, AgentState::Working), agent("main", 2, 8, AgentState::Idle)]);
+        view.handle(press('j'));
+        if chosen == "wt/8" {
+            view.handle(press('j'));
+        }
+        view.handle(press('N'));
+        projects_arrive(&mut view);
+        assert!(view.handle(event.clone()).is_empty(), "{event:?}");
+        view.handle(key(Key::Esc));
+        let selected = screen(&mut view, 20, 40).selected_line().map(str::to_string);
+        assert!(selected.as_deref().is_some_and(|l| l.contains(chosen)), "{event:?} moved the list behind the picker to {selected:?}");
     }
 }
 
