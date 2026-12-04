@@ -70,7 +70,7 @@ pub fn run(ctx: &Ctx, args: &Input) -> Result<Output> {
         if !in_use {
             ctx.files.remove_file(&socket);
         }
-        let name = path.file_name().map_or_else(|| branch.clone(), |name| name.to_string_lossy().into_owned());
+        let name = naming::leaf_name(&path).unwrap_or_else(|| branch.clone());
         let tab_id = open_tab(ctx, &name, &path, Some(&socket), args.focus || config.launch.focus)?;
         Ok((socket, tab_id))
     })();

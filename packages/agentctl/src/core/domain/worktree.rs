@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use anodized::spec;
 
 use super::config::expand_home;
+use super::naming::leaf_name;
 
 /// worktree を置く場所。`template` の `{repo}` `{repoName}` `{branch}` `{name}` と先頭の `~` を展開し、
 /// 相対パスはメインのルートからの相対にする。`branch` は有効なブランチ名（`..` を含まない）であること。
@@ -20,7 +21,7 @@ use super::config::expand_home;
     ],
 )]
 pub fn path(template: &str, main_root: &Path, branch: &str, home: &Path) -> PathBuf {
-    let repo_name = main_root.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    let repo_name = leaf_name(main_root).unwrap_or_default();
     let expanded = template
         .replace("{repo}", &main_root.to_string_lossy())
         .replace("{repoName}", &repo_name)

@@ -7,6 +7,7 @@ use anodized::spec;
 use regex::Regex;
 use serde::Deserialize;
 
+use super::naming::program_name;
 use super::pane::PaneInfo;
 
 const DEFAULT_MANIFEST: &str = include_str!("detect.toml");
@@ -24,8 +25,7 @@ pub fn may_be_claude(pane: &PaneInfo, names: &[String]) -> bool {
 /// `pane_command`（前面のプロセスの argv を空白でつないだ文字列）の先頭の語の basename が、
 /// `names` のどれかなら Claude のペイン。引数は見ない（`vim claude.txt` を誤認しない）。
 fn is_claude_pane(pane_command: &str, names: &[String]) -> bool {
-    let program = pane_command.split_whitespace().next().unwrap_or("");
-    let name = program.rsplit('/').next().unwrap_or("");
+    let name = program_name(pane_command);
     names.iter().any(|candidate| candidate == name)
 }
 
