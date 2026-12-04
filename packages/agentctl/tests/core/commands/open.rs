@@ -136,6 +136,21 @@ fn it_focuses_the_pane_whose_neovim_listens_on_the_socket() {
 }
 
 #[test]
+fn it_focuses_the_pane_whose_neovim_listens_on_a_socket_under_a_directory_with_a_space() {
+    let mut world = World::new();
+    world.socket_dir = std::path::PathBuf::from("/Users/a b/.cache/agentctl/sockets");
+    let repo = world.repo("repo");
+    let socket = nvim_socket(&world.socket_dir, &repo.path).unwrap();
+    world.write(&socket, "");
+    let listening = world.zellij.session("a").nvim(0, &repo.path, &socket);
+
+    let run = open(&world, &format!("{}/README.md", repo.path.display()), &world.root);
+
+    assert_eq!(run.json()["focused"], true);
+    assert_eq!(world.zellij.focused(), Some(("a".to_string(), listening)));
+}
+
+#[test]
 fn it_still_opens_the_file_when_no_pane_listens_on_the_socket() {
     let world = World::new();
     let repo = world.repo("repo");

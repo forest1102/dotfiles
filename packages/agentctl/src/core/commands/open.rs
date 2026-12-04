@@ -5,7 +5,7 @@ use serde_json::json;
 use super::list::{live_sessions, panes_of};
 use super::{Ctx, Output};
 use crate::core::domain::config::expand_home;
-use crate::core::domain::nvim::{listen_socket, nvim_socket};
+use crate::core::domain::nvim::{listens_on, nvim_socket};
 use crate::core::error::{Error, Result};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -78,7 +78,7 @@ pub fn run(ctx: &Ctx, args: &Input) -> Result<Output> {
     let socket_arg = socket.to_string_lossy();
     let sessions = live_sessions(ctx).unwrap_or_default();
     let pane = panes_of(ctx, &sessions).into_iter().find(|(_, pane)| {
-        !pane.is_plugin && !pane.exited && pane.pane_command.as_deref().and_then(listen_socket) == Some(socket_arg.as_ref())
+        !pane.is_plugin && !pane.exited && pane.pane_command.as_deref().is_some_and(|command| listens_on(command, &socket_arg))
     });
     let focused = pane.is_some_and(|(session, pane)| ctx.zellij.focus_pane(&session, pane.id).is_ok());
     Output::of(&json!({ "worktree": worktree, "socket": socket, "path": file, "focused": focused }))

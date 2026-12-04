@@ -39,21 +39,29 @@ pub fn nvim_socket(dir: &Path, worktree: &Path) -> Result<PathBuf, String> {
     }
 }
 
-/// Neovim が待ち受けているソケット（起動時の `--listen <path>`）。`pane_command` は argv を空白でつないだもの。
+/// Neovim が `socket` で待ち受けているか（起動時の `--listen <path>` か `--listen=<path>`）。`pane_command` は argv を空白でつないだもの。
+/// つないだ文字列からはパスの切れ目が分からないので、ソケットを取り出さずに、求めたいソケットが引数の切れ目に収まっているかを見る。
+/// こうすると、置き場（`$HOME/.cache` など）に空白があっても見つけられる。
 #[spec(
-    ensures: |ref out| match out {
-        // 見つけたソケットは、その Neovim の引数にある
-        Some(socket) => pane_command.split_whitespace().next().is_some_and(|program| program.rsplit('/').next() == Some("nvim")) && pane_command.contains(*socket),
-        None => true,
-    },
+    ensures: |out| !out || (
+        // 見つけたなら、その Neovim の引数にソケットがある
+        pane_command.split_whitespace().next().is_some_and(|program| program.rsplit('/').next() == Some("nvim")) && pane_command.contains(socket)
+    ),
 )]
-pub fn listen_socket(pane_command: &str) -> Option<&str> {
-    let mut words = pane_command.split_whitespace();
-    let program = words.next()?;
-    if program.rsplit('/').next() != Some("nvim") {
-        return None;
+pub fn listens_on(pane_command: &str, socket: &str) -> bool {
+    let command = pane_command.trim_start();
+    let Some((program, args)) = command.split_once(char::is_whitespace) else {
+        return false;
+    };
+    if socket.is_empty() || program.rsplit('/').next() != Some("nvim") {
+        return false;
     }
-    words.clone().find_map(|word| word.strip_prefix("--listen=")).or_else(|| words.skip_while(|word| *word != "--listen").nth(1))
+    let args = format!(" {args}");
+    [" --listen ", " --listen="].iter().any(|flag| {
+        args.match_indices(flag).any(|(at, _)| {
+            args[at + flag.len()..].strip_prefix(socket).is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+        })
+    })
 }
 
 #[cfg(test)]
@@ -84,12 +92,29 @@ mod tests {
 
     #[test]
     fn the_socket_a_neovim_listens_on_is_found_wherever_the_flag_sits() {
-        assert_eq!(listen_socket("nvim --listen /s/a.sock ."), Some("/s/a.sock"));
-        assert_eq!(listen_socket("/nix/bin/nvim --listen=/s/a.sock ."), Some("/s/a.sock"));
-        assert_eq!(listen_socket("/nix/bin/nvim -u NONE --listen /s/a.sock a.rs b.rs"), Some("/s/a.sock"));
-        assert_eq!(listen_socket("vim --listen /s/a.sock"), None, "only nvim");
-        assert_eq!(listen_socket("nvim a.rs"), None);
-        assert_eq!(listen_socket(""), None);
+        assert!(listens_on("nvim --listen /s/a.sock .", "/s/a.sock"));
+        assert!(listens_on("/nix/bin/nvim --listen=/s/a.sock .", "/s/a.sock"));
+        assert!(listens_on("/nix/bin/nvim -u NONE --listen /s/a.sock a.rs b.rs", "/s/a.sock"));
+        assert!(listens_on("nvim --listen /s/a.sock", "/s/a.sock"));
+        assert!(!listens_on("vim --listen /s/a.sock", "/s/a.sock"), "only nvim");
+        assert!(!listens_on("nvim a.rs", "/s/a.sock"));
+        assert!(!listens_on("", "/s/a.sock"));
+    }
+
+    #[test]
+    fn a_socket_under_a_directory_with_a_space_is_found() {
+        let socket = "/Users/a b/.cache/agentctl/sockets/nvim-0.sock";
+
+        assert!(listens_on(&format!("nvim --listen {socket} ."), socket));
+        assert!(listens_on(&format!("/nix/bin/nvim --listen={socket}"), socket));
+    }
+
+    #[test]
+    fn only_the_whole_socket_path_matches() {
+        assert!(!listens_on("nvim --listen /s/a.sock.old .", "/s/a.sock"), "a longer path is another socket");
+        assert!(!listens_on("nvim --listen /s/a.sock .", "/s/a"), "a prefix of the path is another socket");
+        assert!(!listens_on("nvim a.rs /s/a.sock", "/s/a.sock"), "a file argument is not a listen address");
+        assert!(!listens_on("nvim --listen /s/a.sock .", ""));
     }
 
     #[test]
