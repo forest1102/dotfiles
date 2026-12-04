@@ -5,10 +5,12 @@ name: "codebase-cleanup-audit"
 summary: >
   監査の各 ID について、既存の crate と Nix の構成に沿った実装方法を決めた。新しい crate の依存は agentctl-types の任意の clap feature だけで、
   ほかは既存の関数（run_with_timeout、Pushed、PopupState、workspaceCrate）を使い回す。
-  調べた結果、要件が前提にしている事実が 2 か所で誤っていた。1 つ目は FR-7 で、`git worktree list --porcelain` の最初の項目は、
+  調べた結果、要件の 4 か所を読み替える。1 つ目は FR-7 で、`git worktree list --porcelain` の最初の項目は、
   submodule と `--separate-git-dir` のどちらでも worktree のルートを返さない（git 2.56.1 で再現）。そのため求め方を変え、
   求められない場合はエラーにする。2 つ目は FR-28 と Product Questions 13 で、C10 は重複ではない。dd96b5a が意図して両方を有効にしているので、
-  監査の誤りとして記録し、設定は変えない。
+  監査の誤りとして記録し、設定は変えない。3 つ目は FR-23 で、Lua の `main_root == root` だけでは submodule のメインを見分けられないので、
+  git-dir と common-dir の比較を足す。4 つ目は FR-3 で、「N ignored files」は切り捨てた件数ではなく .gitignore されたファイルの件数なので、
+  項目は `ignored` にし、popup の表示を直す WS-B の変更と順序を付ける。
   ほかに、Zellij のホストと popup は kit の汎用の `Host<D>` と `PopupRole<Q>` に寄せ、Nix の checks は `dotfiles.checks` という 1 つの option に集めて、
   Rust の workspace のテストと headless Neovim の Lua のテストをそこで走らせる。
 
@@ -71,7 +73,7 @@ decisions:
       v1 のままにするのは、今と同じく untracked のディレクトリを `dd/` の 1 件にまとめるためで、件数（MAX_FILES の切り捨て）が変わらない。
       `nvw::git_output` は lossy に UTF-8 にして末尾の改行だけを削るので、NUL で区切った中身はそのまま残る。
       parser は `fn parse_porcelain_z(text: &str) -> Vec<String>` として domain に置き、`#[spec]` と proptest で
-      「出力の件数は R と C 以外のレコードの数と同じ」「どのパスも NUL を含まない」を確かめる。本物の git でのテストは `tests/infrastructure/git.rs` に足す（FR-2）。
+      「出力の件数はレコードの数と同じ（R と C のレコードも、新しいパスの 1 件だけを数え、後ろの古いパスの項目は数えない）」「どのパスも NUL を含まない」を確かめる。本物の git でのテストは `tests/infrastructure/git.rs` に足す（FR-2）。
 
   - title: "A6: zellij と nvim の呼び出しの時間切れ"
     chosen: "すべての呼び出しを既存の `process::run_with_timeout` に通す。上限は `RealZellij` と `RealEditor` の値として持ち、`new(bin)` が既定の 5 秒を入れる"
@@ -117,6 +119,10 @@ decisions:
       ensures の中身が 2 つの関数で少し違う（agentctl は置き換え残りが無いこと、workspaces は `.` と `..` の扱い）ので、それぞれの契約をそのまま残す方が既存のテストの期待値を変えずに済む。
       既定値は呼ぶ側に残す（Product Questions 2）。なお、home-manager の設定（agent-launcher.nix の `worktree.path`）は既に `~/.worktrees/{repoName}/{name}` を書いているので、
       このマシンでは 2 つの既定値が食い違っても実際の置き場所は同じになっている。agentctl-types は依存が増えないので、wasm32-wasip1 でのビルドは今と同じく通る（NFR-5）。
+      依存の追加: zellij-workspaces の Cargo.toml には今 agentctl-types が無いので、FR-22 で `agentctl-types = { path = "../agentctl-types" }` を足し、
+      ルートの Cargo.lock の zellij-workspaces の dependencies にも 1 行増える。これは workspace の中の crate への依存で、agentctl-agents が既に同じ依存を持ち、
+      wasm でもビルドできるので、NFR-6（外部の crate を足さない）の趣旨には反しない。Cargo.lock を変えるのは WS-A だけという決まりがあるが、
+      Agent Assignment の「WS-A のマージ後に行う」に当たるので、WS-A のマージ後に WS-B の PR で Cargo.toml と Cargo.lock を一緒に変える。
 
   - title: "A13 と X2: Call::Launch の消し方"
     chosen: "`Call::Launch` の variant と `argv` の枝、contract の Strategy とそのテストを消す。CLI の `launch` は clap の引数から `launch::Args` を直接作るので、そちらは変えない"
@@ -140,14 +146,22 @@ decisions:
       wasm のプラグインは Nix で `-p zellij-workspaces` か `-p agentctl-agents` だけを wasm32-wasip1 向けにビルドするので、agentctl が無いそのグラフには clap は入らない。
       clap は workspace で既に使っている 4.5.50 なので、Cargo.lock の新しい項目は増えない。
 
-  - title: "A3: 切り捨てたファイルの件数の表し方"
-    chosen: "`StatusCheck` に `#[serde(default)] pub omitted: usize` を足し、`files` にはパスだけを入れる。人が読む表示は `omitted > 0` のときに今と同じ「N ignored files」の行を出す"
+  - title: "A3: status_check の .gitignore されたファイルの件数の表し方（FR-3 の読み替え）"
+    chosen: "`StatusCheck` に `#[serde(default)] pub ignored: usize` を足し、`files` には変更されたパスだけを入れる。agents の popup（`removal_choices`）は、`ignored > 0` のとき今と同じ「N ignored files」の行を `ignored` から作る。型の変更は WS-A、popup の変更は WS-B が行い、WS-A のマージ後に WS-B で取り込む"
     rejected:
       - "`files` の最後の文字列のまま残す — `dirty=false` なのに `files` が空でない状態が残る（Product Questions 5）"
+      - "FR-3 のとおり「10 件を超えて省いた件数」を `omitted` に入れる — コードを読むと「N」は `ignored_count`（.gitignore されたファイルの数）で、切り捨てた件数ではない。名前と中身が食い違う"
       - "`files` を `Vec<FileEntry>` のような列挙型にする — JSON の形が大きく変わり、popup の `removal_choices` も書き直しになる"
     rationale: >
-      `StatusCheck` は `#[serde(default)]` 付きなので、項目を足しても古い JSON はそのまま読める。プラグインの popup（`removal_choices`）は
-      `files` を表示に使うので、件数の行を popup 側で足すかどうかは、表示が変わらないように既存のテストで確かめる。
+      `status_check.rs:15-26` は、変更されたファイルを 10 件に切ったあと、`ctx.git.ignored_count()`（`git ls-files --others --ignored --exclude-standard` の行数）が
+      1 以上なら `"{ignored} ignored files"` を `files` に足している。コメントのとおり、remove が .gitignore されたファイルも worktree ごと消すことを伝えるための件数で、
+      切り捨てた件数ではない。そのため項目の名前は `ignored` にする。
+      この文字列を人が読む場所は CLI ではなく、agents の popup の `removal_choices`（menu.rs:81-98）だけで、`dirty` のときに `files` を最大 5 行並べている。
+      今は `dirty: {} file(s)` の件数にこの行も数えられ、10 件で切ったあとの数を出しているので、件数の表示もずれている。
+      popup では `files` のあとに `ignored` の行を足し、件数は `files` の数（パスだけ）にする。これはバグの修正として回帰テストを付ける（FR-31）。
+      WS-A の型の変更だけが先にマージされると、WS-B のマージまでのあいだは popup から ignored の行が消える。ただし本番に入るのは darwin-rebuild のときだけで、
+      3 つの PR はすべてマージしてから反映できるので、利用者が見る影響はない。系統をまたぐ項目として X5 に足す。
+      `StatusCheck` は `#[serde(default)]` 付きなので、項目を足しても古い JSON はそのまま読める。
       A11（MAX_FILES の二重定義）も、切り捨てを status_check と remove で 1 つの関数にすると同時に片づく。
 
   - title: "B1: agentctl-agents の view の再描画の判定"
@@ -226,6 +240,9 @@ decisions:
       nvim-git-changes と nvw のテストは本物の git を使うので、`nativeCheckInputs = [ pkgs.git ]` は今のまま要る。
       要確認: zellij-tile を含む 2 つのプラグインのテストを、Nix のサンドボックスの中でネイティブ（aarch64-darwin）向けにビルドできるかは、まだ確かめていない。
       `cargo test --workspace` は手元で通っているので、通らないとすればサンドボックスの中のビルドスクリプトの問題になる。最初の WS-C のコミットで `nix flake check --impure` を走らせて確かめる。
+      要確認: `--cfg anodized_panic` で kit と 2 つのプラグイン、nvw、nvim-git-changes のテストを走らせたことはまだ無い。今は #[spec] の ensures が検査されていないので、
+      既存のテストが契約の違反で panic する可能性がある。X3 に入る前に、手元で `RUSTFLAGS="--cfg anodized_panic" cargo test --workspace` を走らせ、
+      違反が出たら契約の誤りかコードのバグかを確かめて、バグなら FR-30 の L の項目と同じく記録する。
 
   - title: "C7 と C8: nvw と nvim-git-changes のビルドの書き方"
     chosen: "`workspaceCrate` を `lib/rust-workspace-crate.nix` に移し、agent-launcher.nix と neovim.nix の両方から使う。nvw と nvim-git-changes はどちらも `workspaceCrate \"<name>\" // { doCheck = false; ... }` でビルドし、`packages/nvw/Cargo.lock` と nvw の `[lints.clippy]` の写しを消して `[lints] workspace = true` にする"
@@ -277,14 +294,15 @@ decisions:
       Nix の修正のバージョンと nix-darwin のアサーションは、このコミットメッセージによる。nix-darwin のソースはこの調査では読めていない。
       両方の設定は意図して残されているので、重複ではない。持ち主に確認を求めたところ、期限までに答えが無く、推奨の「誤りとして記録し両方残す」で進める（Open Questions の 1）。
 
-  - title: "C1 と NFR-8: Neovim の <leader>wd がメインの worktree を消さないことの確かめ方"
+  - title: "C1 と NFR-8: Neovim の <leader>wd がメインの worktree を消さないことの確かめ方（FR-23 の読み替え）"
     chosen: "`/.worktree/` の検査を外し、メインかどうかは `git rev-parse --absolute-git-dir` と `--git-common-dir` が同じかどうかで判定する。今の `main_root == root` の検査も残す。最後の砦として、git の `worktree remove` 自体がメインの working tree を断ることに頼る"
     rejected:
       - "FR-23 のとおり `main_root == root` だけで判定する — Lua の `get_main_worktree_root` も git-common-dir の親を使うので、submodule のメインの worktree では `main_root` が `.git/modules` になり、`main_root ~= root` で通ってしまう"
       - "`~/.worktrees/` も許すようにパスの規則を足す — 置き場所の設定（worktree.path）を変えると同じバグが起きる"
     rationale: >
-      手元で確かめたところ、git 2.56.1 の `git worktree remove <メインのパス>` は、ふつうのリポジトリでは「is a main working tree」、--separate-git-dir では「is not a working tree」で断る。
-      そのため Lua の判定を誤っても、メインの worktree の中身が消えることは無い。ただし判定を誤ると、削除の確認を出したあとに `tcd` で `.git/modules` に移ってから失敗するので、
+      手元で確かめたところ、git 2.56.1 の `git worktree remove <メインのパス>` は、ふつうのリポジトリでは「is a main working tree」、
+      --separate-git-dir と submodule のメインでは「is not a working tree」で断った（linked worktree の中からとメインの中からの両方で試した）。
+      `--force`（2 回付けたものも含む）でも同じく断った。試したこの 3 つの形と git 2.56.1 では、Lua の判定を誤ってもメインの worktree の中身は消えない。ほかの git の版では確かめていない。ただし判定を誤ると、削除の確認を出したあとに `tcd` で `.git/modules` に移ってから失敗するので、
       git-dir と common-dir を比べる判定を先に置く。これは A7 の判定（メインの中なら git-dir と common-dir が同じ）と同じ考え方で、Lua と Rust で判定の規則がそろう。
       回帰テストは `modules/home/neovim/tests/worktree.lua` に、`~/.worktrees/...` の形の linked worktree を消せることと、メインの worktree では断ることを足す（FR-23、FR-31）。
 
@@ -348,7 +366,7 @@ content: |
 
   ## 要件から外れる点（先に読むこと）
 
-  調べた結果、要件の 2 か所が誤った前提に立っていた。plan の段階では、次の読み替えを前提にする。
+  調べた結果、要件の 4 か所が誤った前提に立っていた。plan の段階では、次の読み替えを前提にする。
 
   - **FR-7（A7）**: 要件は「メインのルートを `git worktree list --porcelain` の最初の項目から求める」としている。
     - git 2.56.1 で試すと、この項目は --separate-git-dir では gitdir（`store.git`）、submodule では `.git/modules/s` を返した。直したい 2 つの場合のどちらでも誤る。
@@ -358,8 +376,19 @@ content: |
     - dd96b5a は、不具合が Nix 2.31.3 / 2.32.5 / 2.33 以降で直っていること（この構成は 2.34.9）を理由に、意図して両方を有効にしている。
     - そのため C10 は重複ではない。監査の誤りとして記録し、設定は変えない（決定の 19、Open Questions の 1）。
     - 持ち主に確認を求めたが、期限までに答えが無かったため、推奨の答えで進める。
+  - **FR-23（C1）**: 要件は「メインかどうかは `main_root == root` の検査だけで判定する」としている。
+    - Lua の `get_main_worktree_root` も git-common-dir の親を使うので、submodule のメインの worktree では `main_root` が `.git/modules` になり、この検査を通ってしまう。
+    - git-dir と common-dir が同じかどうかの判定を足し、`main_root == root` の検査も残す（決定の 20）。
+  - **FR-3（A3）**: 要件は「10 件を超えて省いた件数を別の項目に入れる」としている。
+    - コードでは「N ignored files」の N は `ignored_count`（.gitignore されたファイルの数）で、切り捨てた件数ではない。
+    - 項目は `ignored` にする。この行を表示するのは CLI ではなく agents の popup なので、popup の変更（WS-B）が要る。系統をまたぐ項目 X5 にする（決定の 8）。
 
-  そのほかの 12 の Product Questions の答えは、そのまま前提にする。
+  そのほかの 13 の Product Questions の答えは、そのまま前提にする。
+
+  ## 系統をまたぐ項目の追加
+
+  - **X5（A3）**: WS-A が `StatusCheck.ignored` を足して `files` からこの行を外し、WS-A のマージ後に WS-B が `removal_choices` で `ignored` の行を出す。
+  - **X1 の依存の追加**: zellij-workspaces に `agentctl-types` への path の依存を足すと、ルートの Cargo.lock が 1 行変わる。Agent Assignment の「WS-A のマージ後に行う」に当たるので、WS-B の PR で Cargo.toml と一緒に変える。
 
   ## Technology Decisions
 
@@ -434,6 +463,7 @@ content: |
   **Rationale:**
   - 2 つの実装は `~` の展開の書き方以外は同じ。
   - home-manager の設定で、このマシンでは既に両方とも `~/.worktrees/{repoName}/{name}` になっている。
+  - zellij-workspaces には `agentctl-types` への依存が無いので、足すとルートの Cargo.lock が変わる。WS-A のマージ後に WS-B の PR で変える。
 
   ### 6. A13 と X2: Call::Launch
 
@@ -456,13 +486,18 @@ content: |
   - ValueEnum は `right` と `down` を出すので、引数と `--help` は変わらない。
   - wasm は `-p <plugin>` だけでビルドするので、resolver 2 の feature の統合で clap が入ることはない。
 
-  ### 8. A3: 切り捨てたファイルの件数
+  ### 8. A3: .gitignore されたファイルの件数
 
-  **Chosen:** `StatusCheck` に `#[serde(default)] omitted: usize` を足す。人が読む表示は今と同じ行を出す。
+  **Chosen:** `StatusCheck` に `#[serde(default)] ignored: usize` を足し、`files` にはパスだけを入れる。agents の popup は `ignored` から今と同じ「N ignored files」の行を作る（WS-B、X5）。
 
   **Rejected:**
   - 今の文字列のまま残す — データの形のバグが残る。
+  - FR-3 のとおり `omitted`（切り捨てた件数）にする — N は切り捨てた件数ではなく、.gitignore されたファイルの数。
   - `files` を列挙型にする — JSON の形が大きく変わる。
+
+  **Rationale:**
+  - `status_check.rs:21-24` の N は `ignored_count`（`git ls-files --others --ignored --exclude-standard` の行数）。
+  - この行を表示するのは agents の popup（`removal_choices`）だけ。今は `dirty: N file(s)` の件数にもこの行が数えられているので、件数はパスだけで数えるように直し、回帰テストを付ける。
 
   ### 9. B1: agents の view の再描画
 
@@ -488,7 +523,7 @@ content: |
   | 知らない mode | Inert で権限も購読も求めない | なし | `fn inert(mode) -> bool`（既定は false） |
   | load での初期化 | なし | SavedFolds を dispatch | `fn on_load(mode) -> Vec<Event>`（既定は空） |
   | translate の json_error | `Some(json_error)` | `None` | 関連定数 `JSON_ERROR` |
-  | 自前の翻訳 | HighlightClicked、SessionUpdate、`new_pane` の pipe | 4 つの pipe と CwdChanged など | `translate_own`、`translate_pipe_own` |
+  | 自前の翻訳 | HighlightClicked、SessionUpdate、`new_pane` の pipe | 5 つの pipe（badges、repos、cwd、folds、sessions）と CwdChanged など | `translate_own`、`translate_pipe_own` |
   | Outgoing の実行 | 自由関数 | `&mut self` のメソッド（self は読まない） | 関連関数 `run(out) -> Vec<Event>` |
 
   `PERMISSIONS`、`dispatch`、`render`、`popup_denied` の確認、`Pane` trait は kit に 1 つだけ置く。
@@ -531,7 +566,9 @@ content: |
   - crate ごとに派生物を分ける — 速くならない。
   - `-p` を並べる — crate を足したときに漏れる。
 
-  **要確認:** zellij-tile を含むプラグインのテストを、Nix のサンドボックスの中でネイティブ向けにビルドできるか。
+  **要確認:**
+  - zellij-tile を含むプラグインのテストを、Nix のサンドボックスの中でネイティブ向けにビルドできるか。
+  - `--cfg anodized_panic` で kit とプラグイン、nvw、nvim-git-changes のテストを走らせたことが無い。契約の違反で落ちないかを、X3 の前に手元で確かめる。
 
   ### 16. C7 と C8: nvw と nvim-git-changes のビルド
 
@@ -599,8 +636,9 @@ content: |
   ## Security Considerations
 
   - **worktree の削除（NFR-8）**
-    - git 2.56.1 の `git worktree remove` は、メインの working tree を断る。ふつうのリポジトリでは「is a main working tree」、--separate-git-dir では「is not a working tree」で止まる。
-    - agentctl、zellij-workspaces、Neovim のどれの判定が誤っても、メインの中身を git が消すことはない。
+    - git 2.56.1 の `git worktree remove` は、`--force` を付けてもメインの working tree を断った。ふつうのリポジトリでは「is a main working tree」、--separate-git-dir と submodule のメインでは「is not a working tree」で止まる。
+    - 確かめたのは、この 3 つの形と git 2.56.1 の `git worktree remove` だけ。agentctl（`remove.rs` の `toplevel == main_root` の検査）と zellij-workspaces の削除の手順はこの調査では追っていないので、それぞれの回帰テストでメインを断ることを確かめる。
+    - agentctl の `toplevel == main_root` の検査は、A7 の誤ったルート（submodule では `.git/modules`）では効かない。A7 を直すとこの検査も正しく効くようになる。
     - ただし Neovim は、削除を確かめる前に `tcd` で移動する。判定を誤ると、利用者を `.git/modules` のような場所に移してしまう。
     - そのため、C1 の修正では git-dir と common-dir を比べる判定を先に置く（決定の 20）。
   - **メインのルートの誤り（A7）**
@@ -643,7 +681,7 @@ content: |
     - `infrastructure.rs` は今は 1 ファイルなので、`host.rs` を足すときは `infrastructure.rs` と `infrastructure/host.rs` の形にする。
   - **系統のあいだの順序**
     - WS-A: nvw の lib（A8）と agentctl-types の `worktree::place`（X1）、clap feature（A17）を入れる。ルートの Cargo.lock を変えるのは WS-A だけ。
-    - WS-B: WS-A のマージ後に `worktree::place` に乗り換える（X1）。
+    - WS-B: WS-A のマージ後に `worktree::place` に乗り換え（X1、Cargo.lock の 1 行の変更を含む）、popup で `StatusCheck.ignored` の行を出す（X5）。
     - WS-C: WS-A のマージ後に nvw の専用の lock を消し（C7）、WS-B のマージ後に checks を `--workspace` に広げる（X3）。
   - **Nix の構成**
     - `lib/` に置くもの: `rust-workspace-source.nix` と、新しい `rust-workspace-crate.nix`。どちらも Nix の関数で、module はこれを import する。
@@ -651,3 +689,4 @@ content: |
   - **要確認（plan の前に確かめること）**
     - `programs.neovim.finalPackage` を `-u NORC` で起動したとき、プラグインが packpath に載るか。
     - zellij-tile を含むプラグインのテストを、Nix のサンドボックスの中でネイティブ向けにビルドできるか。
+    - `--cfg anodized_panic` で、workspace 全体のテストが契約の違反なく通るか。
