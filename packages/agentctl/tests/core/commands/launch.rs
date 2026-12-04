@@ -236,6 +236,23 @@ fn it_keeps_a_socket_that_a_running_neovim_listens_on() {
 }
 
 #[test]
+fn it_keeps_a_socket_under_a_directory_with_a_space_that_a_running_neovim_listens_on() {
+    // ソケットの置き場は $HOME/.cache の下なので、ホームに空白があればソケットのパスにも入る
+    let mut world = World::new();
+    world.socket_dir = PathBuf::from("/Users/a b/.cache/agentctl/sockets");
+    let repo = world.repo("repo");
+    let first = world.launch(&repo, "feat");
+    first.neovim_started();
+    world.run(&["remove", "--path", p(&first.path), "--force", "--delete-branch"]).json();
+    world.zellij.session("work").nvim(0, &repo.path, &first.socket);
+
+    let again = world.launch(&repo, "feat");
+
+    assert_eq!(again.socket, first.socket);
+    assert!(world.exists(&again.socket), "the socket of the running Neovim must not be removed");
+}
+
+#[test]
 fn it_keeps_the_worktree_and_says_where_when_the_tab_cannot_open() {
     let world = World::new();
     let repo = world.repo("repo");

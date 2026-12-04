@@ -1,10 +1,10 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use serde::Serialize;
 
 use super::list::{live_sessions, panes_of};
 use super::{config, open_tab, require_zellij, Ctx, Output};
-use crate::core::domain::nvim::{listen_socket, nvim_socket};
+use crate::core::domain::nvim::{listens_on, nvim_socket};
 use crate::core::domain::{naming, worktree};
 use crate::core::error::{Error, Result};
 
@@ -65,7 +65,7 @@ pub fn run(ctx: &Ctx, args: &Input) -> Result<Output> {
         let sessions = live_sessions(ctx).unwrap_or_default();
         let in_use = panes_of(ctx, &sessions)
             .iter()
-            .any(|(_, pane)| pane.pane_command.as_deref().and_then(listen_socket).is_some_and(|listened| Path::new(listened) == socket));
+            .any(|(_, pane)| pane.pane_command.as_deref().is_some_and(|command| listens_on(command, &socket.to_string_lossy())));
         if !in_use {
             ctx.files.remove_file(&socket);
         }
