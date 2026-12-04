@@ -12,7 +12,9 @@ summary: >
   不要コード・重複実装・バグの候補を約 70 件見つけた。
   これを「agentctl 系」「Zellij プラグイン系」「Nix・Neovim・ドキュメント系」の 3 系統（ファイルの担当が重ならない）に分け、
   系統をまたぐ項目の順序と、持ち主の判断が要る項目を分けて示す。
-phase: "Analysis"
+  要件の段階では、各 ID を機能要件（FR）に割り当て、バグの修正には先に失敗する回帰テストを求め、
+  振る舞いを変えない整理と構造の変更を分けたうえで、範囲と既定値の判断を 14 の質問として既定の答え付きで示す。
+phase: "Requirements"
 sizeEstimate: "L"
 
 # Relationships
@@ -34,7 +36,182 @@ technologies:
 relatedLinks: []
 
 # Open questions (must be resolved before implementation)
-openQuestions: []
+openQuestions:
+  - question: "kit への抽出と大きいファイルの分割（B2-B4、B14-B17）を、この feature でどこまで行うか"
+    resolved: true
+    options:
+      - option: "全部をこの feature で行う"
+        description: "Host・PopupRole・サイドバーの共通部品の抽出（B2-B4）、Push の統一（B14）、kit からの workspaces 固有の項目の追い出し（B15）、1358 行の view.rs と 2178 行のテストの分割（B16、B17）をすべて行う。重複は一度に消えるが、WS-B だけで数日から 1 週間以上かかり、バグの修正と同じファイルを長く触り続けるので衝突しやすい。"
+        selected: false
+      - option: "ホストと popup だけ行う"
+        description: "ほぼ同じ形で写されている Host（B2）と popup の役割（B3）、Push の 3 variant（B14）だけを kit に寄せる。どれも機械的な移動で、既存のテストで振る舞いが変わらないことを確かめやすい。設計の判断が要るサイドバーの共通状態（B4）、kit の設計の漏れ（B15）、view.rs とテストの分割（B16、B17）は別の feature に回す。"
+        selected: true
+      - option: "構造の変更はすべて別 feature"
+        description: "B2-B4、B14-B17 をすべて別の feature に回し、この feature はバグの修正と不要コードの削除だけにする。規模は M に収まるが、依頼の「冗長なもの」のうち最も大きい重複（2 つのプラグインのホストと popup）が残る。"
+        selected: false
+    selectionRationale: "依頼は「無駄な実装や冗長なもの」を減らすことで、B2 と B3 は確度 H の重複のうち最も大きい。どちらもほぼ同じコードの移動で、既存のテスト（2 つのプラグインの popup のテストは中身まで同じ）がそのまま回帰の確認になる。一方で B4 は 2 つのプラグインの view の状態をどう分けるかという設計が要り、B16、B17 は B4 の形が決まってから切る方が手戻りが少ない。B15 も B4 と同じ境界の話なので一緒に回す。"
+    answer: "ホストと popup だけ行う"
+  - question: "worktree の置き場所の規則を共通にするとき（X1）、2 つの既定値をどうするか"
+    resolved: true
+    options:
+      - option: "規則だけ共通にし既定は残す"
+        description: "パスを組む関数を agentctl-types に置き、zellij-workspaces は `~/.worktrees/{repoName}/{name}`、agentctl は `{repo}/.claude/worktrees/{name}` をそれぞれ引数で渡す。既にある worktree の場所も、使う人から見た振る舞いも変わらない。"
+        selected: true
+      - option: "~/.worktrees に統一する"
+        description: "agentctl の既定も `~/.worktrees/{repoName}/{name}` にする。リポジトリの中に worktree が作られなくなり、git status や検索に混ざらない。既にある `.claude/worktrees` の下の worktree の扱いと、Claude Code の設定との関係を決める必要がある。"
+        selected: false
+      - option: "{repo}/.claude/worktrees に統一する"
+        description: "zellij-workspaces の既定も `{repo}/.claude/worktrees/{name}` にする。Claude Code の既定に近いが、サイドバーで作った既存の worktree が新しい規則と食い違う。"
+        selected: false
+    selectionRationale: "この feature の非機能要件では、整理のコミットで外から見える振る舞いを変えないことにしている（NFR-1）。既定値を寄せるのは振る舞いの変更で、既にある worktree の移し替えや Neovim の削除の判定（C1）にも影響するので、整理と混ぜない。規則を 1 か所にしておけば、あとで既定値を寄せる変更は 1 行で済む。"
+    answer: "規則だけ共通にし既定は残す"
+  - question: "`Call::Launch`（A13、X2）をどう扱うか"
+    resolved: true
+    options:
+      - option: "variant だけ消し CLI は残す"
+        description: "本番のコードから作られない `Call::Launch` の variant と、その変換・テストを消す。README に手動の手順として載っている `agentctl launch` のサブコマンドは、clap の引数から直接動くように残す。README は変えなくてよい。"
+        selected: true
+      - option: "variant も CLI も残す"
+        description: "プラグインからもう一度 launch を呼ぶ可能性に備えて残す。使われない型がプラグインと CLI の境界に残り続ける。"
+        selected: false
+      - option: "variant と CLI を両方消す"
+        description: "`agentctl launch` も消す。README の手動の手順が使えなくなり、外から見える振る舞いが変わる。"
+        selected: false
+    selectionRationale: "2aa8e3d で agentctl-agents から launch の呼び出しが外れ、variant を作る本番のコードは無い。一方で `agentctl launch` は README で人が手で打つ手順として案内しているので、CLI を消すと使う人の振る舞いが変わる。variant だけを消せば、README を触らずに済み、X2 を WS-A の担当のファイルだけで閉じられる。"
+    answer: "variant だけ消し CLI は残す"
+  - question: "グループ名の誤判定（A1）を、解析を直して防ぐか、名前を制限して防ぐか"
+    resolved: true
+    options:
+      - option: "行末の印から状態を読む"
+        description: "`zellij list-sessions` の 1 行を、行末の `(current)` や `(EXITED ...)` と作成時刻の括弧から右側だけで読み、名前の中の文字列には左右されないようにする。今通る名前はすべてそのまま使える。"
+        selected: true
+      - option: "validate_name で名前を制限する"
+        description: "`EXITED`、`(current)`、`[`、空白を含む名前を `group new` で断る。解析は今のままで済むが、既に作ったグループの名前が通らなくなる可能性があり、既存のセッションの誤判定は残る。"
+        selected: false
+      - option: "両方行う"
+        description: "解析を直したうえで、紛らわしい名前も断る。もっとも安全だが、名前の制限は外から見える振る舞いの変更になる。"
+        selected: false
+    selectionRationale: "誤判定の原因は解析で、名前の制限では既にある名前のセッションを救えない。行末から読めば、今通る名前を断らずに済み、性質テストで「任意の名前に対して状態の判定が名前に依存しない」ことを確かめられる。"
+    answer: "行末の印から状態を読む"
+  - question: "status_check で切り捨てたファイルの件数（A3）を、出力の中でどう表すか"
+    resolved: true
+    options:
+      - option: "件数を別の項目にする"
+        description: "`files` には実際のパスだけを入れ、省いた件数は別の項目（例: `omitted`）に入れる。人が読む表示は今と同じ「N ignored files」の行を出す。JSON を読む側は `files` をパスとして扱える。"
+        selected: true
+      - option: "今の文字列のまま残す"
+        description: "`files` に「N ignored files」を入れたままにする。表示は変わらないが、`files` をパスとして読む処理が壊れる状態が残る。"
+        selected: false
+    selectionRationale: "`files` にパスでない文字列が混ざるのはデータの形のバグで、`dirty=false` なのに `files` が空でない状態も起こる。人が読む表示を変えずに、データの形だけを正せる。"
+    answer: "件数を別の項目にする"
+  - question: "nvw を Nix で単独ビルドするのをやめるか（C7、X4）"
+    resolved: true
+    options:
+      - option: "workspace のビルドに寄せる"
+        description: "agentctl と同じ `workspaceCrate`（ルートの `Cargo.lock` と `-p nvw`）でビルドし、`packages/nvw/Cargo.lock` と nvw の `[lints.clippy]` の写しを消す。ルートで `cargo update` すれば nvw も追従する。"
+        selected: true
+      - option: "単独ビルドのまま lock を同期する"
+        description: "専用の lock を残し、ルートの lock と食い違わないことを確かめる check を足す。ビルドの入力は小さいままだが、lock を 2 つ管理し続ける。"
+        selected: false
+      - option: "今のまま残す"
+        description: "何も変えない。今はずれていないが、ルートで依存を上げても nvw だけ古いまま残る。"
+        selected: false
+    selectionRationale: "nvw は agentctl の依存でもあるので、同じ crate を 2 つの lock で別々に解決している状態になっている。agentctl と同じ書き方に寄せれば、ビルドの書き方の重複（C8）もあわせて減り、lock の食い違いが起こらなくなる。"
+    answer: "workspace のビルドに寄せる"
+  - question: "nvw と nvim-git-changes のテストを、darwin-rebuild のたびに走らせ続けるか（C8）"
+    resolved: true
+    options:
+      - option: "テストは checks だけで走らせる"
+        description: "パッケージのビルドでは `doCheck = false` にし、テストは `nix flake check --impure` の checks で走らせる。agentctl と同じ形になり、darwin-rebuild が速くなる。"
+        selected: true
+      - option: "darwin-rebuild でも走らせる"
+        description: "今のまま、パッケージのビルドのたびにテストを走らせる。テストが落ちれば設定の反映が止まるので気づきやすいが、反映のたびに時間がかかり、agentctl との書き方の違いも残る。"
+        selected: false
+    selectionRationale: "agentctl とプラグインは既に「ビルドではテストを走らせず、checks で走らせる」形になっている。nvw と nvim-git-changes も checks に入れれば、テストの網羅は減らずに darwin-rebuild の時間だけが減る。"
+    answer: "テストは checks だけで走らせる"
+  - question: "Neovim の Lua のテスト（C13）をどう走らせるか"
+    resolved: true
+    options:
+      - option: "headless Neovim で checks に足す"
+        description: "`nvim --headless` で `modules/home/neovim/tests/*.lua` を走らせる check を `nix flake check` に足す。プラグインが要るテストには、home-manager と同じプラグインの集合を Nix から渡す。C1 の回帰テストも自動で走る。"
+        selected: true
+      - option: "手で走らせる手順だけ書く"
+        description: "README に走らせ方を書くだけにする。手間は少ないが、C1 の回帰テストが自動では走らず、壊れても気づかない。"
+        selected: false
+      - option: "Lua のテストは足さない"
+        description: "既存の 3 本もそのままにする。C1 の修正に回帰テストを付けられない。"
+        selected: false
+    selectionRationale: "バグの修正には回帰テストを求めている（FR-31）。C1 は Lua のバグなので、Lua のテストが自動で走らなければこの条件を満たせない。checks に足せば、Rust と同じく `nix flake check --impure` 1 つで確かめられる。"
+    answer: "headless Neovim で checks に足す"
+  - question: "確度 L の要確認の項目を、この feature でどう扱うか"
+    resolved: true
+    options:
+      - option: "着手時に確かめ、バグだけ直す"
+        description: "各系統が着手するときに L の項目を確かめ、結果（確かめた・誤りだった・別 feature に回す）を記録する。確かめられたバグで、直す量が小さいものだけをこの feature で直す。"
+        selected: true
+      - option: "すべて直す"
+        description: "L の項目もすべて直す。確かめていない報告をもとに手を入れるので、要らない変更が混ざる。"
+        selected: false
+      - option: "別 feature に回す"
+        description: "L の項目には触らない。確かめれば数分で直せるバグも残る。"
+        selected: false
+    selectionRationale: "L の項目はサブエージェントの報告で、コードを読んで確かめていない。確かめる前に直すと要らない変更が混ざり、触らないと小さなバグが残る。確かめた結果を記録すれば、別 feature に回したものも追える。"
+    answer: "着手時に確かめ、バグだけ直す"
+  - question: "herdr の設定（default.nix、ghostty.nix、ui.lua、snacks.lua）を不要として外すか"
+    resolved: true
+    options:
+      - option: "残して理由を記録する"
+        description: "herdr の設定には触らず、残す理由（baf5499 で意図して残した可能性がある、Mermaid の表示が herdr と Ghostty を前提にしている）を記録する。外すかどうかは持ち主が別に決める。"
+        selected: true
+      - option: "herdr を外す"
+        description: "Zellij に移ったものとして herdr の設定を外す。使っていれば端末の環境が壊れ、Mermaid の表示（C16）も確かめ直しになる。"
+        selected: false
+    selectionRationale: "herdr は baf5499 で nixpkgs をまとめたときにも残っており、意図して残した可能性がある。使っているかどうかはコードからは分からないので、不要コードとして扱わない。"
+    answer: "残して理由を記録する"
+  - question: "`:Nvw` と `:WorktreeCreate`、`<leader>c` と `<leader>Cf` の重複を 1 つにまとめるか"
+    resolved: true
+    options:
+      - option: "両方残す"
+        description: "どちらのコマンドとキーマップも残す。中の実装が重複していれば共通の関数に寄せるが、使う人から見える入口は変えない。"
+        selected: true
+      - option: "片方に統一する"
+        description: "片方を消して README も直す。入口は減るが、手に馴染んだキーマップが使えなくなる。"
+        selected: false
+    selectionRationale: "どちらも README に載っている使う人の入口で、消すと外から見える振る舞いが変わる（NFR-1）。入口を減らすかどうかは持ち主の好みの問題なので、この feature では変えない。"
+    answer: "両方残す"
+  - question: "ホスト名の別名を作る仕組み（C17）を消すか"
+    resolved: true
+    options:
+      - option: "別名の仕組みは残し inputs@ だけ消す"
+        description: "使われていない `inputs@` の束縛だけを消す。ホスト名の別名を作る仕組みは、別のマシンで使う可能性があるので残す。"
+        selected: true
+      - option: "別名の仕組みも消す"
+        description: "`flake.nix` と `lib/outputs.nix` の別名の仕組みも消す。コードは減るが、別のホスト名のマシンで `darwin-rebuild` が通らなくなる可能性がある。"
+        selected: false
+    selectionRationale: "別名の仕組みは「ほぼ使われない」で、使っていないとは言い切れない。ホスト名は `--impure` で環境変数から読むので、使っているマシンがあるかはこのリポジトリだけでは分からない。`inputs@` は参照が無いことをコードで確かめられる。"
+    answer: "別名の仕組みは残し inputs@ だけ消す"
+  - question: "Nix の store の最適化（C10）で、どちらの設定を残すか"
+    resolved: true
+    options:
+      - option: "nix.optimise.automatic を残す"
+        description: "定期的に `nix store optimise` を走らせる設定だけを残し、`auto-optimise-store` を外す。macOS では `auto-optimise-store` で store が壊れる報告があり、nix-darwin もこちらを勧めている。"
+        selected: true
+      - option: "auto-optimise-store を残す"
+        description: "ビルドのたびに重複を消す設定だけを残す。容量はすぐに減るが、macOS での既知の問題を避けられない。"
+        selected: false
+    selectionRationale: "2 つの設定は同じ目的で、両方を有効にする理由は無い。macOS で安全に使えるのは定期的に最適化する方なので、こちらを残す。"
+    answer: "nix.optimise.automatic を残す"
+  - question: "3 つの系統を、ブランチと PR の単位でどう分けるか"
+    resolved: true
+    options:
+      - option: "系統ごとに PR を分ける"
+        description: "WS-A、WS-B、WS-C をそれぞれ別のブランチと PR で進め、WS-A → WS-B → WS-C の順にマージする。系統をまたぐ項目（X1-X4）は、前の系統の PR がマージされてから後ろの系統で取り込む。"
+        selected: true
+      - option: "1 本の PR にまとめる"
+        description: "この feature のブランチ 1 本に 3 系統のコミットを積む。順序の管理は楽だが、並行して進められず、PR の差分が大きくなりレビューしにくい。"
+        selected: false
+    selectionRationale: "3 系統は担当するファイルが重ならないように分けてあり、別々の PR にすれば並行して進められる。マージの順序は、X1（型の用意 → 乗り換え）、X3（Rust の変更 → checks の拡大）、X4（nvw の lib の整理 → 単独ビルドの廃止）がいずれも A → B → C の向きなので、この順にすれば取り込みの手戻りが無い。"
+    answer: "系統ごとに PR を分ける"
 
 # Markdown content (the actual spec)
 content: |
@@ -49,6 +226,8 @@ content: |
   - **テストの一部が自動で走らない。** kit と 2 つのプラグインのテストは Nix の checks に入っていない。
 
   ここでの目的は、これらの候補を一覧にし、並行して直せるようにエージェントへ割り振れる単位に分けることにある。
+  この feature で直すのは、確度 H の項目と、着手時に確かめ直して有効だった M の項目である。
+  kit のサイドバーの共通状態（B4）、kit の設計の漏れ（B15）、view.rs とテストの分割（B16、B17）は別の feature に回す（Product Questions の 1）。
 
   ## Codebase Analysis
 
@@ -203,7 +382,7 @@ content: |
     - 既定値も違う。workspaces は `~/.worktrees/{repoName}/{name}`、agentctl は `{repo}/.claude/worktrees/{name}`。
     - 共通の規則を `agentctl-types`（wasm でもビルドできる）に移す。
     - WS-A と WS-B の両方が触るので、先に WS-A が型を用意し、そのあと WS-B が乗り換える。
-  - **X2: `Call::Launch`（A13）。** types、agentctl の CLI とテスト、README にまたがる。WS-A の担当にする。
+  - **X2: `Call::Launch`（A13）。** types、agentctl の CLI とテスト、README にまたがる。WS-A の担当にする。variant だけを消して CLI を残すので（Product Questions の 3）、README は変えない。
   - **X3: Nix で走るテストを広げる（B10、C8、C13）。** `agent-launcher.nix` は WS-C の担当にする。WS-B の Rust の変更が終わってから kit とプラグインを checks に足す。
   - **X4: agentctl と nvw の lib の境界（A8、C7）。** nvw を agentctl の依存のまま整理する（A8）のは WS-A、nvw を Nix で単独ビルドするのをやめる（C7）のは WS-C が担当する。`packages/nvw/src/lib.rs` を同時に触らないように順序を決める。
 
@@ -214,26 +393,128 @@ content: |
   - `:Nvw` と `:WorktreeCreate`、`<leader>c` と `<leader>Cf` の重複: README に載っている。
   - B2〜B4 の kit への抽出と B16 の分割: 振る舞いは変えないが、規模が大きい。
 
+  これらの判断の既定の答えは「Product Questions & AI Recommendations」に示す。
+
   ## Agent Assignment
 
   | 系統 | 担当するファイル | 対象の ID | 備考 |
   | ---- | ---------------- | --------- | ---- |
-  | WS-A | packages/agentctl/**, packages/agentctl-types/**, packages/nvw/src/lib.rs（A8 のみ） | A1-A19, X1（型の用意）, X2 | バグの修正（A1-A7）を先にし、整理は後にする |
-  | WS-B | packages/zellij-plugin-kit/**, packages/zellij-workspaces/**, packages/agentctl-agents/** | B1-B17, X1（乗り換え） | B1、B11-B13 のバグの修正 → B5-B9 の不要コードの削除 → B2-B4、B14-B17 の抽出と分割 |
-  | WS-C | flake.nix, lib/**, modules/**, README.md, packages/nvw/Cargo.{toml,lock} | C1-C18, X3, X4（Nix 側） | X3 は WS-B が終わってから |
+  | WS-A | packages/agentctl/**, packages/agentctl-types/**, packages/nvw/src/**, ルートの Cargo.toml と Cargo.lock | A1-A19, X1（型の用意）, X2, X4（lib 側） | バグの修正（A1-A7）を先にし、整理は後にする |
+  | WS-B | packages/zellij-plugin-kit/**, packages/zellij-workspaces/**, packages/agentctl-agents/** | B1-B3, B5-B14, X1（乗り換え） | B1、B11-B13 のバグの修正 → B5-B9 の不要コードの削除 → B2、B3、B14 の抽出。B4、B15-B17 は別 feature |
+  | WS-C | flake.nix, lib/**, modules/**, README.md, packages/nvw/Cargo.toml, packages/nvw/Cargo.lock | C1-C18, X3, X4（Nix 側） | C13 を C1 より先にする。X3 は WS-B のマージ後、C7 は WS-A のマージ後 |
 
-  1 つの系統の中でも、まず「バグの修正」「振る舞いを変えない削除」「構造の変更（抽出や分割）」でコミットを分ける。
-  そのうえで、Conventional Commits の日本語で 1 つの意味ごとに 1 コミットにする。
+  - ルートの `Cargo.toml` と `Cargo.lock` は WS-A だけが変える。WS-B と WS-C で依存を変える必要が出たら、WS-A の PR に含めるか、WS-A のマージ後に行う。
+  - `packages/nvw/src/**`（`main.rs` の argv[0] の判定を含む）は WS-A、`packages/nvw/Cargo.toml` と `Cargo.lock` は WS-C が持つ。
+  - 1 つの系統の中でも、まず「バグの修正」「振る舞いを変えない削除」「構造の変更（抽出や分割）」でコミットを分ける。
+  - そのうえで、Conventional Commits の日本語で 1 つの意味ごとに 1 コミットにする。
 
   ## Success Criteria
 
-  - [ ] H の項目と、確かめ直して有効だった M の項目が、直されたか、判断して残す理由が記録されている
-  - [ ] バグの修正（A1-A7、B1、B11-B13、C1）には、それぞれ直す前に失敗する回帰テストがある（Rust は既存の core のテストか性質テスト、Lua は `modules/home/neovim/tests/`）
-  - [ ] 不要コードの削除と重複の統合で、外から見える振る舞い（CLI の出力、プラグインの表示、キーマップ）が変わらない
-  - [ ] `cargo test --workspace` と `cargo clippy --workspace` が通る（`mod.rs` を新しく作らず、`#[spec]` の検査も通す）
-  - [ ] `nix flake check --impure` が通り、`darwin-rebuild build` が成功する
-  - [ ] kit、zellij-workspaces、agentctl-agents のテストが、Nix の checks から自動で走る（X3）
+  - [ ] 確度 H と M のすべての ID（A1-A19、B1-B17、C1-C18、X1-X4）が、FR で直されたか、Product Questions の答えで範囲から外れたか、確かめ直して誤りだったかのどれかとして、tasks.yaml に記録されている
+  - [ ] バグの修正（A1-A7、B1、B11-B13、C1）のそれぞれに、修正前のコードで失敗し、修正後に通るテストがある。修正前に失敗したことをコミットの本文に書いている
+  - [ ] `cargo test --workspace` と `cargo clippy --workspace --all-targets -- -D warnings` が通る
+  - [ ] `cargo build --target wasm32-wasip1 -p agentctl-types -p zellij-plugin-kit -p zellij-workspaces -p agentctl-agents` が通る
+  - [ ] `find packages -name mod.rs` の結果が `packages/agentctl/tests/common/mod.rs` だけである
+  - [ ] `nix flake check --impure` が通り、その中で agentctl、agentctl-types、nvw、nvim-git-changes、zellij-plugin-kit、zellij-workspaces、agentctl-agents の Rust のテストと、`modules/home/neovim/tests/*.lua` が走る
+  - [ ] `darwin-rebuild build` が通り、そのビルドのログに nvw と nvim-git-changes の `cargo test` が出てこない
+  - [ ] 消した名前（`Effect::Log`、`Call::Launch`、`session_default`、`OVERLAY`、`vim-solarized8`、`eslint_d`、`toggle_changed_files_explorer`、`shared-memory.md`）を `rg` で探しても、コードと設定から見つからない
+  - [ ] 重複として挙げた処理（A8、A9、A11、A16、B2、B3、B14、C4、C5、C9）が、それぞれ 1 か所だけで定義されている
+  - [ ] agentctl-agents の view で、一覧が変わらないポーリングの結果を受けたときに再描画を求めないことを、テストで確かめている（B1）
+  - [ ] 振る舞いを変えない削除と構造の変更のコミットでは、既存のテストの期待値を変えていない
+  - [ ] 確度 L の項目すべてに、確かめた結果（直した・誤りだった・別 feature に回した）が記録されている
   - [ ] README の記述が、今のコードと設定に合っている（C15、C16、C18）
+  - [ ] 3 系統の PR が WS-A → WS-B → WS-C の順にマージされ、どの実装の PR にも `specs/` の変更が含まれていない
+
+  ## Functional Requirements
+
+  ### WS-A: agentctl / agentctl-types / nvw の lib
+
+  - **FR-1（A1）**: `parse_sessions` は、`zellij list-sessions` の 1 行を行末の印（`(current)`、`(EXITED ...)`）と作成時刻の括弧から読み、セッション名の中にある `EXITED`、`(current)`、`[`、空白に左右されずに名前と状態を返す。`validate_name` が今通している名前は、引き続きすべて通す。任意の名前について状態の判定が名前に依存しないことを、性質テストで確かめる。
+  - **FR-2（A2）**: worktree の変更ファイルは `git status --porcelain -z` で読む。リネームは新しいパスとして返し、空白や日本語を含むパスはエスケープされずにそのまま返す。リネーム、空白を含むパス、日本語のパスのそれぞれを、本物の git を使うテスト（`tests/infrastructure`）で確かめる。
+  - **FR-3（A3）**: status_check の結果の `files` には実際のパスだけを入れる。10 件を超えて省いた件数は別の項目に入れ、人が読む表示は今と同じ「N ignored files」の行を出す。`dirty=false` のときは `files` が空になる。
+  - **FR-4（A4）**: `agentctl group remove --force` は、config が読めないときも、確認を飛ばしてグループを消せる。`--force` が無いときは、今と同じく config を読んでから確認する。
+  - **FR-5（A5）**: `agentctl project` は、`--config-dir` の先頭の `~` をホームディレクトリに展開し、絶対パスにしてから保存する。相対パスは、コマンドを実行したディレクトリを基準にする。
+  - **FR-6（A6）**: `new_tab`、`create_session`、`switch_session`、`delete_session`、`nvim --remote-expr` は、既存の時間切れの処理と同じ上限で打ち切り、打ち切ったときは呼んだコマンドの名前を含むエラーを返す。時間切れは、上限を短く渡せる形にし、上限より長く止まる偽のコマンドを使うテストで確かめる。
+  - **FR-7（A7）**: メインの worktree のルートは `git worktree list --porcelain` の最初の項目から求める。`--separate-git-dir` で作ったリポジトリと submodule の中で、正しいルートを返すことをテストで確かめる。agentctl と nvw は同じ関数を使う（FR-8）。
+  - **FR-8（A8、X4）**: `run_init_script`、`add_worktree` の枝の確認、メインのルートを求める処理は nvw の lib に 1 つだけ置き、agentctl はそれを呼ぶ。nvw の Cargo.toml と Cargo.lock には触らない。
+  - **FR-9（A9、A10、A11、A15、A16、A18）**: agentctl の中の重複を 1 か所にまとめる。
+    - zellij の素通しのラッパーを 1 段にし、時間切れの処理と `--cwd=` を組む処理をそれぞれ 1 つの関数にする（A9）。
+    - `AGENTCTL_CLAUDE_BIN` は 1 回だけ読み、1 つの値を共有する（A10）。
+    - `MAX_FILES` は 1 か所で定義する（A11）。
+    - `resolve`、`record_path`、`config::load` を 1 つのコマンドの中で 1 回だけ呼ぶ（A15）。
+    - `file_name` を文字列にする処理と、先頭の語の basename を取る処理を、それぞれ 1 つの関数にする（A16）。
+    - 長さを先に検査したあとの起こり得ない Err の処理を消す（A18）。
+  - **FR-10（A14）**: pane-cwd のフックの JSON は 1 回だけ解析する。空文字の `session_id` は、`session_id_of_hook` と同じく「無い」として扱う。
+  - **FR-11（A12、A19）**: 読まれない `LayoutArgs.session_default` を消す。同じファイルの中でしか使わない pub を非公開にし、`ports/zellij.rs` の再エクスポートを消して import の経路を 1 つにする。CLI の引数とヘルプの出力は変えない。
+  - **FR-12（A13、X2）**: `Call::Launch` の variant と、その変換とテストを消す。`agentctl launch` のサブコマンドは、clap の引数から直接動くように残し、引数・出力・終了コードを変えない。
+  - **FR-13（A17）**: `agentctl-types` に任意の `clap` feature を足し、`Split` に clap の `ValueEnum` を付ける。agentctl はこの feature を有効にして `Direction` を消す。wasm のプラグインはこの feature を有効にしない。
+  - **FR-14（X1、型の用意）**: worktree のパスを組む規則を、`agentctl-types` の純粋な関数として置く。既定のディレクトリは呼ぶ側が引数で渡す。agentctl は今の既定（`{repo}/.claude/worktrees/{name}`）のまま、この関数に乗り換える。
+
+  ### WS-B: zellij-plugin-kit / zellij-workspaces / agentctl-agents
+
+  - **FR-15（B1）**: agentctl-agents の view は、`cmd_done` で受けた一覧が今の一覧と同じなら再描画を求めない。一覧が変わったとき、またはエラーの表示が変わったときだけ再描画を求める。
+  - **FR-16（B11）**: ピッカーで Enter を押したとき、前の `agentctl workspace --focus` が終わっていなければ、新しく走らせない。
+  - **FR-17（B12）**: ピッカーが開いているあいだのマウスのスクロールとクリックは、裏の一覧の選択を動かさない。
+  - **FR-18（B13）**: `strip_ansi` は、CSI の終わりを 0x40-0x7E の終端バイトで判定する。`~` や `@` で終わる CSI の後ろの文字を消さないことを、性質テストで確かめる。
+  - **FR-19（B5-B8）**: 作られない `Effect::Log` とその処理、`PaneRef` の読まれない `exited`、`title`、`terminal_command`、使われない `OVERLAY` を消す。テストでしか使わない `contrast` はテスト側に移す。popup モードの `RunCommandResult` の購読を外す。
+  - **FR-20（B9）**: 2 つのプラグインのテストで重複している部品（`assert_painted`、`press`、`result_of`）を `zellij_plugin_kit::testing` に置き、同じ内容の popup のテストは kit に 1 つだけ置く。
+  - **FR-21（B2、B3、B14）**: 2 つのプラグインのホスト（`PERMISSIONS`、`Pane`、`Plugin`、`dispatch`、`load`、`update`、`pipe`、`render`）と popup の役割（core と presentation）を kit に 1 つずつ置き、両プラグインはそれを使う。zellij-workspaces の `Push*` の 3 variant と送信のループは、agents の汎用の `Push` と kit の `Pushed` に寄せる。pipe の名前と中身は変えない。
+  - **FR-22（X1、乗り換え）**: zellij-workspaces の worktree のパスは、FR-14 の関数に今の既定（`~/.worktrees/{repoName}/{name}`）を渡して組む。WS-A の PR がマージされてから行う。B4、B15-B17 は別 feature に回したことを tasks.yaml に記録する。
+
+  ### WS-C: Nix / Neovim Lua / ビルド / README
+
+  - **FR-23（C1）**: `<leader>wd` は、パスに `/.worktree/` を含むかどうかを見ない。メインの worktree かどうかは `main_root == root` の検査だけで判定し、`~/.worktrees/...` の worktree を消せるようにする。メインの worktree を消そうとしたときに断ることも、テストで確かめる。
+  - **FR-24（C13）**: `nix flake check --impure` に、`nvim --headless` で `modules/home/neovim/tests/*.lua` を走らせる check を足す。プラグインが要るテストには、home-manager と同じプラグインの集合を渡す。FR-23 より先に入れる。
+  - **FR-25（C2、C3、C6、C12、C17）**: allowUnfree の `vim-solarized8`、`eslint_d`、`M.toggle_changed_files_explorer`、`shared-memory.md` の配置、`flake.nix` の `inputs@` の束縛を消す。`terraform` の allowUnfree とホスト名の別名の仕組みは残す。消す前に、`rg` で参照が無いことを確かめる。
+  - **FR-26（C4、C5、C14）**: `get_git_root` を 1 つのモジュールに置き、git.lua と worktree.lua はそれを使う。Changed files の picker、explorer を閉じる処理、explorer にフォーカスするか開く処理を、それぞれ 1 つの関数にする。`util.map` で付けた desc を which-key に二重に登録しない。キーマップとその説明の表示は変えない。
+  - **FR-27（C7、C8、C9、B10、X3、X4）**: Rust のビルドとテストを次の形にそろえる。
+    - nvw は `workspaceCrate`（ルートの Cargo.lock と `-p nvw`）でビルドし、`packages/nvw/Cargo.lock` と nvw の `[lints.clippy]` の写しを消す（C7）。WS-A の PR がマージされてから行う。
+    - nvw と nvim-git-changes のパッケージのビルドでは `cargo test` を走らせず、テストは checks で走らせる（C8）。
+    - rplugin の `.vim` を作る部分を 1 つの Nix の関数にする（C9）。
+    - checks で `-p zellij-plugin-kit -p zellij-workspaces -p agentctl-agents -p nvw -p nvim-git-changes` のテストも走らせ、anodized の `#[spec]` の検査を有効にする（B10、X3）。WS-B の PR がマージされてから行う。
+  - **FR-28（C10、C11）**: `auto-optimise-store` を外し、`nix.optimise.automatic` だけを残す。git と home-manager は 1 か所でだけ入れる。nvw の `nativeBuildInputs` から git を外す。
+  - **FR-29（C15、C16、C18）**: README とコメントを今の設定に合わせる。
+    - `home-manager switch` の経路でも衝突で止まらないように、`backupFileExtension` を home-manager 側でも設定するか、README の手順を直す（C15）。
+    - Mermaid の表示の節には、確かめた環境（herdr と Ghostty）を明記する。Zellij の中で表示できるかは、確かめた場合だけ書く（C16）。
+    - 存在しない `.cargo/config.toml` に触れるコメントを消し、nix-darwin の URL の表記をそろえる（C18）。
+
+  ### 系統に共通
+
+  - **FR-30**: 確度 L の項目は、各系統が着手するときに確かめ、結果（直した・誤りだった・別 feature に回した）を tasks.yaml に記録する。確かめられたバグのうち、直す量が小さいものだけをこの feature で直し、FR-31 の回帰テストを付ける。
+  - **FR-31**: バグの修正（A1-A7、B1、B11-B13、C1）は、まず修正前のコードで失敗するテストを足し、それから直す。テストと修正は同じコミットに入れ、修正前に失敗したことをコミットの本文に書く。Rust は既存の `tests/{core,infrastructure,presentation}` か性質テストに、Lua は `modules/home/neovim/tests/` に足す。
+  - **FR-32**: 持ち主の判断が要る項目（`agentctl launch` の CLI、herdr、`:Nvw` と `:WorktreeCreate`、`<leader>c` と `<leader>Cf`、ホスト名の別名の仕組み、worktree の既定の場所）は変えず、残す理由を tasks.yaml に記録する。
+
+  ## Non-Functional Requirements
+
+  - **NFR-1（振る舞いを変えない）**: バグの修正以外のコミットでは、外から見える振る舞いを変えない。対象は、CLI の引数・出力・終了コード、JSON の形、プラグインの表示、pipe の名前と中身、Neovim のコマンドとキーマップ。既存のテストの期待値を変えずに通ることで確かめる。
+  - **NFR-2（コミットの分け方）**: 1 つのコミットは「バグの修正」「振る舞いを変えない削除」「構造の変更」のどれか 1 つだけを含む。Conventional Commits を日本語で書き、件名を句点で終えない。どのコミットでも `cargo test --workspace` が通る状態を保つ。
+  - **NFR-3（ファイルの担当）**: 各系統は Agent Assignment の担当するファイルだけを変える。系統をまたぐ項目（X1-X4）は、WS-A → WS-B → WS-C の順にマージしてから取り込む。
+  - **NFR-4（今の構成の決まり）**: `mod.rs` を新しく作らない（`foo.rs` と `foo/` の形にする）。presentation → core ← infrastructure の依存の向きを保つ。domain に足す関数には `#[spec]` を付ける。workspace の lint を crate ごとに上書きしない。
+  - **NFR-5（wasm）**: `agentctl-types` と `zellij-plugin-kit` は、引き続き `wasm32-wasip1` でビルドできる。`agentctl-types` の既定の feature には、プロセスやファイルシステムに触れる依存を入れない。
+  - **NFR-6（依存）**: 新しい crate の依存は足さない。例外は、`agentctl-types` の任意の feature として足す `clap` だけで、これは workspace の既存のバージョンを使う。
+  - **NFR-7（Nix）**: hash の食い違いを overlay で上書きしない。新しく `--impure` を要る入力を足さない。`darwin-rebuild build` の時間を延ばさない（パッケージのビルドでテストを走らせない）。
+  - **NFR-8（安全）**: worktree を消す処理（agentctl、zellij-workspaces、Neovim の `<leader>wd`）は、メインの worktree を消さない。`group remove` は、`--force` が無いときは動いているエージェントの確認を飛ばさない。
+  - **NFR-9（テストの時間）**: 時間切れのテスト（FR-6）は、上限を短く渡して 1 本あたり 1 秒以内に終える。
+  - **NFR-10（ドキュメント）**: 実装の PR には `specs/` の設計ドキュメントを含めない。
+
+  ## Product Questions & AI Recommendations
+
+  | # | Question | AI Recommendation | Rationale |
+  | - | -------- | ----------------- | --------- |
+  | 1 | kit への抽出と分割（B2-B4、B14-B17）をどこまで行うか | ホストと popup だけ行う | B2、B3 は最も大きい重複で、機械的に移せる。B4、B15-B17 は設計が要るので別 feature |
+  | 2 | worktree の置き場所の既定値（X1） | 規則だけ共通にし既定は残す | 既定を寄せるのは振る舞いの変更で、既存の worktree の扱いも決める必要がある |
+  | 3 | `Call::Launch`（A13、X2） | variant だけ消し CLI は残す | variant を作るコードは無いが、CLI は README で手動の手順として案内している |
+  | 4 | グループ名の誤判定（A1）の防ぎ方 | 行末の印から状態を読む | 原因は解析で、名前の制限では既にある名前を救えない |
+  | 5 | 切り捨てた件数（A3）の表し方 | 件数を別の項目にする | `files` をパスだけにし、人が読む表示は変えない |
+  | 6 | nvw の単独ビルド（C7、X4） | workspace のビルドに寄せる | 同じ crate を 2 つの lock で解決している状態をなくす |
+  | 7 | darwin-rebuild でのテスト（C8） | テストは checks だけで走らせる | agentctl と同じ形になり、網羅を減らさずに反映が速くなる |
+  | 8 | Lua のテスト（C13） | headless Neovim で checks に足す | C1 の回帰テストを自動で走らせるのに要る |
+  | 9 | 確度 L の項目 | 着手時に確かめ、バグだけ直す | 確かめていない報告で手を入れず、小さなバグは残さない |
+  | 10 | herdr の設定 | 残して理由を記録する | 意図して残した可能性があり、コードからは使っているか分からない |
+  | 11 | `:Nvw` と `:WorktreeCreate` などの重複 | 両方残す | README に載っている入口で、消すと振る舞いが変わる |
+  | 12 | ホスト名の別名（C17） | 別名の仕組みは残し inputs@ だけ消す | 別のマシンで使っているかはこのリポジトリだけでは分からない |
+  | 13 | store の最適化（C10） | nix.optimise.automatic を残す | macOS では `auto-optimise-store` で store が壊れる報告がある |
+  | 14 | ブランチと PR の分け方 | 系統ごとに PR を分ける | 担当のファイルが重ならず並行でき、X1-X4 はすべて A → B → C の順 |
 
   ## Affected Areas
 
@@ -242,7 +523,7 @@ content: |
   | packages/agentctl | High | バグ 7 件（グループ名の解析、porcelain の解析、時間切れなど）と、infrastructure の重複の整理 |
   | packages/agentctl-types | Medium | `Call::Launch` の扱い、worktree の置き場所の規則を共通化する先、clap feature の追加の候補 |
   | packages/zellij-plugin-kit | High | Host、PopupRole、サイドバーの共通部品とテストの部品の受け皿。不要な Effect、フィールド、色の削除 |
-  | packages/zellij-workspaces | High | 1358 行の view.rs の分割、ホストと popup の重複の削除、Push の統一 |
+  | packages/zellij-workspaces | High | ホストと popup の重複の削除、Push の統一、worktree の規則の乗り換え（1358 行の view.rs の分割は別 feature） |
   | packages/agentctl-agents | High | 再描画のバグ、ピッカーの入力のバグ、ホストと popup の重複の削除 |
   | packages/nvw | Medium | agentctl との git の処理の重複、単独ビルド用の Cargo.lock と lints の重複 |
   | packages/nvim-git-changes | Low | ビルド方法の統一（doCheck）だけ |
@@ -263,6 +544,11 @@ content: |
     - `modules/home/neovim.nix`（nvw と nvim-git-changes、`vimUtils.buildVimPlugin`）。
   - **外部のツール**: zellij（list-sessions の出力形式、pipe、`zellij-tile 0.46` の API）、git（porcelain、worktree）、Neovim の rplugin（msgpack-rpc）、snacks.nvim。
   - **テストの土台**: `packages/agentctl/tests/common`（fakes、contract、real、world）、`zellij_plugin_kit::testing`、`agentctl_agents::testing`（`testing` feature）、proptest-state-machine。
+  - **要件で増えるもの**
+    - `agentctl-types` の任意の `clap` feature（FR-13）。workspace の既存の clap を使う。
+    - headless の Neovim と、home-manager と同じプラグインの集合を使う Lua の check（FR-24）。
+    - `git status --porcelain -z` と `git worktree list --porcelain` の出力形式（FR-2、FR-7）。
+  - **系統のあいだの順序**: WS-A のマージ → WS-B の X1 の乗り換えと WS-C の C7。WS-B のマージ → WS-C の X3。
 
   ## Size Estimate
 
@@ -270,8 +556,8 @@ content: |
 
   - **候補の数**: H と M だけで約 55 件、L の要確認を含めると約 70 件あり、7 crate、Nix のモジュール 6 つ、Lua の 6 ファイル、README に広がっている。
   - **バグの修正**: 個々は S 程度だが、それぞれに回帰テストが要る。
-  - **大きい変更**: 振る舞いを変えない構造の変更のうち、kit への Host・PopupRole・サイドバー部品の抽出（B2-B4）と、1358 行の view.rs と 2178 行のテストの分割（B16、B17）は、それぞれ数日かかる。
-  - **Nix の変更**: ビルドの統一と checks の拡大（C7、C8、X3）は、darwin-rebuild と `nix flake check` で確かめるのに時間がかかる。
-  - **並行と順序**: 3 系統に分ければ並行して進められるが、系統をまたぐ項目（X1-X4）には順序がある。
+  - **大きい変更**: この feature では kit への Host と popup の抽出（B2、B3、B14）を行い、これだけで数日かかる。サイドバーの共通部品（B4）と、1358 行の view.rs と 2178 行のテストの分割（B16、B17）は別 feature に回したので、ここには含まない。
+  - **Nix の変更**: ビルドの統一と checks の拡大（C7、C8、X3）と、Lua のテストの check（C13）は、darwin-rebuild と `nix flake check` で確かめるのに時間がかかる。
+  - **並行と順序**: 3 系統に分ければ並行して進められるが、系統をまたぐ項目（X1-X4）のためにマージは WS-A → WS-B → WS-C の順になる。
 
-  B2-B4、B16、B17、C7、C8 を後回しにすれば、残りは **M** に収まる。
+  B4、B15-B17 を外しても、B2、B3、C7、C8、C13 を含めるので L のままとする。B2、B3、C7、C8 も後回しにすれば M に収まるが、依頼の「冗長なもの」の大きい部分が残る。
