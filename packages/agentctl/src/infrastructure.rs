@@ -69,10 +69,10 @@ impl RealPorts {
         let agents_wasm = plugin("AGENTCTL_AGENTS_WASM", "agentctl-agents.wasm");
         Ok(Self {
             git: RealGit,
-            zellij: RealZellij { bin: env_or("AGENTCTL_ZELLIJ_BIN", "zellij") },
+            zellij: RealZellij::new(env_or("AGENTCTL_ZELLIJ_BIN", "zellij")),
             clock: RealClock,
             claude: RealClaude { bin: env_or("AGENTCTL_CLAUDE_BIN", "claude") },
-            editor: RealEditor { bin: env_or("AGENTCTL_NVIM_BIN", "nvim") },
+            editor: RealEditor::new(env_or("AGENTCTL_NVIM_BIN", "nvim")),
             files: RealFiles,
             config_file: env_path("AGENTCTL_CONFIG").unwrap_or_else(|| config_home.join("agentctl/config.toml")),
             self_cmd: env_or("AGENTCTL_SELF", "agentctl").to_string_lossy().into_owned(),

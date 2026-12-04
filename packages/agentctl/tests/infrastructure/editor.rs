@@ -20,7 +20,7 @@ impl EditorHarness for RealEditorHarness {
             out.display(),
             if healthy { "exit 0" } else { "echo broken >&2; exit 1" }
         );
-        RealEditor { bin: self.0.script("nvim", &body).into() }
+        RealEditor::new(self.0.script("nvim", &body))
     }
     fn delivered(&self) -> Vec<(PathBuf, String)> {
         let text = std::fs::read_to_string(self.0.root.join("nvim.out")).unwrap_or_default();
@@ -32,4 +32,18 @@ impl EditorHarness for RealEditorHarness {
 #[test]
 fn the_real_editor_keeps_the_editor_contract() {
     editor_contract(|| RealEditorHarness(RealWorld::new()));
+}
+
+#[test]
+fn a_neovim_that_does_not_answer_in_time_is_an_error_not_a_hang() {
+    use agentctl::core::ports::editor::Editor;
+    use std::time::{Duration, Instant};
+    let world = RealWorld::new();
+    let editor = RealEditor { timeout: Duration::from_millis(100), ..RealEditor::new(world.script("nvim", "exec sleep 10")) };
+    let start = Instant::now();
+
+    let error = editor.eval(&world.root.join("nvim.sock"), "1").unwrap_err();
+
+    assert!(error.message.contains("timed out") && error.message.contains("--remote-expr"), "{}", error.message);
+    assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
 }
