@@ -22,24 +22,31 @@ pub fn mark(session: &str, pane: &str) -> String {
     format!("{session}/{pane}")
 }
 
-/// hook の入力（標準入力の JSON）の、今いるディレクトリ。`CwdChanged` は `new_cwd`（移った先）を優先し、無ければ `cwd`。絶対パスだけ受ける。
-pub fn cwd_of_hook(stdin: &str) -> Option<PathBuf> {
-    let value: Value = serde_json::from_str(stdin).ok()?;
-    let absolute = |key: &str| {
-        let cwd = PathBuf::from(value.get(key)?.as_str()?);
-        (cwd.is_absolute() && !cwd.as_os_str().as_encoded_bytes().contains(&0)).then_some(cwd)
-    };
-    absolute("new_cwd").or_else(|| absolute("cwd"))
+/// hook の入力（標準入力の JSON）から読むもの。JSON として読めなければ、どちらも無い。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HookInput {
+    /// 今いるディレクトリ。`CwdChanged` は `new_cwd`（移った先）を優先し、無ければ `cwd`。絶対パスだけ受ける。
+    pub cwd: Option<PathBuf>,
+    /// `session_id`（空は無いのと同じ）。
+    pub session_id: Option<String>,
+}
+
+impl HookInput {
+    pub fn parse(stdin: &str) -> Self {
+        let Ok(value) = serde_json::from_str::<Value>(stdin) else { return Self::default() };
+        let absolute = |key: &str| {
+            let cwd = PathBuf::from(value.get(key)?.as_str()?);
+            (cwd.is_absolute() && !cwd.as_os_str().as_encoded_bytes().contains(&0)).then_some(cwd)
+        };
+        Self {
+            cwd: absolute("new_cwd").or_else(|| absolute("cwd")),
+            session_id: value.get("session_id").and_then(Value::as_str).filter(|id| !id.is_empty()).map(str::to_string),
+        }
+    }
 }
 
 /// `claude` の環境に付ける目印。ある環境で起動した `claude`（外側の Claude の Bash ツールの中など）には、hooks を重ねて付けない。
 pub const HOOKED_ENV: &str = "AGENTCTL_PANE_CWD_HOOKED";
-
-/// hook の入力の `session_id`（空は無いのと同じ）。
-pub fn session_id_of_hook(stdin: &str) -> Option<String> {
-    let value: Value = serde_json::from_str(stdin).ok()?;
-    value.get("session_id")?.as_str().filter(|id| !id.is_empty()).map(str::to_string)
-}
 
 /// ペインの記録（JSON）。`session_id` は、記録した Claude のセッション（ほかのセッションの終わりで消さないため）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,12 +64,10 @@ impl Record {
         value.to_string()
     }
 
+    /// hook の入力と同じ形で読む（`session_id` の空は無いのと同じ）。
     pub fn parse(text: &str) -> Option<Self> {
-        let value: Value = serde_json::from_str(text).ok()?;
-        let cwd = cwd_of_hook(text)?;
-        // 空は、hook の入力（`session_id_of_hook`）と同じく無いのと同じ
-        let session_id = value.get("session_id").and_then(Value::as_str).filter(|id| !id.is_empty()).map(str::to_string);
-        Some(Self { cwd, session_id })
+        let HookInput { cwd, session_id } = HookInput::parse(text);
+        Some(Self { cwd: cwd?, session_id })
     }
 }
 
@@ -130,9 +135,9 @@ mod tests {
     #[test]
     fn the_cwd_is_read_from_the_hook_input_and_only_when_absolute() {
         let input = r#"{"session_id":"a","cwd":"/w/feat","hook_event_name":"SessionStart","source":"startup"}"#;
-        assert_eq!(cwd_of_hook(input), Some(PathBuf::from("/w/feat")));
+        assert_eq!(HookInput::parse(input).cwd, Some(PathBuf::from("/w/feat")));
         for bad in ["", "nonsense", "{}", r#"{"cwd":3}"#, r#"{"cwd":""}"#, r#"{"cwd":"rel/dir"}"#, r#"{"cwd":"/a\u0000b"}"#, "[]"] {
-            assert_eq!(cwd_of_hook(bad), None, "{bad:?}");
+            assert_eq!(HookInput::parse(bad).cwd, None, "{bad:?}");
         }
     }
 
@@ -173,18 +178,18 @@ mod tests {
     #[test]
     fn the_new_directory_of_a_directory_change_wins_over_cwd() {
         let change = r#"{"hook_event_name":"CwdChanged","cwd":"/w/a/src","old_cwd":"/w/a","new_cwd":"/w/a/src"}"#;
-        assert_eq!(cwd_of_hook(change), Some(PathBuf::from("/w/a/src")));
-        assert_eq!(cwd_of_hook(r#"{"cwd":"/w/old","new_cwd":"/w/new"}"#), Some(PathBuf::from("/w/new")));
+        assert_eq!(HookInput::parse(change).cwd, Some(PathBuf::from("/w/a/src")));
+        assert_eq!(HookInput::parse(r#"{"cwd":"/w/old","new_cwd":"/w/new"}"#).cwd, Some(PathBuf::from("/w/new")));
         for unusable in [r#"{"cwd":"/w/old","new_cwd":"rel"}"#, r#"{"cwd":"/w/old","new_cwd":3}"#, r#"{"cwd":"/w/old","new_cwd":""}"#] {
-            assert_eq!(cwd_of_hook(unusable), Some(PathBuf::from("/w/old")), "{unusable}");
+            assert_eq!(HookInput::parse(unusable).cwd, Some(PathBuf::from("/w/old")), "{unusable}");
         }
     }
 
     #[test]
     fn the_session_id_of_a_hook_input_is_read_when_present() {
-        assert_eq!(session_id_of_hook(r#"{"session_id":"abc","cwd":"/w"}"#).as_deref(), Some("abc"));
+        assert_eq!(HookInput::parse(r#"{"session_id":"abc","cwd":"/w"}"#).session_id.as_deref(), Some("abc"));
         for bad in ["", "nonsense", "{}", r#"{"session_id":3}"#, r#"{"session_id":""}"#] {
-            assert_eq!(session_id_of_hook(bad), None, "{bad:?}");
+            assert_eq!(HookInput::parse(bad).session_id, None, "{bad:?}");
         }
     }
 
