@@ -1,14 +1,16 @@
 //! agents の view（一覧）の状態機械を、ランダムな操作の列で確かめる。
 //!
 //! 操作: 一覧の到着（成功・失敗）、j・k・o・Enter、行のクリック（並べ方の行を含む）、タイマー、時計を進める、
-//! タブの切り替え、セッションを見ている人の有無、保存した並べ方の読み込み、メニューから「ペインを閉じる」「worktree を削除」。
+//! タブの切り替え、セッションを見ている人の有無、保存した並べ方の読み込み、メニューから「ペインを閉じる」「worktree を削除」、
+//! `N` で開くピッカー（プロジェクトの到着、j・k・Esc・Enter、`agentctl workspace --focus` の答え）。
 //! 参照モデル: 受け取った一覧、並べ方（切り替え・手が要る順の安定ソート）、選択（Claude の識別子）、
 //! `agentctl list` の答え待ちの開始時刻と時計、ヒントの有無（クリックの行の数え方が変わる）を、実装を呼ばずに別に持つ。
 //! 不変条件: 画面は先頭（ヒントのあと）に並べ方の行が固定され、Claude の行が増えて画面に収まらなくても、並べ方の行は先頭にあり、
 //! 残りの行の中で表示範囲がずれて、選択中の Claude はいつも見える／並んでいる Claude は並べ方どおりの続きの範囲で、1 回ずつ／
 //! 反転しているのは、選択中の今いる Claude だけ（一覧から消えた Claude の選択は消える）／
 //! 答え待ちが 10 秒より若いあいだは新しい `agentctl list` を頼まない（待ちを諦める 10 秒は意図した仕様なので「同時に 1 つ」ではない）／
-//! 並べ方の行のクリックは `o` と同じ動きで選択を変えない／画面が変わったら「見た目が変わった」と言う。
+//! 並べ方の行のクリックは `o` と同じ動きで選択を変えない／画面が変わったら「見た目が変わった」と言う／
+//! ピッカーの Enter は、前に走らせた `agentctl workspace --focus` の答えが来るまで次を走らせない（ピッカーを開き直しても）。
 
 use crate::common::{agent, arrange, listed, running};
 use agentctl_agents::core::cmd::Cmd;
@@ -16,7 +18,7 @@ use agentctl_agents::core::model::Order;
 use agentctl_agents::core::roles::popup::Popup;
 use agentctl_agents::core::roles::view::View;
 use agentctl_agents::core::{Ev, Fx, Incoming, Outgoing};
-use agentctl_types::{AgentState, Call, Observation};
+use agentctl_types::{AgentState, Call, Observation, Project};
 use proptest::prelude::*;
 use proptest_state_machine::{prop_state_machine, ReferenceStateMachine, StateMachineTest};
 use zellij_plugin_kit::core::event::{Effect, Event, Key};
@@ -30,6 +32,8 @@ const POOL: [(&str, u64, u32); 6] =
 /// 画面の行数。Claude が 6 つ並ぶと入りきらず、スクロールとメニューが下にはみ出して上へずれる場合を通る。
 const ROWS: usize = 6;
 const LOCAL_PANES: [u32; 3] = [7, 8, 10];
+/// ピッカーに並ぶプロジェクト。
+const PROJECTS: [&str; 2] = ["/p/x", "/p/y"];
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Pick {
@@ -37,6 +41,9 @@ enum Pick {
     Up,
     Order,
     Enter,
+    /// `N`（ピッカーを開く）。
+    New,
+    Esc,
 }
 
 #[derive(Debug, Clone)]
@@ -52,6 +59,16 @@ enum Step {
     OrderLoaded(Option<Order>),
     CloseSelected,
     RemoveSelected,
+    ProjectsArrive,
+    /// 走らせた `agentctl workspace --focus` の答え（成功か失敗か）。
+    WorkspaceDone(bool),
+}
+
+/// 開いているピッカー。
+#[derive(Debug, Clone, Copy)]
+struct PickerModel {
+    loaded: bool,
+    selected: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -65,6 +82,9 @@ struct Model {
     unwatched: bool,
     hint: bool,
     clicks: u64,
+    picker: Option<PickerModel>,
+    /// 答えを待っている `agentctl workspace --focus` のリポジトリ。
+    opening: Option<String>,
 }
 
 /// 1 回の操作で頼むはずの `agentctl list` と、そのほかの効果。
@@ -76,6 +96,8 @@ struct Expect {
     focus_pane: Option<u32>,
     close: Option<(String, u32)>,
     remove: Option<String>,
+    projects: bool,
+    workspace: Option<String>,
 }
 
 fn rank(state: AgentState) -> u8 {
@@ -159,9 +181,30 @@ impl Model {
                 self.pending_since = None;
                 self.hint = true;
             }
+            Step::Press(pick) if self.picker.is_some() => {
+                self.hint = false;
+                let picker = self.picker.as_mut().expect("checked by the guard");
+                let last = if picker.loaded { PROJECTS.len() - 1 } else { 0 };
+                match pick {
+                    Pick::Down => picker.selected = (picker.selected + 1).min(last),
+                    Pick::Up => picker.selected = picker.selected.saturating_sub(1),
+                    Pick::Esc => self.picker = None,
+                    Pick::Enter if picker.loaded && self.opening.is_none() => {
+                        let repo = PROJECTS[picker.selected].to_string();
+                        self.opening = Some(repo.clone());
+                        expect.workspace = Some(repo);
+                    }
+                    Pick::Enter | Pick::Order | Pick::New => {}
+                }
+            }
             Step::Press(pick) => {
                 self.hint = false;
                 match pick {
+                    Pick::New => {
+                        self.picker = Some(PickerModel { loaded: false, selected: 0 });
+                        expect.projects = true;
+                    }
+                    Pick::Esc => {}
                     Pick::Down => self.move_selection(true),
                     Pick::Up => self.move_selection(false),
                     Pick::Order => self.toggle_order(&mut expect),
@@ -213,6 +256,16 @@ impl Model {
                 }
                 expect.list = self.poll();
             }
+            Step::ProjectsArrive => {
+                if let Some(picker) = &mut self.picker {
+                    *picker = PickerModel { loaded: true, selected: 0 };
+                }
+            }
+            Step::WorkspaceDone(ok) => {
+                self.picker = None;
+                self.opening = None;
+                self.hint = !ok;
+            }
         }
         expect
     }
@@ -233,6 +286,8 @@ impl ReferenceStateMachine for Model {
             unwatched: false,
             hint: false,
             clicks: 0,
+            picker: None,
+            opening: None,
         })
         .boxed()
     }
@@ -241,7 +296,14 @@ impl ReferenceStateMachine for Model {
         let state = prop_oneof![Just(AgentState::Working), Just(AgentState::Blocked), Just(AgentState::Idle), Just(AgentState::Unknown)];
         let list = prop::collection::vec(prop::option::of(state), POOL.len())
             .prop_map(|slots| Step::Listed(slots.into_iter().enumerate().filter_map(|(i, s)| s.map(|s| (i, s))).collect()));
-        let pick = prop_oneof![Just(Pick::Down), Just(Pick::Up), Just(Pick::Order), Just(Pick::Enter)];
+        let pick = prop_oneof![
+            3 => Just(Pick::Down),
+            3 => Just(Pick::Up),
+            3 => Just(Pick::Order),
+            3 => Just(Pick::Enter),
+            1 => Just(Pick::New),
+            1 => Just(Pick::Esc),
+        ];
         prop_oneof![
             4 => list,
             1 => Just(Step::ListFailed),
@@ -254,6 +316,8 @@ impl ReferenceStateMachine for Model {
             1 => prop::option::of(prop_oneof![Just(Order::Grouped), Just(Order::Priority)]).prop_map(Step::OrderLoaded),
             1 => Just(Step::CloseSelected),
             1 => Just(Step::RemoveSelected),
+            1 => Just(Step::ProjectsArrive),
+            1 => any::<bool>().prop_map(Step::WorkspaceDone),
         ]
         .boxed()
     }
@@ -265,7 +329,10 @@ impl ReferenceStateMachine for Model {
 
     fn preconditions(state: &Model, step: &Step) -> bool {
         match step {
-            Step::CloseSelected | Step::RemoveSelected => state.selected_exists(),
+            Step::CloseSelected | Step::RemoveSelected => state.picker.is_none() && state.selected_exists(),
+            Step::ClickLine(_) => state.picker.is_none(),
+            // 走らせていない workspace の答えは来ない
+            Step::WorkspaceDone(_) => state.opening.is_some(),
             _ => true,
         }
     }
@@ -338,6 +405,7 @@ impl StateMachineTest for Sut {
     fn apply(mut sut: Sut, _: &Model, step: Step) -> Sut {
         let now = sut.model.now;
         let line_clock = (sut.model.clicks + 1) * 1000;
+        let opening = sut.model.opening.clone();
         let expect = sut.model.step(&step);
         let after = sut.model.now;
         let view = &mut sut.view;
@@ -351,6 +419,25 @@ impl StateMachineTest for Sut {
             Step::Press(Pick::Up) => run(view, now, Event::Key(Key::Up)),
             Step::Press(Pick::Order) => run(view, now, press('o')),
             Step::Press(Pick::Enter) => run(view, now, Event::Key(Key::Enter)),
+            Step::Press(Pick::New) => run(view, now, press('N')),
+            Step::Press(Pick::Esc) => run(view, now, Event::Key(Key::Esc)),
+            Step::ProjectsArrive => {
+                let projects: Vec<Project> = PROJECTS
+                    .iter()
+                    .map(|path| Project {
+                        path: path.into(),
+                        name: path.rsplit('/').next().unwrap().into(),
+                        exists: true,
+                        ..Project::default()
+                    })
+                    .collect();
+                run(view, now, Event::CmdDone { cmd: Cmd::Agentctl(Call::Projects), result: Ok(serde_json::to_string(&projects).unwrap()) })
+            }
+            Step::WorkspaceDone(ok) => {
+                let repo = opening.expect("excluded by the precondition");
+                let result = if *ok { Ok(String::new()) } else { Err("exit 1: boom".into()) };
+                run(view, now, Event::CmdDone { cmd: Cmd::Agentctl(Call::Workspace { repo: repo.into() }), result })
+            }
             Step::ClickLine(line) => run(view, now, left_click(*line, line_clock)),
             Step::Timer => run(view, now, Event::Timer),
             Step::Advance(_) => Vec::new(),
@@ -405,6 +492,15 @@ impl StateMachineTest for Sut {
             expect.save_order,
             "saving the order after {step:?}"
         );
+        assert_eq!(effects.contains(&Effect::Run(Cmd::Agentctl(Call::Projects))), expect.projects, "listing the projects after {step:?}");
+        let workspaces: Vec<String> = effects
+            .iter()
+            .filter_map(|fx| match fx {
+                Effect::Run(Cmd::Agentctl(Call::Workspace { repo })) => Some(repo.display().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(workspaces, Vec::from_iter(expect.workspace), "opening a workspace after {step:?}");
         if !matches!(step, Step::CloseSelected | Step::RemoveSelected) {
             assert_eq!(
                 effect_of(&effects, |fx| match fx {
@@ -428,6 +524,14 @@ impl StateMachineTest for Sut {
         let drawn = drawn(&mut sut.view);
         assert!(dirty || drawn == sut.last_screen, "the screen changed after {step:?} but the view did not ask to be redrawn");
         sut.last_screen = drawn;
+        if let Some(picker) = sut.model.picker {
+            assert!(shown.shows("New workspace"), "the picker is open");
+            if picker.loaded {
+                let selected = shown.selected_line().map(str::to_string);
+                assert!(selected.is_some_and(|line| line.contains(PROJECTS[picker.selected])), "the chosen project is highlighted");
+            }
+            return sut;
+        }
         let top = usize::from(sut.model.hint);
         let name = if sut.model.order == Order::Grouped { "grouped" } else { "priority" };
         assert_eq!(shown.lines[top], format!("order: {name} ⇅"), "the order line leads the list");

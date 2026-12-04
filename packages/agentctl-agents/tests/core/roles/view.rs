@@ -486,6 +486,41 @@ fn n_lists_the_projects_that_exist_and_enter_opens_the_chosen_one_as_a_workspace
     assert!(!screen(&mut view, 20, 40).shows("New workspace"), "the picker closes once the workspace is opened");
 }
 
+fn projects_arrive(view: &mut View) {
+    let projects = [
+        Project { path: "/p/x".into(), name: "x".into(), exists: true, ..Project::default() },
+        Project { path: "/p/y".into(), name: "y".into(), exists: true, ..Project::default() },
+    ];
+    view.handle(Event::CmdDone { cmd: Cmd::Agentctl(Call::Projects), result: Ok(serde_json::to_string(&projects).unwrap()) });
+}
+
+fn opening(repo: &str) -> Fx {
+    Fx::Run(Cmd::Agentctl(Call::Workspace { repo: repo.into() }))
+}
+
+#[test]
+fn enter_in_the_picker_opens_one_workspace_until_agentctl_answers_whether_it_succeeds_or_fails() {
+    let mut view = running();
+    view.handle(press('N'));
+    projects_arrive(&mut view);
+    assert_eq!(view.handle(key(Key::Enter)), [opening("/p/x")]);
+    assert!(view.handle(key(Key::Enter)).is_empty(), "pressed again before agentctl answers");
+
+    // 開き直したピッカーからも、答えが来るまでは走らせない
+    view.handle(key(Key::Esc));
+    view.handle(press('N'));
+    projects_arrive(&mut view);
+    view.handle(press('j'));
+    assert!(view.handle(key(Key::Enter)).is_empty(), "the first one is still running");
+
+    for result in [Err("exit 1: boom".to_string()), Ok(String::new())] {
+        view.handle(Event::CmdDone { cmd: Cmd::Agentctl(Call::Workspace { repo: "/p/x".into() }), result });
+        view.handle(press('N'));
+        projects_arrive(&mut view);
+        assert_eq!(view.handle(key(Key::Enter)), [opening("/p/x")], "the answer lets the next one run");
+    }
+}
+
 #[test]
 fn the_project_list_can_be_left_with_escape_and_a_failure_to_list_is_shown() {
     let mut view = running();

@@ -53,6 +53,8 @@ pub struct View {
     picker: Option<Picker>,
     /// 新しいペインのために、ディレクトリを尋ねている端末と向き。
     awaiting_split: Option<(u32, Split)>,
+    /// ピッカーから走らせた `agentctl workspace --focus` の答えを待っているか。ピッカーを開き直しても、答えが来るまでは次を走らせない。
+    opening_workspace: bool,
     hint: Option<String>,
     collapsed: bool,
     lease: Option<FocusLease>,
@@ -424,8 +426,9 @@ impl View {
             Key::Esc => self.picker = None,
             Key::Down | Key::Char('j') => picker.selected = (picker.selected + 1).min(picker.projects.len().saturating_sub(1)),
             Key::Up | Key::Char('k') => picker.selected = picker.selected.saturating_sub(1),
-            Key::Enter if !picker.loading => {
+            Key::Enter if !picker.loading && !self.opening_workspace => {
                 if let Some(project) = picker.projects.get(picker.selected) {
+                    self.opening_workspace = true;
                     return vec![Fx::Run(Cmd::Agentctl(Call::Workspace { repo: project.path.clone() }))];
                 }
             }
@@ -499,6 +502,7 @@ impl View {
                 }
             }
             (Cmd::Agentctl(Call::Workspace { .. }), result) => {
+                self.opening_workspace = false;
                 self.picker = None;
                 self.hint = result.err();
             }
