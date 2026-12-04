@@ -1,6 +1,6 @@
 //! agents の view（一覧）の状態機械を、ランダムな操作の列で確かめる。
 //!
-//! 操作: 一覧の到着（成功・失敗）、j・k・o・Enter、行のクリック（並べ方の行を含む）、タイマー、時計を進める、
+//! 操作: 一覧の到着（成功・失敗）、j・k・o・Enter、行のクリック（並べ方の行を含む）、マウスのスクロール、タイマー、時計を進める、
 //! タブの切り替え、セッションを見ている人の有無、保存した並べ方の読み込み、メニューから「ペインを閉じる」「worktree を削除」、
 //! `N` で開くピッカー（プロジェクトの到着、j・k・Esc・Enter、`agentctl workspace --focus` の答え）。
 //! 参照モデル: 受け取った一覧、並べ方（切り替え・手が要る順の安定ソート）、選択（Claude の識別子）、
@@ -10,7 +10,8 @@
 //! 反転しているのは、選択中の今いる Claude だけ（一覧から消えた Claude の選択は消える）／
 //! 答え待ちが 10 秒より若いあいだは新しい `agentctl list` を頼まない（待ちを諦める 10 秒は意図した仕様なので「同時に 1 つ」ではない）／
 //! 並べ方の行のクリックは `o` と同じ動きで選択を変えない／画面が変わったら「見た目が変わった」と言う／
-//! ピッカーの Enter は、前に走らせた `agentctl workspace --focus` の答えが来るまで次を走らせない（ピッカーを開き直しても）。
+//! ピッカーの Enter は、前に走らせた `agentctl workspace --focus` の答えが来るまで次を走らせない（ピッカーを開き直しても）／
+//! ピッカーが開いているあいだのマウス（クリック・スクロール）は、裏の一覧の選択を動かさない。
 
 use crate::common::{agent, arrange, listed, running};
 use agentctl_agents::core::cmd::Cmd;
@@ -21,7 +22,7 @@ use agentctl_agents::core::{Ev, Fx, Incoming, Outgoing};
 use agentctl_types::{AgentState, Call, Observation, Project};
 use proptest::prelude::*;
 use proptest_state_machine::{prop_state_machine, ReferenceStateMachine, StateMachineTest};
-use zellij_plugin_kit::core::event::{Effect, Event, Key};
+use zellij_plugin_kit::core::event::{Effect, Event, Key, Mouse};
 use zellij_plugin_kit::core::role::Role;
 use zellij_plugin_kit::presentation::Draw;
 use zellij_plugin_kit::testing::{left_click, opened_menu, press, screen, tabs};
@@ -52,6 +53,8 @@ enum Step {
     ListFailed,
     Press(Pick),
     ClickLine(usize),
+    /// マウスのスクロール（true で下）。
+    Scroll(bool),
     Timer,
     Advance(u64),
     Activate(bool),
@@ -221,6 +224,12 @@ impl Model {
                     }
                 }
             }
+            // ピッカーはマウスで操作せず、裏の一覧にも渡さない
+            Step::ClickLine(_) | Step::Scroll(_) if self.picker.is_some() => self.clicks += 1,
+            Step::Scroll(down) => {
+                self.hint = false;
+                self.move_selection(*down);
+            }
             Step::ClickLine(line) => {
                 self.clicks += 1;
                 // 先頭がヒント（あれば）、次が並べ方の行、そのあとに Claude の行
@@ -309,6 +318,7 @@ impl ReferenceStateMachine for Model {
             1 => Just(Step::ListFailed),
             5 => pick.prop_map(Step::Press),
             3 => (0usize..9).prop_map(Step::ClickLine),
+            1 => any::<bool>().prop_map(Step::Scroll),
             2 => Just(Step::Timer),
             2 => (0u64..15).prop_map(Step::Advance),
             1 => any::<bool>().prop_map(Step::Activate),
@@ -330,7 +340,6 @@ impl ReferenceStateMachine for Model {
     fn preconditions(state: &Model, step: &Step) -> bool {
         match step {
             Step::CloseSelected | Step::RemoveSelected => state.picker.is_none() && state.selected_exists(),
-            Step::ClickLine(_) => state.picker.is_none(),
             // 走らせていない workspace の答えは来ない
             Step::WorkspaceDone(_) => state.opening.is_some(),
             _ => true,
@@ -439,6 +448,8 @@ impl StateMachineTest for Sut {
                 run(view, now, Event::CmdDone { cmd: Cmd::Agentctl(Call::Workspace { repo: repo.into() }), result })
             }
             Step::ClickLine(line) => run(view, now, left_click(*line, line_clock)),
+            Step::Scroll(true) => run(view, now, Event::Mouse(Mouse::ScrollDown)),
+            Step::Scroll(false) => run(view, now, Event::Mouse(Mouse::ScrollUp)),
             Step::Timer => run(view, now, Event::Timer),
             Step::Advance(_) => Vec::new(),
             Step::Activate(on) => {

@@ -438,6 +438,10 @@ impl View {
     }
 
     fn on_mouse(&mut self, mouse: Mouse) -> Vec<Fx> {
+        // ピッカーはマウスで操作しない。開いているあいだは、裏の一覧の選択も動かさない
+        if self.picker.is_some() {
+            return Vec::new();
+        }
         // 押した行は、ヒントを消す前の画面の行
         let clicked = match mouse {
             Mouse::RightClick { line } | Mouse::LeftClick { line, .. } => self.target_at(line),
