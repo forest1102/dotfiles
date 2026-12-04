@@ -19,9 +19,6 @@ pub fn run(ctx: &Ctx, args: &Input) -> Result<Output> {
     files.truncate(MAX_FILES);
     // remove は .gitignore されたファイルも worktree ごと消すため、件数だけ伝える
     let ignored = ctx.git.ignored_count(&repo.toplevel);
-    if ignored > 0 {
-        files.push(format!("{ignored} ignored files"));
-    }
     let branch_merged = repo.branch.as_deref().and_then(|branch| ctx.git.branch_merged(&repo.main_root, branch));
-    Output::of(&StatusCheck { dirty, files, branch_merged })
+    Output::of(&StatusCheck { dirty, files, ignored, branch_merged })
 }
