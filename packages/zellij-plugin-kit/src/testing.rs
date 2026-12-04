@@ -7,6 +7,7 @@ use crate::core::event::{Effect, Event, Key, Mouse};
 use crate::core::layout::{PaneRef, TabRef};
 use crate::core::popup::{Item, Kind, MenuResult, MenuSpec, Out, PopupState};
 use crate::core::role::Role;
+use crate::presentation::palette;
 use crate::presentation::text::strip_ansi;
 use crate::presentation::Draw;
 
@@ -58,19 +59,28 @@ pub fn right_click<C, I>(line: usize) -> Event<C, I> {
 
 pub struct Screen {
     pub lines: Vec<String>,
+    /// 色を含む、描かれたままの行。
+    pub raw: Vec<String>,
     pub selected: Vec<usize>,
 }
 
 pub fn screen<C, I, O>(role: &mut (impl Role<C, I, O> + Draw), rows: usize, cols: usize) -> Screen {
     role.handle(Event::Resize { rows, cols });
     let raw = role.draw(rows, cols);
+    let cursor = palette::bg(palette::SELECTED);
     Screen {
-        selected: raw.iter().enumerate().filter(|(_, line)| line.starts_with("\x1b[7m")).map(|(i, _)| i).collect(),
+        selected: raw.iter().enumerate().filter(|(_, line)| line.starts_with(&cursor)).map(|(i, _)| i).collect(),
         lines: raw.iter().map(|line| strip_ansi(line).trim_end().to_string()).collect(),
+        raw,
     }
 }
 
 impl Screen {
+    /// 文字が 1 つも描かれていない（色だけで塗られた画面を含む）。
+    pub fn is_blank(&self) -> bool {
+        self.lines.iter().all(String::is_empty)
+    }
+
     pub fn shows(&self, text: &str) -> bool {
         self.lines.iter().any(|line| line.contains(text))
     }

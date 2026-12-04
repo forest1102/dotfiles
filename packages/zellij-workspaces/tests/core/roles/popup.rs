@@ -1,4 +1,4 @@
-use crate::common::{arrange, URL};
+use crate::common::{arrange, sessions, URL};
 use zellij_plugin_kit::core::event::{Event, Key};
 use zellij_plugin_kit::core::popup::MenuResult;
 use zellij_plugin_kit::core::role::Role;
@@ -37,6 +37,7 @@ fn result_of(effects: &[Fx]) -> MenuResult {
 fn view() -> View {
     let mut view = View::default();
     arrange(&mut view, 1);
+    view.handle(sessions(&[], &[]));
     view
 }
 

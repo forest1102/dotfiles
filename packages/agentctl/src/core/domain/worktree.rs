@@ -2,9 +2,7 @@ use std::path::{Path, PathBuf};
 
 use anodized::spec;
 
-use super::config::expand_home;
-
-/// worktree を置く場所。`template` の `{repo}` `{repoName}` `{branch}` `{name}` と先頭の `~` を展開し、
+/// worktree を置く場所（`agentctl_types::worktree::place`）。`template` の `{repo}` `{repoName}` `{branch}` `{name}` と先頭の `~` を展開し、
 /// 相対パスはメインのルートからの相対にする。`branch` は有効なブランチ名（`..` を含まない）であること。
 #[spec(
     requires: main_root.is_absolute(),
@@ -20,13 +18,8 @@ use super::config::expand_home;
     ],
 )]
 pub fn path(template: &str, main_root: &Path, branch: &str, home: &Path) -> PathBuf {
-    let repo_name = main_root.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-    let expanded = template
-        .replace("{repo}", &main_root.to_string_lossy())
-        .replace("{repoName}", &repo_name)
-        .replace("{branch}", branch)
-        .replace("{name}", &branch.replace('/', "-"));
-    main_root.join(expand_home(Path::new(&expanded), home))
+    // 規則はサイドバー（zellij-workspaces）と共有する。ここには agentctl から見た契約だけを置く
+    agentctl_types::worktree::place(template, main_root, branch, home)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

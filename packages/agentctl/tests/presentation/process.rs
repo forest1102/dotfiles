@@ -36,6 +36,39 @@ fn without_json_an_error_goes_to_stderr_with_the_program_name_and_stdout_stays_e
     assert!(String::from_utf8_lossy(&output.stderr).starts_with("agentctl: "), "{}", String::from_utf8_lossy(&output.stderr));
 }
 
+/// `--` より後ろは、ほかのコマンドに渡す引数なので、そこにある `--json` では JSON にしない。
+#[test]
+fn a_json_flag_after_the_double_dash_does_not_turn_a_usage_error_into_json() {
+    let world = RealWorld::new();
+
+    let output = world.binary(&["nope", "--", "--json"]).output().unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty(), "{}", String::from_utf8_lossy(&output.stdout));
+    assert!(String::from_utf8_lossy(&output.stderr).starts_with("agentctl: "), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+/// pane-cwd は Claude Code の hook から呼ばれ、ヘルプのとおりいつも 0 で終わる（Claude を止めない）。
+#[test]
+fn pane_cwd_exits_with_0_and_warns_even_without_a_home_directory() {
+    let world = RealWorld::new();
+
+    for action in ["record", "forget"] {
+        let output = world
+            .binary(&["pane-cwd", action])
+            .env_remove("HOME")
+            .env("ZELLIJ_SESSION_NAME", "main")
+            .env("ZELLIJ_PANE_ID", "3")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+
+        assert_eq!(output.status.code(), Some(0), "{action}: {}", String::from_utf8_lossy(&output.stderr));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("HOME"), "{action}: {}", String::from_utf8_lossy(&output.stderr));
+    }
+}
+
 #[test]
 fn help_succeeds_even_without_a_home_directory() {
     let world = RealWorld::new();
@@ -193,4 +226,86 @@ fn it_reports_an_error_when_claude_cannot_be_started() {
     assert_eq!(output.status.code(), Some(1));
     let error: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(error["error"]["kind"], "io");
+}
+
+#[test]
+fn the_recording_hook_writes_under_the_state_home_and_exits_0_even_for_broken_input() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let world = RealWorld::new();
+    let state = world.root.join("state");
+    let run = |stdin: &str, sub: &str| {
+        let mut child = world
+            .binary(&["pane-cwd", sub])
+            .env("XDG_STATE_HOME", &state)
+            .env("ZELLIJ_SESSION_NAME", "main")
+            .env("ZELLIJ_PANE_ID", "3")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let file = state.join("agentctl/panes/main/3");
+
+    let content = || std::fs::read_to_string(&file).ok().and_then(|text| serde_json::from_str::<Value>(&text).ok());
+    let expected = json!({"cwd": "/w/feat", "session_id": "s1"});
+
+    let ok = run(r#"{"session_id":"s1","cwd":"/w/feat"}"#, "record");
+    assert_eq!((ok.status.code(), content()), (Some(0), Some(expected.clone())));
+
+    let broken = run("not json", "record");
+    assert_eq!((broken.status.code(), content()), (Some(0), Some(expected.clone())));
+    assert!(broken.stdout.is_empty() && !broken.stderr.is_empty());
+
+    let other = run(r#"{"session_id":"s2","cwd":"/w/x"}"#, "forget");
+    assert_eq!((other.status.code(), content()), (Some(0), Some(expected)), "another session's end keeps it");
+
+    let forgotten = run(r#"{"session_id":"s1","cwd":"/w/feat"}"#, "forget");
+    assert_eq!((forgotten.status.code(), file.exists()), (Some(0), false));
+}
+
+/// hook の `command` は Claude Code がシェルで実行する。空白や `'` を含むパスのプログラムも、1 語として動く。
+#[test]
+fn the_hook_command_runs_under_sh_when_the_program_path_has_spaces_and_quotes() {
+    use crate::common::real::script_in;
+    let world = RealWorld::new();
+    let seen = world.root.join("seen");
+    let dir = world.root.join("my dir/it's");
+    let program = script_in(&dir, "agentctl", &format!("printf '%s\\n' \"$@\" > '{}'", seen.display()));
+    let settings: Value = serde_json::from_str(&agentctl::core::domain::pane_cwd::hook_settings(program.to_str().unwrap())).unwrap();
+
+    for (event, sub) in [("SessionStart", "record"), ("SessionEnd", "forget")] {
+        let command = settings["hooks"][event][0]["hooks"][0]["command"].as_str().unwrap();
+        let status = std::process::Command::new("sh").args(["-c", command]).status().unwrap();
+
+        assert!(status.success(), "{command}");
+        assert_eq!(std::fs::read_to_string(&seen).unwrap(), format!("pane-cwd\n{sub}\n"), "{command}");
+        std::fs::remove_file(&seen).unwrap();
+    }
+}
+
+#[test]
+fn a_claude_given_the_hooks_is_marked_with_its_pane_and_only_a_claude_in_that_pane_gets_no_hooks() {
+    let world = RealWorld::new();
+    let repo = world.repo("repo");
+    let out = world.root.join("claude.out");
+    let claude = world.script("claude", &format!("printf '%s\\n' \"$#\" \"${{AGENTCTL_PANE_CWD_HOOKED-UNSET}}\" > '{}'", out.display()));
+    let start = |marked: Option<&str>| {
+        let mut command = world.binary(&["run-claude", "--cwd", p(&repo.path), "--", "-x"]);
+        command.env("AGENTCTL_CLAUDE_BIN", &claude).env("XDG_STATE_HOME", world.root.join("state"));
+        command.env("ZELLIJ_SESSION_NAME", "main").env("ZELLIJ_PANE_ID", "3");
+        if let Some(mark) = marked {
+            command.env("AGENTCTL_PANE_CWD_HOOKED", mark);
+        }
+        assert!(command.status().unwrap().success());
+        std::fs::read_to_string(&out).unwrap().lines().map(str::to_string).collect::<Vec<_>>()
+    };
+
+    assert_eq!(start(None), ["3", "main/3"], "--settings <json> -x, and the mark of this pane");
+    assert_eq!(start(Some("main/3")), ["1", "main/3"], "a claude inside it: -x only; the mark is inherited, not added");
+    assert_eq!(start(Some("other/3")), ["3", "main/3"], "a mark leaked into another session is not ours");
+    assert_eq!(start(Some("main/4")), ["3", "main/3"], "nor is one of another pane");
 }

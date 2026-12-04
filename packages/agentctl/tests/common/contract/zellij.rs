@@ -1,6 +1,7 @@
 use std::time::Duration;
 
-use agentctl::core::ports::zellij::{PaneInfo, Zellij};
+use agentctl::core::domain::pane::PaneInfo;
+use agentctl::core::ports::zellij::Zellij;
 
 pub trait ZellijHarness {
     type Z: Zellij;
@@ -50,6 +51,8 @@ pub fn zellij_contract<H: ZellijHarness>(make: impl Fn() -> H) {
     assert!(zellij.list_panes("agentctl-test-no-such-session").is_err());
     zellij.focus_pane(&name, first[0].id).unwrap();
     assert!(zellij.focus_pane(&name, 9999).is_err());
+    // 受け手のプラグインがいなくても、送るのは成功する（待ち続けない）
+    zellij.pipe(Some(&name), "agentctl-test-pipe", r#"{"pane":0,"cwd":null}"#).unwrap();
 
     h.add_pane(&name);
     assert!(eventually(|| terminals(zellij, &name).len() > first.len()));

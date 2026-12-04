@@ -2,8 +2,8 @@ use std::path::{Path, PathBuf};
 
 use clap::Parser;
 use nvw::{
-    init_environment, main_root_from_git_common_dir, sanitize_worktree_name, trim_line_endings,
-    worktree_add_args, worktree_path, Cli,
+    init_environment, main_root, sanitize_worktree_name, trim_line_endings, worktree_add_args,
+    worktree_path, Cli,
 };
 
 #[test]
@@ -58,9 +58,22 @@ fn uses_fallback_for_empty_sanitized_name() {
 }
 
 #[test]
-fn derives_main_root_from_git_common_dir() {
+fn the_main_root_of_an_ordinary_repository_comes_from_the_paths_alone() {
+    // メインの中では git dir と common dir が同じ。linked worktree では common dir が `.git`
     assert_eq!(
-        main_root_from_git_common_dir(Path::new("/repo/.git")),
+        main_root(
+            Path::new("/repo"),
+            Path::new("/repo/.git"),
+            Path::new("/repo/.git")
+        ),
+        Some(PathBuf::from("/repo"))
+    );
+    assert_eq!(
+        main_root(
+            Path::new("/w/feat"),
+            Path::new("/repo/.git/worktrees/feat"),
+            Path::new("/repo/.git")
+        ),
         Some(PathBuf::from("/repo"))
     );
 }

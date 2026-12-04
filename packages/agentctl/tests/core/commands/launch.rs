@@ -151,13 +151,11 @@ fn it_opens_a_tab_named_after_the_worktree_running_claude_and_a_neovim_on_the_re
     assert_eq!(tabs.len(), 1);
     let tab = &tabs[0];
     assert_eq!((tab.name.as_str(), &tab.cwd), ("feat-x", &wt));
-    assert_eq!(
-        tab.layout.commands(),
-        [
-            vec!["agentctl".to_string(), "run-claude".into(), "--cwd".into(), p(&wt).into()],
-            vec!["nvim".to_string(), "--listen".into(), out["nvim_socket"].as_str().unwrap().into(), ".".into()],
-        ]
-    );
+    let commands = tab.layout.commands();
+    assert_eq!(commands.len(), 2);
+    assert_eq!(commands[0], ["agentctl", "run-claude", "--cwd", p(&wt), "--then-shell"]);
+    assert_eq!(tab.layout.pane_property("agentctl", "cwd").as_deref(), Some(p(&wt)));
+    assert_eq!(commands[1], ["nvim", "--listen", out["nvim_socket"].as_str().unwrap(), "."], "Neovim keeps its own command pane");
     assert_eq!(tab.layout.plugins(), sidebar_frame());
     assert_eq!(out["tab_id"], 1, "the id Zellij gave the tab");
 }
@@ -208,6 +206,26 @@ fn it_refuses_a_socket_directory_too_long_for_a_unix_socket_before_creating_anyt
     assert!(!world.exists(&repo.path.join(".claude")));
 }
 
+/// ソケットの名前はハッシュで長さが決まっているので、収まるかは置き場の長さだけで決まる。
+/// 置き場が `/` と 75 文字なら、ソケットのパスは 76 + `/nvim-<16 桁>.sock` の 27 で上限の 103 バイトちょうど。
+#[test]
+fn the_socket_directory_may_be_as_long_as_a_unix_socket_allows_and_no_longer() {
+    let mut world = World::new();
+    let repo = world.repo("repo");
+    world.socket_dir = PathBuf::from(format!("/{}", "s".repeat(75)));
+
+    let out = launch(&world, &repo.path, "new", "feat", &[]).json();
+
+    assert_eq!(out["nvim_socket"].as_str().unwrap().len(), 103);
+
+    world.socket_dir = PathBuf::from(format!("/{}", "s".repeat(76)));
+    let run = launch(&world, &repo.path, "new", "other", &[]);
+
+    assert_eq!(run.kind(), Kind::Invalid);
+    assert!(run.error().message.contains("104 bytes"), "{}", run.error().message);
+    assert_eq!(repo.branches(), ["feat", "main"]);
+}
+
 #[test]
 fn it_removes_a_stale_socket_left_by_a_neovim_that_is_gone() {
     let world = World::new();
@@ -235,6 +253,23 @@ fn it_keeps_a_socket_that_a_running_neovim_listens_on() {
 
     assert_eq!(again.socket, first.socket);
     assert!(world.exists(&again.socket));
+}
+
+#[test]
+fn it_keeps_a_socket_under_a_directory_with_a_space_that_a_running_neovim_listens_on() {
+    // ソケットの置き場は $HOME/.cache の下なので、ホームに空白があればソケットのパスにも入る
+    let mut world = World::new();
+    world.socket_dir = PathBuf::from("/Users/a b/.cache/agentctl/sockets");
+    let repo = world.repo("repo");
+    let first = world.launch(&repo, "feat");
+    first.neovim_started();
+    world.run(&["remove", "--path", p(&first.path), "--force", "--delete-branch"]).json();
+    world.zellij.session("work").nvim(0, &repo.path, &first.socket);
+
+    let again = world.launch(&repo, "feat");
+
+    assert_eq!(again.socket, first.socket);
+    assert!(world.exists(&again.socket), "the socket of the running Neovim must not be removed");
 }
 
 #[test]

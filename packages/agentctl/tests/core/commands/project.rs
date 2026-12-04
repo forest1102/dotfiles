@@ -64,6 +64,22 @@ fn the_projects_you_add_are_kept_in_projects_toml_next_to_the_config() {
     assert!(saved.contains(p(&mine)), "{saved}");
 }
 
+/// `CLAUDE_CONFIG_DIR` に渡す値なので、`~` を残したり、実行した場所によって意味が変わる相対パスのまま保存したりしない。
+#[test]
+fn add_saves_the_account_directory_with_the_tilde_expanded_and_relative_to_where_it_ran() {
+    let world = World::new();
+    let mine = world.plain_dir("mine");
+    let theirs = world.plain_dir("theirs");
+    let saved = || world.files.text(&world.config_dir_file("projects.toml")).unwrap();
+
+    world.run(&["project", "add", p(&mine), "--config-dir", "~/.claude-mine"]).json();
+    world.run(&["project", "add", p(&theirs), "--config-dir", "accounts/theirs"]).json();
+
+    assert!(saved().contains(&format!("\"{}\"", p(&world.home.join(".claude-mine")))), "{}", saved());
+    assert!(saved().contains(&format!("\"{}\"", p(&world.root.join("accounts/theirs")))), "{}", saved());
+    assert!(!saved().contains('~'), "{}", saved());
+}
+
 #[test]
 fn add_expands_a_tilde_in_the_path() {
     let world = World::new();
@@ -144,4 +160,23 @@ fn list_shows_the_nix_projects_and_yours() {
     let sources: Vec<(&str, &str)> =
         list.as_array().unwrap().iter().map(|p| (p["name"].as_str().unwrap(), p["source"].as_str().unwrap())).collect();
     assert_eq!(sources, [("managed", "nix"), ("mine", "user")]);
+}
+
+/// add と remove は、設定（config.toml と projects.toml）をそれぞれ 1 回だけ読み、保存したあとの一覧は読み直さずに作る。
+#[test]
+fn add_and_remove_read_the_config_and_your_projects_once() {
+    let world = World::new();
+    let managed = world.plain_dir("managed");
+    nix_project(&world, &managed);
+    let mine = world.plain_dir("mine");
+    let projects = world.config_dir_file("projects.toml");
+
+    for args in [["project", "add", p(&mine)], ["project", "remove", p(&mine)]] {
+        let (config_before, projects_before) = (world.files.reads_of(&world.config_file), world.files.reads_of(&projects));
+
+        world.run(&args).json();
+
+        assert_eq!(world.files.reads_of(&world.config_file) - config_before, 1, "{args:?}: config.toml");
+        assert_eq!(world.files.reads_of(&projects) - projects_before, 1, "{args:?}: projects.toml");
+    }
 }

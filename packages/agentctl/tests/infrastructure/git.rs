@@ -128,3 +128,133 @@ fn files_with_quoted_names_are_listed_without_the_quotes() {
 
     assert_eq!(RealGit.changed_files(&wt).unwrap(), ["new file.txt"]);
 }
+
+#[test]
+fn a_renamed_file_is_listed_once_by_its_new_path() {
+    let world = RealWorld::new();
+    let (_, wt) = add_worktree(&world, "feat", "HEAD");
+    write(&wt.join("a b.txt"), "x\n");
+    git(&wt, &["add", "a b.txt"]);
+    commit_in(&wt, "add");
+    git(&wt, &["mv", "a b.txt", "c d.txt"]);
+
+    assert_eq!(RealGit.changed_files(&wt).unwrap(), ["c d.txt"]);
+}
+
+#[test]
+fn a_path_with_japanese_or_quote_characters_is_listed_as_it_is() {
+    let world = RealWorld::new();
+    let (_, wt) = add_worktree(&world, "feat", "HEAD");
+    write(&wt.join("日本語のファイル.txt"), "x");
+    write(&wt.join("say \"hi\" \\ there.txt"), "x");
+
+    let mut changed = RealGit.changed_files(&wt).unwrap();
+    changed.sort();
+
+    assert_eq!(changed, ["say \"hi\" \\ there.txt", "日本語のファイル.txt"]);
+}
+
+#[test]
+fn an_untracked_directory_is_still_one_entry() {
+    let world = RealWorld::new();
+    let (_, wt) = add_worktree(&world, "feat", "HEAD");
+    write(&wt.join("dd/a.txt"), "x");
+    write(&wt.join("dd/b.txt"), "x");
+
+    assert_eq!(RealGit.changed_files(&wt).unwrap(), ["dd/"]);
+}
+
+/// submodule、--separate-git-dir、bare のリポジトリと、それぞれの linked worktree。
+struct Layouts {
+    world: RealWorld,
+}
+
+impl Layouts {
+    fn new() -> Self {
+        let world = RealWorld::new();
+        let root = world.root.clone();
+        let sub = world.repo("sub");
+        let sup = world.repo("super");
+        git(&sup.path, &["-c", "protocol.file.allow=always", "submodule", "add", p(&sub.path), "s"]);
+        git(&sup.path.join("s"), &["worktree", "add", "-b", "w", p(&root.join("swt"))]);
+        git(&root, &["init", "-b", "main", "--separate-git-dir", p(&root.join("store.git")), "sep"]);
+        commit_in(&root.join("sep"), "initial");
+        git(&root.join("sep"), &["worktree", "add", "-b", "w", p(&root.join("sepwt"))]);
+        git(&root, &["clone", "--bare", p(&sub.path), "proj/.bare"]);
+        git(&root.join("proj/.bare"), &["worktree", "add", p(&root.join("proj/feat"))]);
+        Self { world }
+    }
+
+    fn at(&self, path: &str) -> PathBuf {
+        self.world.root.join(path)
+    }
+}
+
+fn p(path: &Path) -> &str {
+    path.to_str().unwrap()
+}
+
+#[test]
+fn the_main_root_of_a_submodule_is_the_submodules_working_tree_from_its_main_and_its_linked_worktrees() {
+    let layouts = Layouts::new();
+
+    for place in ["super/s", "swt"] {
+        let repo = RealGit.repo(&layouts.at(place)).unwrap();
+        assert_eq!(repo.main_root, layouts.at("super/s"), "{place}");
+        assert_eq!(repo.toplevel, layouts.at(place), "{place}");
+    }
+}
+
+#[test]
+fn a_repository_with_a_separate_git_dir_has_its_main_root_only_from_inside_the_main_worktree() {
+    let layouts = Layouts::new();
+
+    assert_eq!(RealGit.repo(&layouts.at("sep")).unwrap().main_root, layouts.at("sep"));
+    // git dir にはメインの worktree の場所が残らないので、linked worktree からは誤ったパスを返さずに断る
+    assert_eq!(RealGit.repo(&layouts.at("sepwt")), None);
+}
+
+#[test]
+fn a_worktree_of_a_bare_repository_keeps_the_directory_holding_the_bare_repository_as_its_main_root() {
+    let layouts = Layouts::new();
+
+    assert_eq!(RealGit.repo(&layouts.at("proj/feat")).unwrap().main_root, layouts.at("proj"));
+}
+
+#[test]
+fn the_main_worktree_of_a_submodule_is_not_removed() {
+    let layouts = Layouts::new();
+    let submodule = layouts.at("super/s");
+
+    let output = layouts.world.binary(&["remove", "--json", "--path", p(&submodule)]).output().unwrap();
+
+    let error: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(error["error"]["kind"], "invalid", "{error}");
+    assert!(error["error"]["message"].as_str().unwrap().contains("main worktree"), "{error}");
+    assert!(submodule.join(".git").exists());
+}
+
+/// `agentctl list` は 2 秒ごとに cwd ごとの `repo()` を呼ぶので、ふつうのリポジトリでは git の起動を増やさない。
+#[test]
+fn finding_the_repository_of_an_ordinary_repository_runs_git_once() {
+    let world = RealWorld::new();
+    let (repo, wt) = add_worktree(&world, "feat", "HEAD");
+    let real_git = Command::new("sh").args(["-c", "command -v git"]).output().unwrap();
+    let real_git = String::from_utf8_lossy(&real_git.stdout).trim().to_string();
+    let log = world.root.join("git.log");
+    let bin = world.root.join("counting-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    crate::common::real::script_in(&bin, "git", &format!("printf '%s\\n' \"$*\" >> '{}'\nexec '{real_git}' \"$@\"", log.display()));
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+
+    for (place, refused) in [(&repo.path, true), (&wt, false)] {
+        std::fs::remove_file(&log).ok();
+        let output = world.binary(&["status-check", "--json", "--path", p(place)]).env("PATH", &path).output().unwrap();
+        assert_eq!(!output.status.success(), refused, "{}", String::from_utf8_lossy(&output.stdout));
+
+        let calls = std::fs::read_to_string(&log).unwrap();
+        let finding: Vec<&str> =
+            calls.lines().filter(|call| call.contains("--git-common-dir") || call.contains("--show-toplevel")).collect();
+        assert_eq!(finding.len(), 1, "{}: {calls}", place.display());
+    }
+}

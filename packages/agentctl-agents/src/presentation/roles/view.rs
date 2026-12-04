@@ -1,22 +1,24 @@
 use agentctl_types::{AgentState, Observation};
 use zellij_plugin_kit::presentation::list::{draw_list, Line};
-use zellij_plugin_kit::presentation::text::{Seg, Style};
+use zellij_plugin_kit::presentation::palette::{FOAM, GOLD, LOVE, PANEL, SUBTLE};
+use zellij_plugin_kit::presentation::text::{blank, Seg, Style};
 use zellij_plugin_kit::presentation::Draw;
 
 use crate::core::model::{work_title, Order};
 use crate::core::roles::view::{Picker, Screen, View};
+use crate::core::shep::{uptime, ShepProcess};
 
-fn state_color(state: AgentState) -> &'static str {
+fn state_style(state: AgentState) -> Style {
     match state {
-        AgentState::Working => "32",
-        AgentState::Blocked => "31;1",
-        AgentState::Idle => "33",
-        AgentState::Unknown => "90",
+        AgentState::Working => Style::Fg(FOAM),
+        AgentState::Blocked => Style::BoldFg(LOVE),
+        AgentState::Idle => Style::Fg(GOLD),
+        AgentState::Unknown => Style::Fg(SUBTLE),
     }
 }
 
 fn text_line(text: &str, style: Style) -> Line {
-    Line { segs: vec![Seg::new(text, style)], selected: false }
+    Line::new(vec![Seg::new(text, style)], false)
 }
 
 fn order_line(order: Order) -> Line {
@@ -31,7 +33,7 @@ fn order_line(order: Order) -> Line {
 fn agent_line(agent: &Observation, current: bool, selected: bool) -> Line {
     let branch = agent.branch.as_deref().filter(|branch| !branch.is_empty());
     let place = agent.cwd.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-    let mut segs = vec![Seg::new(agent.state.glyph(), Style::Color(state_color(agent.state)))];
+    let mut segs = vec![Seg::new(agent.state.glyph(), state_style(agent.state))];
     // 幅が足りないときは右から切れるので、タイトルが最後まで残る
     match work_title(&agent.title) {
         Some(title) => {
@@ -46,7 +48,21 @@ fn agent_line(agent: &Observation, current: bool, selected: bool) -> Line {
     if !current {
         segs.push(Seg::new(format!(" {}", agent.zellij_session), Style::Dim));
     }
-    Line { segs, selected }
+    Line::new(segs, selected)
+}
+
+/// shep の節の見出し。押すと shep の TUI が開く。
+fn shep_title_line() -> Line {
+    text_line("shep ↗", Style::Dim)
+}
+
+/// shep が動かしているもの 1 つ。状態の印、名前、短い id と動いている時間（薄く）。
+fn shep_line(process: &ShepProcess, selected: bool) -> Line {
+    let (glyph, style) = if process.crashed() { ("!", Style::BoldFg(LOVE)) } else { ("●", Style::Fg(FOAM)) };
+    let mut segs = vec![Seg::new(glyph, style), Seg::new(format!(" {}", process.label()), Style::Plain)];
+    segs.extend(process.feature_short_id.as_ref().map(|id| Seg::new(format!(" {id}"), Style::Dim)));
+    segs.extend(process.uptime_ms.map(|ms| Seg::new(format!(" {}", uptime(ms)), Style::Dim)));
+    Line::new(segs, selected)
 }
 
 fn picker_lines(picker: &Picker) -> Vec<Line> {
@@ -56,7 +72,7 @@ fn picker_lines(picker: &Picker) -> Vec<Line> {
     }
     for (i, project) in picker.projects.iter().enumerate() {
         let segs = vec![Seg::new(project.name.as_str(), Style::Plain), Seg::new(format!(" {}", project.path.display()), Style::Dim)];
-        lines.push(Line { segs, selected: i == picker.selected });
+        lines.push(Line::new(segs, i == picker.selected));
     }
     lines
 }
@@ -64,15 +80,15 @@ fn picker_lines(picker: &Picker) -> Vec<Line> {
 impl Draw for View {
     fn draw(&self, rows: usize, cols: usize) -> Vec<String> {
         match self.screen() {
-            Screen::Collapsed => Vec::new(),
+            Screen::Collapsed => vec![blank(cols, Some(PANEL)); rows],
             Screen::Picker { hint, picker } => {
                 let header: Vec<Line> = hint.map(|hint| text_line(hint, Style::Dim)).into_iter().collect();
                 let body = picker_lines(picker);
                 // 選択中のプロジェクトは、題名と読み込み中の行のあとに並ぶ
                 let selected = (!picker.projects.is_empty()).then(|| picker.selected + body.len() - picker.projects.len());
-                draw_list(&header, &body, selected, rows, cols)
+                draw_list(&header, &body, selected, rows, cols, Some(PANEL))
             }
-            Screen::List { hint, order, agents, selected } => {
+            Screen::List { hint, order, agents, shep, selected } => {
                 let mut header: Vec<Line> = hint.map(|hint| text_line(hint, Style::Dim)).into_iter().collect();
                 header.push(order_line(order));
                 let mut body: Vec<Line> =
@@ -80,7 +96,13 @@ impl Draw for View {
                 if body.is_empty() {
                     body.push(text_line("(no agents)", Style::Dim));
                 }
-                draw_list(&header, &body, selected, rows, cols)
+                // 並びは core の `View::body` と同じ（見出しのあとに shep の行）
+                if !shep.is_empty() {
+                    body.push(shep_title_line());
+                    let first = body.len();
+                    body.extend(shep.iter().enumerate().map(|(i, process)| shep_line(process, selected == Some(first + i))));
+                }
+                draw_list(&header, &body, selected, rows, cols, Some(PANEL))
             }
         }
     }
@@ -120,6 +142,25 @@ mod tests {
         a.title = "✳ Fix".into();
         a.branch = None;
         assert_eq!(text(&agent_line(&a, true, false)), "● Fix proj7");
+    }
+
+    #[test]
+    fn a_shep_line_shows_the_state_the_name_the_short_id_and_the_uptime() {
+        let mut process: ShepProcess = serde_json::from_str(
+            r#"{"kind":"feature-agent","pid":3,"state":"running","featureName":"Sidebar","featureShortId":"c07c088e","uptimeMs":75391}"#,
+        )
+        .unwrap();
+        let line = shep_line(&process, false);
+        assert_eq!(text(&line), "● Sidebar c07c088e 1m");
+        assert!(line.segs[0].style == Style::Fg(FOAM));
+        assert!(line.segs[2..].iter().all(|seg| seg.style == Style::Dim));
+        process.state = "crashed".into();
+        process.uptime_ms = None;
+        process.feature_short_id = None;
+        let line = shep_line(&process, true);
+        assert_eq!(text(&line), "! Sidebar");
+        assert!(line.segs[0].style == Style::BoldFg(LOVE));
+        assert!(line.selected);
     }
 
     #[test]

@@ -1,10 +1,10 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use serde::Serialize;
 
 use super::list::{live_sessions, panes_of};
 use super::{config, open_tab, require_zellij, Ctx, Output};
-use crate::core::domain::nvim::{listen_socket, nvim_socket};
+use crate::core::domain::nvim::{listens_on, nvim_socket};
 use crate::core::domain::{naming, worktree};
 use crate::core::error::{Error, Result};
 
@@ -59,17 +59,18 @@ pub fn run(ctx: &Ctx, args: &Input) -> Result<Output> {
     let opened = (|| {
         // ソケットは、あとで `open` が worktree のパスだけから同じ名前を求められるよう、実体のパスから決める
         let real = ctx.files.resolve(&path)?;
-        let socket = nvim_socket(ctx.socket_dir, &real).map_err(Error::invalid)?;
+        let socket = nvim_socket(ctx.socket_dir, &real)
+            .expect("the socket name has a fixed length, so the check before creating the worktree holds for any path");
         ctx.files.private_dir(ctx.socket_dir, ctx.home)?;
         // 前の Neovim が残したソケットは、待ち受けに失敗させるので消す。ただし、まだ生きている Neovim のものは消さない
         let sessions = live_sessions(ctx).unwrap_or_default();
         let in_use = panes_of(ctx, &sessions)
             .iter()
-            .any(|(_, pane)| pane.pane_command.as_deref().and_then(listen_socket).is_some_and(|listened| Path::new(listened) == socket));
+            .any(|(_, pane)| pane.pane_command.as_deref().is_some_and(|command| listens_on(command, &socket.to_string_lossy())));
         if !in_use {
             ctx.files.remove_file(&socket);
         }
-        let name = path.file_name().map_or_else(|| branch.clone(), |name| name.to_string_lossy().into_owned());
+        let name = naming::leaf_name(&path).unwrap_or_else(|| branch.clone());
         let tab_id = open_tab(ctx, &name, &path, Some(&socket), args.focus || config.launch.focus)?;
         Ok((socket, tab_id))
     })();

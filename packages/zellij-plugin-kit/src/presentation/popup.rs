@@ -1,6 +1,7 @@
 use anodized::spec;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use super::palette::SELECTED;
 use super::text::{paint, strip_ansi, Seg, Style};
 use super::Draw;
 use crate::core::popup::{Button, PopupRow, PopupState, Stage, BUTTONS};
@@ -23,7 +24,7 @@ impl Draw for PopupState {
     )]
     fn draw(&self, rows: usize, cols: usize) -> Vec<String> {
         let inner = cols.saturating_sub(2);
-        let plain = |text: String, style| paint(&[Seg::new(text, style)], inner, false);
+        let plain = |text: String, style| paint(&[Seg::new(text, style)], inner, None);
         let dialog = self.spec.dialog;
         let mut lines: Vec<String> = self
             .rows()
@@ -39,7 +40,7 @@ impl Draw for PopupState {
                 PopupRow::Note(i) => plain(self.spec.notes[i].clone(), Style::Dim),
                 PopupRow::Item(i) => {
                     let segs = [Seg::new(format!(" {}", self.spec.items[i].label), Style::Plain)];
-                    paint(&segs, inner, i == self.selected && !matches!(self.stage, Stage::Checking))
+                    paint(&segs, inner, (i == self.selected && !matches!(self.stage, Stage::Checking)).then_some(SELECTED))
                 }
                 PopupRow::Prompt => plain("checking...".into(), Style::Bold),
                 PopupRow::Blank => String::new(),
@@ -71,7 +72,7 @@ impl PopupState {
             })
             .collect();
         let typed: String = kept.into_iter().rev().collect();
-        paint(&[Seg::new(format!(" {typed}"), Style::Bold)], inner, false)
+        paint(&[Seg::new(format!(" {typed}"), Style::Bold)], inner, None)
     }
 
     /// ボタンは `button_ranges` の桁に置く（クリックの当たり判定と同じ）。
@@ -80,10 +81,10 @@ impl PopupState {
         let mut at = 1;
         for ((button, range), (_, label)) in self.button_ranges().into_iter().zip(BUTTONS) {
             segs.push(Seg::new(" ".repeat(range.start - at), Style::Plain));
-            segs.push(Seg::new(label, if button == Button::Save { Style::Reverse } else { Style::Plain }));
+            segs.push(Seg::new(label, if button == Button::Save { Style::Highlight } else { Style::Plain }));
             at = range.end;
         }
-        paint(&segs, inner, false)
+        paint(&segs, inner, None)
     }
 }
 
@@ -92,6 +93,7 @@ mod tests {
     use super::*;
     use crate::core::event::Key;
     use crate::core::popup::{Item, Kind, MenuSpec, Out};
+    use crate::presentation::palette;
     use crate::testing::menu;
 
     fn screen(popup: &PopupState) -> String {
@@ -129,7 +131,7 @@ mod tests {
     #[test]
     fn exactly_the_selected_item_is_highlighted_and_only_while_choosing() {
         let highlighted = |popup: &PopupState| -> Vec<String> {
-            popup.draw(10, 40).iter().filter(|line| line.contains("\x1b[7m")).map(|line| strip_ansi(line)).collect()
+            popup.draw(10, 40).iter().filter(|line| line.contains(&palette::bg(SELECTED))).map(|line| strip_ansi(line)).collect()
         };
         let mut popup = PopupState::new(menu());
         assert_eq!(highlighted(&popup).len(), 1);
@@ -173,7 +175,7 @@ mod tests {
         assert!(lines[1].contains("rename tab") && !lines[1].contains("Rename"), "the title is the action, in lower case: {lines:?}");
         assert!(lines[3].starts_with("│ feat-x▏"), "one column of margin, the text, then the cursor: {:?}", lines[3]);
         assert!(lines[5].contains("↵ save") && lines[5].contains("^c clear") && lines[5].contains("esc cancel"), "{:?}", lines[5]);
-        assert!(raw[5].contains("\x1b[7m"), "the save button has the selection highlight of the list menus");
+        assert!(raw[5].contains(&palette::bg(SELECTED)), "the save button has the selection highlight of the list menus");
     }
 
     #[test]

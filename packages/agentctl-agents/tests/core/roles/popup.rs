@@ -1,6 +1,5 @@
 use crate::common::{agent, running, show};
 use agentctl_agents::core::cmd::Cmd;
-use agentctl_agents::core::keys::MenuTarget;
 use agentctl_agents::core::roles::popup::Popup;
 use agentctl_agents::core::roles::view::View;
 use agentctl_agents::core::{Ev, Fx};
@@ -64,7 +63,12 @@ fn removal_checks_the_worktree_first_and_a_dirty_unmerged_one_also_offers_force(
     assert_eq!(press(&mut popup, &[Key::Down, Key::Enter]), [Fx::Run(Cmd::Agentctl(Call::StatusCheck { path: "/work/proj7".into() }))]);
     assert!(screen(&mut popup, 20, 40).shows("checking..."));
 
-    let effects = popup.handle(status(&StatusCheck { dirty: true, files: vec!["x.rs".into()], branch_merged: Some(false) }));
+    let effects = popup.handle(status(&StatusCheck {
+        dirty: true,
+        files: vec!["x.rs".into()],
+        branch_merged: Some(false),
+        ..StatusCheck::default()
+    }));
     assert!(matches!(effects.as_slice(), [Fx::SetPopupSize { .. }]), "the menu is resized to its new choices");
     let shown = screen(&mut popup, 20, 40);
     assert!(shown.shows("dirty: 1 file(s)") && shown.shows("x.rs") && shown.shows("branch not merged"));
@@ -103,7 +107,7 @@ fn removing_a_dirty_worktree_checks_then_confirms_and_runs_the_removal_once() {
     let (menu, opened_at) = agent_menu(&mut view);
     let mut popup = Popup::new(menu, FROM_PANE);
     press(&mut popup, &[Key::Down, Key::Enter]);
-    popup.handle(status(&StatusCheck { dirty: true, files: vec!["x.rs".into()], branch_merged: Some(false) }));
+    popup.handle(status(&StatusCheck { dirty: true, files: vec!["x.rs".into()], branch_merged: Some(false), ..StatusCheck::default() }));
 
     let asked = result_of(&press(&mut popup, &[Key::Down, Key::Down, Key::Down, Key::Enter]));
     assert_eq!(asked.item, "", "nothing to run until confirmed");
@@ -127,8 +131,8 @@ fn removing_a_dirty_worktree_checks_then_confirms_and_runs_the_removal_once() {
 #[test]
 fn a_query_from_a_menu_that_is_not_about_an_agent_does_nothing() {
     let spec = MenuSpec {
-        target: serde_json::to_string(&MenuTarget::NewWorktree("/w".into())).unwrap(),
-        title: "New worktree".into(),
+        target: "not an agent".into(),
+        title: "Something else".into(),
         items: vec![Item::new("remove_check", "Check", Kind::Query { token: "t".into() })],
         ..MenuSpec::default()
     };

@@ -1,17 +1,19 @@
 mod machine;
+mod paint;
 
 use crate::common::{agent, arrange, listed, running, show, URL};
 use agentctl_agents::core::cmd::Cmd;
 use agentctl_agents::core::model::Order;
-use agentctl_agents::core::roles::popup::Popup;
 use agentctl_agents::core::roles::view::View;
-use agentctl_agents::core::roles::REFRESH_SECS;
+use agentctl_agents::core::roles::{REFRESH_SECS, SHEP_REFRESH_SECS};
 use agentctl_agents::core::{Ev, Fx, Incoming, Outgoing};
-use agentctl_types::{AgentState, Call, Observation, Project};
+use agentctl_types::{AgentState, Call, Observation, Project, Split};
 use zellij_plugin_kit::core::badges::Badges;
 use zellij_plugin_kit::core::event::{Event, Key, SidebarCmd};
 use zellij_plugin_kit::core::popup::MenuResult;
 use zellij_plugin_kit::core::role::Role;
+use zellij_plugin_kit::presentation::palette;
+use zellij_plugin_kit::presentation::text::strip_ansi;
 use zellij_plugin_kit::testing::{
     assert_effects, choose, left_click, opened_menu, panes, place, plugin, press, right_click, screen, tabs, terminal,
 };
@@ -63,7 +65,8 @@ fn a_list_that_cannot_be_read_keeps_the_rows_shows_why_and_the_next_good_list_cl
     view.handle(Event::CmdDone { cmd: Cmd::Agentctl(Call::List), result: Err("exit 127: agentctl: command not found".into()) });
     let failed = screen(&mut view, 20, 60);
     assert!(failed.shows("exit 127: agentctl: command not found") && failed.shows("wt/7"));
-    assert_effects(view.handle(Event::Timer), vec![Fx::SetTimeout(REFRESH_SECS), Fx::Run(Cmd::Agentctl(Call::List))]); // it tries again
+    // it tries again (and the first timer asks shep too)
+    assert_effects(view.handle(Event::Timer), vec![Fx::SetTimeout(REFRESH_SECS), Fx::Run(Cmd::Agentctl(Call::List)), Fx::Run(Cmd::ShepPs)]);
 
     view.handle(Event::CmdDone { cmd: Cmd::Agentctl(Call::List), result: Ok("not json".into()) });
     assert!(screen(&mut view, 20, 60).shows("agentctl list:"));
@@ -92,7 +95,11 @@ fn the_view_asks_agentctl_when_it_starts_and_on_a_timer_but_never_while_an_answe
         view.handle(Event::Granted),
         vec![Fx::SetSelectable(false), Fx::SetTimeout(REFRESH_SECS), Fx::Ext(Outgoing::LoadOrder), Fx::Run(Cmd::Agentctl(Call::List))],
     );
-    assert_eq!(view.handle(Event::Timer), [Fx::SetTimeout(REFRESH_SECS)], "still waiting for the first answer");
+    assert_eq!(
+        view.handle(Event::Timer),
+        [Fx::SetTimeout(REFRESH_SECS), Fx::Run(Cmd::ShepPs)],
+        "still waiting for agentctl's first answer; shep is asked on the timer"
+    );
     view.handle(listed(&[]));
     assert_effects(view.handle(Event::Timer), vec![Fx::SetTimeout(REFRESH_SECS), Fx::Run(Cmd::Agentctl(Call::List))]);
 }
@@ -119,7 +126,7 @@ fn a_session_nobody_watches_is_not_asked_and_a_stuck_request_is_given_up_after_1
     assert!(!view.handle(Event::Tabs(tabs(1))).contains(&Fx::Run(Cmd::Agentctl(Call::List))), "not even when its tab comes to the front");
 
     view.handle(Event::Ext(Incoming::Attached { clients: 1 }));
-    assert_effects(view.handle(Event::Timer), vec![Fx::SetTimeout(REFRESH_SECS), Fx::Run(Cmd::Agentctl(Call::List))]);
+    assert_effects(view.handle(Event::Timer), vec![Fx::SetTimeout(REFRESH_SECS), Fx::Run(Cmd::Agentctl(Call::List)), Fx::Run(Cmd::ShepPs)]);
     view.layout_mut().now = 109;
     assert_eq!(view.handle(Event::Timer), [Fx::SetTimeout(REFRESH_SECS)], "still waiting");
     view.layout_mut().now = 110;
@@ -127,11 +134,10 @@ fn a_session_nobody_watches_is_not_asked_and_a_stuck_request_is_given_up_after_1
 }
 
 #[test]
-fn closing_removing_or_launching_refreshes_the_list_at_once_and_a_failure_is_shown() {
+fn closing_or_removing_refreshes_the_list_at_once_and_a_failure_is_shown() {
     let cmds = [
         Cmd::ClosePane { session: "main".into(), pane_id: 7 },
         Cmd::Agentctl(Call::Remove { path: "/w".into(), delete_branch: false, force: false }),
-        Cmd::Agentctl(Call::Launch { cwd: "/w".into(), branch: "b".into() }),
     ];
     for cmd in cmds {
         let mut view = running();
@@ -418,61 +424,11 @@ fn when_the_menu_cannot_open_the_view_says_so_and_stops_trying() {
     assert!(screen(&mut view, 20, 32).shows("menu unavailable"));
 }
 
-fn ask_for_worktree_in(view: &mut View, cwd: &str) -> zellij_plugin_kit::core::popup::MenuSpec {
-    assert_eq!(view.handle(Event::Sidebar(SidebarCmd::NewWorktree)), [Fx::Ext(Outgoing::QueryCwd { pane_id: 10 })]);
-    opened_menu(&view.handle(Event::Ext(Incoming::Cwd { pane_id: 10, cwd: Some(cwd.into()) }))).expect("an input menu")
-}
-
 #[test]
-fn a_new_worktree_starts_from_the_directory_of_the_focused_pane() {
+fn creating_a_worktree_is_left_to_workspaces() {
     let mut view = running();
-    let spec = ask_for_worktree_in(&mut view, "/work/a");
-    assert!(spec.dialog, "it opens straight into the name");
-    assert_eq!(spec.notes, ["from a"]);
-    let (width, height) = spec.popup_size();
-    let shown = screen(&mut Popup::new(spec.clone(), 9), height, width);
-    assert!(shown.shows("new worktree") && shown.shows("from a"), "the dialog says what it is for and where from: {:?}", shown.lines);
-    let result = choose(&spec, "New worktree", Some("feat/x")).expect("an input item");
-    assert_eq!(
-        view.handle(Event::MenuResult(result)),
-        [Fx::Run(Cmd::Agentctl(Call::Launch { cwd: "/work/a".into(), branch: "feat/x".into() }))]
-    );
-}
-
-#[test]
-fn an_unusable_branch_name_is_explained_and_launches_nothing() {
-    let mut view = running();
-    for name in ["-x", "   "] {
-        let spec = ask_for_worktree_in(&mut view, "/work/a");
-        let result = choose(&spec, "New worktree", Some(name)).expect("an input item");
-        assert!(view.handle(Event::MenuResult(result)).is_empty(), "{name:?}");
-        assert!(screen(&mut view, 20, 60).shows("branch name"), "{name:?}");
-        view.handle(press('x'));
-    }
-}
-
-#[test]
-fn a_new_worktree_needs_a_known_directory_that_was_asked_for() {
-    let mut view = running();
+    assert!(view.handle(Event::Sidebar(SidebarCmd::NewWorktree)).is_empty());
     assert!(view.handle(Event::Ext(Incoming::Cwd { pane_id: 10, cwd: Some("/w".into()) })).is_empty(), "nobody asked");
-    view.handle(Event::Sidebar(SidebarCmd::NewWorktree));
-    assert!(view.handle(Event::Ext(Incoming::Cwd { pane_id: 10, cwd: None })).is_empty());
-    assert!(screen(&mut view, 20, 60).shows("cannot tell the directory"));
-}
-
-#[test]
-fn a_new_worktree_needs_a_focused_terminal_and_the_active_tab() {
-    let mut unfocused = View::default();
-    let mut own = plugin(9, URL);
-    own.y = 1;
-    place(&mut unfocused, "main", 9, tabs(1), panes(vec![(0, vec![own, terminal(10, 32, 0, false)])]));
-    assert!(unfocused.handle(Event::Sidebar(SidebarCmd::NewWorktree)).is_empty());
-    assert!(screen(&mut unfocused, 20, 60).shows("no terminal pane is focused"));
-
-    let mut background = running();
-    background.handle(Event::Tabs(tabs(2)));
-    assert!(background.handle(Event::Sidebar(SidebarCmd::NewWorktree)).is_empty());
-    assert!(!screen(&mut background, 20, 60).shows("no terminal pane"));
 }
 
 #[test]
@@ -527,7 +483,10 @@ fn the_collapse_keybind_hides_only_the_active_tabs_view() {
     let mut view = running();
     show(&mut view, &two_agents());
     assert_eq!(view.handle(Event::Sidebar(SidebarCmd::Collapse)), [Fx::SetCollapsed(true)]);
-    assert!(screen(&mut view, 20, 40).lines.is_empty());
+    let collapsed = screen(&mut view, 20, 40);
+    assert!(collapsed.lines.iter().all(String::is_empty), "no text");
+    assert_eq!(collapsed.raw.len(), 20, "but the pane is still painted with the panel colour");
+    assert!(collapsed.raw.iter().all(|line| line.starts_with(&palette::bg(palette::PANEL)) && strip_ansi(line).chars().count() == 40));
     assert_eq!(view.handle(Event::Sidebar(SidebarCmd::Collapse)), [Fx::SetCollapsed(false)]);
     assert!(screen(&mut view, 20, 40).shows("wt/7"));
 
@@ -562,4 +521,187 @@ fn borrowing_the_focus_expands_a_collapsed_sidebar_and_escape_closes_the_picker_
     view.handle(press('N'));
     assert!(view.handle(key(Key::Esc)).is_empty(), "the first Escape closes the picker");
     assert_effects(view.handle(key(Key::Esc)), vec![Fx::SetSelectable(false), Fx::FocusPane { pane_id: 10 }]);
+}
+
+fn new_pane(split: Split, pane_id: Option<u32>, fallback: Option<&str>) -> Fx {
+    Fx::Run(Cmd::Agentctl(Call::NewPane { split, pane_id, session: Some("main".into()), fallback_cwd: fallback.map(Into::into) }))
+}
+
+#[test]
+fn a_new_pane_asks_the_directory_of_the_focused_terminal_and_opens_beside_it_in_the_claude_worktree() {
+    let mut view = running();
+
+    assert_eq!(view.handle(Event::Ext(Incoming::NewPane(Split::Right))), [Fx::Ext(Outgoing::QueryCwd { pane_id: 10 })]);
+    let effects = view.handle(Event::Ext(Incoming::Cwd { pane_id: 10, cwd: Some("/work/a".into()) }));
+
+    assert_eq!(effects, [new_pane(Split::Right, Some(10), Some("/work/a"))]);
+    view.handle(Event::Ext(Incoming::NewPane(Split::Down)));
+    assert_eq!(
+        view.handle(Event::Ext(Incoming::Cwd { pane_id: 10, cwd: Some("/work/b".into()) })),
+        [new_pane(Split::Down, Some(10), Some("/work/b"))]
+    );
+}
+
+#[test]
+fn a_new_pane_still_opens_when_the_directory_of_the_focused_terminal_is_unknown() {
+    let mut view = running();
+    view.handle(Event::Ext(Incoming::NewPane(Split::Down)));
+
+    assert_eq!(view.handle(Event::Ext(Incoming::Cwd { pane_id: 10, cwd: None })), [new_pane(Split::Down, Some(10), None)]);
+}
+
+#[test]
+fn a_new_pane_still_opens_when_no_terminal_is_focused() {
+    let mut view = View::default();
+    let mut own = plugin(9, URL);
+    own.y = 1;
+    place(&mut view, "main", 9, tabs(1), panes(vec![(0, vec![own, terminal(10, 32, 0, false)])]));
+
+    assert_eq!(view.handle(Event::Ext(Incoming::NewPane(Split::Right))), [new_pane(Split::Right, None, None)]);
+}
+
+#[test]
+fn only_the_view_of_the_active_tab_opens_a_new_pane() {
+    let mut background = running();
+    background.handle(Event::Tabs(tabs(2)));
+
+    assert!(background.handle(Event::Ext(Incoming::NewPane(Split::Right))).is_empty());
+    assert!(background.handle(Event::Ext(Incoming::Cwd { pane_id: 10, cwd: Some("/w".into()) })).is_empty(), "nothing was asked");
+}
+
+#[test]
+fn an_answer_nobody_asked_for_opens_nothing_and_a_failed_open_is_shown() {
+    let mut view = running();
+    assert!(view.handle(Event::Ext(Incoming::Cwd { pane_id: 10, cwd: Some("/w".into()) })).is_empty());
+
+    let call = Call::NewPane { split: Split::Right, pane_id: Some(10), session: Some("main".into()), fallback_cwd: None };
+    view.handle(Event::CmdDone { cmd: Cmd::Agentctl(call), result: Err("io: zellij new-pane failed".into()) });
+
+    assert!(screen(&mut view, 20, 60).shows("zellij new-pane failed"));
+}
+
+#[test]
+fn a_new_pane_that_opens_clears_the_hint_of_an_earlier_failure() {
+    let mut view = running();
+    let call = || Call::NewPane { split: Split::Right, pane_id: Some(10), session: Some("main".into()), fallback_cwd: None };
+    view.handle(Event::CmdDone { cmd: Cmd::Agentctl(call()), result: Err("io: zellij new-pane failed".into()) });
+    assert!(screen(&mut view, 20, 60).shows("zellij new-pane failed"));
+
+    view.handle(Event::CmdDone { cmd: Cmd::Agentctl(call()), result: Ok("{}".into()) });
+
+    assert!(!screen(&mut view, 20, 60).shows("zellij new-pane failed"));
+}
+
+fn shep_ps(rows: &[(u32, &str, &str)]) -> Ev {
+    let processes: Vec<String> = std::iter::once(
+        r#"{"kind":"daemon","pid":1,"state":"running","url":"http://localhost:4050"}"#.to_string(),
+    )
+    .chain(rows.iter().map(|(pid, state, name)| {
+        format!(
+            r#"{{"kind":"feature-agent","pid":{pid},"state":"{state}","featureName":"{name}","featureShortId":"f{pid}","uptimeMs":120000}}"#
+        )
+    }))
+    .collect();
+    Event::CmdDone { cmd: Cmd::ShepPs, result: Ok(format!(r#"{{"processes":[{}]}}"#, processes.join(","))) }
+}
+
+fn shep_tui() -> Fx {
+    Fx::Run(Cmd::ShepTui { session: "main".into() })
+}
+
+#[test]
+fn shep_is_asked_at_most_every_10_seconds_and_never_while_an_answer_is_pending() {
+    let mut view = View::default();
+    view.layout_mut().now = 100;
+    assert!(!view.handle(Event::Granted).contains(&Fx::Run(Cmd::ShepPs)), "not before the tabs say this view is in front");
+    arrange(&mut view, tabs(1));
+    view.handle(listed(&[]));
+    assert!(view.handle(Event::Timer).contains(&Fx::Run(Cmd::ShepPs)), "the timer asks");
+    view.layout_mut().now = 100 + SHEP_REFRESH_SECS;
+    assert!(!view.handle(Event::Timer).contains(&Fx::Run(Cmd::ShepPs)), "the first answer has not come yet");
+
+    view.handle(shep_ps(&[]));
+    view.layout_mut().now = 100 + SHEP_REFRESH_SECS + 1;
+    assert!(view.handle(Event::Timer).contains(&Fx::Run(Cmd::ShepPs)));
+    view.handle(shep_ps(&[]));
+    view.layout_mut().now = 100 + 2 * SHEP_REFRESH_SECS;
+    assert!(!view.handle(Event::Timer).contains(&Fx::Run(Cmd::ShepPs)), "asked less than 10 seconds ago");
+    view.handle(Event::Tabs(tabs(2)));
+    assert!(!view.handle(Event::Tabs(tabs(1))).contains(&Fx::Run(Cmd::ShepPs)), "coming to the front keeps the interval");
+
+    view.handle(Event::Ext(Incoming::Attached { clients: 0 }));
+    view.layout_mut().now = 200;
+    assert!(!view.handle(Event::Timer).contains(&Fx::Run(Cmd::ShepPs)), "nobody is attached");
+}
+
+#[test]
+fn what_shep_runs_is_listed_under_the_agents_without_the_daemon() {
+    let mut view = running();
+    show(&mut view, &two_agents());
+    view.handle(shep_ps(&[(10, "running", "Sidebar"), (11, "crashed", "Audit")]));
+    let screen = screen(&mut view, 20, 40);
+
+    let title = screen.line_of("shep ↗");
+    assert!(screen.line_of("wt/1") < title, "below the agents");
+    assert_eq!(screen.line_of("● Sidebar f10 2m"), title + 1);
+    assert_eq!(screen.line_of("! Audit f11"), title + 2);
+    assert!(!screen.shows("localhost:4050") && !screen.shows("pid 1"), "the daemon is not work");
+}
+
+#[test]
+fn without_shep_or_with_a_failing_shep_there_is_no_shep_section_and_no_hint() {
+    let mut view = running();
+    view.handle(shep_ps(&[(10, "running", "Sidebar")]));
+    assert!(screen(&mut view, 20, 40).shows("Sidebar"));
+
+    view.handle(Event::CmdDone { cmd: Cmd::ShepPs, result: Err("exit 127: shep: command not found".into()) });
+    let failed = screen(&mut view, 20, 60);
+    assert!(!failed.shows("shep"), "neither the section nor the error:\n{}", failed.lines.join("\n"));
+    assert!(failed.shows("(no agents)"));
+
+    view.handle(Event::CmdDone { cmd: Cmd::ShepPs, result: Ok("not json".into()) });
+    assert!(!screen(&mut view, 20, 60).shows("shep"));
+    view.handle(shep_ps(&[]));
+    assert!(!screen(&mut view, 20, 60).shows("shep ↗"), "nothing running, no section");
+}
+
+#[test]
+fn the_shep_title_opens_the_tui_and_so_do_enter_and_a_double_click_on_a_shep_row() {
+    let mut view = running();
+    show(&mut view, &[agent("main", 2, 7, AgentState::Working)]);
+    view.handle(shep_ps(&[(10, "running", "Sidebar")]));
+    let screen_now = screen(&mut view, 20, 40);
+
+    let title = screen_now.line_of("shep ↗");
+    assert_eq!(view.handle(left_click(title, 1_000)), [shep_tui()]);
+    assert!(view.handle(left_click(title, 1_100)).is_empty(), "a quick second click does not open a second TUI");
+    assert_eq!(view.handle(left_click(title, 3_000)), [shep_tui()]);
+
+    let row = screen_now.line_of("Sidebar");
+    assert!(view.handle(left_click(row, 5_000)).is_empty(), "one click only selects");
+    assert!(screen(&mut view, 20, 40).selected_line().is_some_and(|line| line.contains("Sidebar")));
+    assert_eq!(view.handle(left_click(row, 5_100)), [shep_tui()]);
+
+    let mut keyed = running();
+    show(&mut keyed, &[agent("main", 2, 7, AgentState::Working)]);
+    keyed.handle(shep_ps(&[(10, "running", "Sidebar")]));
+    keyed.handle(key(Key::Down));
+    keyed.handle(key(Key::Down));
+    let shown = screen(&mut keyed, 20, 40);
+    assert!(shown.selected_line().is_some_and(|line| line.contains("Sidebar")), "j / k step over the title to the shep row");
+    assert_eq!(keyed.handle(key(Key::Enter)), [shep_tui()]);
+
+    keyed.handle(Event::CmdDone { cmd: Cmd::ShepTui { session: "main".into() }, result: Err("exit 1: no session".into()) });
+    assert!(screen(&mut keyed, 20, 60).shows("exit 1: no session"), "a failure to open is shown");
+}
+
+#[test]
+fn a_shep_row_that_is_gone_is_no_longer_selected() {
+    let mut view = running();
+    view.handle(shep_ps(&[(10, "running", "Sidebar"), (11, "running", "Audit")]));
+    view.handle(key(Key::Down));
+    view.handle(key(Key::Down));
+    assert!(screen(&mut view, 20, 40).selected_line().is_some_and(|line| line.contains("Audit")));
+    view.handle(shep_ps(&[(10, "running", "Sidebar")]));
+    assert_eq!(screen(&mut view, 20, 40).selected_line(), None);
 }

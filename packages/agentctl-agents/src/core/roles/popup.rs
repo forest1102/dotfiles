@@ -27,10 +27,8 @@ impl Popup {
     }
 
     fn query(target: &str) -> Option<Fx> {
-        match serde_json::from_str(target).ok()? {
-            MenuTarget::Agent { cwd, .. } => Some(Fx::Run(Cmd::Agentctl(Call::StatusCheck { path: cwd }))),
-            MenuTarget::NewWorktree(_) => None,
-        }
+        let MenuTarget::Agent { cwd, .. } = serde_json::from_str(target).ok()?;
+        Some(Fx::Run(Cmd::Agentctl(Call::StatusCheck { path: cwd })))
     }
 }
 

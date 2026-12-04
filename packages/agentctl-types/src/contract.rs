@@ -5,9 +5,9 @@ use std::path::PathBuf;
 
 use proptest::prelude::*;
 
-use crate::Call;
+use crate::{Call, Split};
 
-/// 枝名と `open` の path は、`-` 始まりの値も CLI が受ける（`allow_hyphen_values`）。`--` 単体だけは、オプションの終わりになる。
+/// `open` の path とセッション名は、`-` 始まりの値も CLI が受ける（`allow_hyphen_values`）。`--` 単体だけは、オプションの終わりになる。
 fn value() -> impl Strategy<Value = String> {
     "[a-zA-Z0-9_./:-][a-zA-Z0-9 _./:-]{0,11}".prop_filter("a bare `--` ends the options", |value| value != "--")
 }
@@ -22,6 +22,12 @@ pub fn calls() -> impl Strategy<Value = Call> {
         path().prop_map(|path| Call::StatusCheck { path }),
         (path(), any::<bool>(), any::<bool>()).prop_map(|(path, delete_branch, force)| Call::Remove { path, delete_branch, force }),
         (value(), path()).prop_map(|(path, cwd)| Call::Open { path, cwd }),
-        (path(), value()).prop_map(|(cwd, branch)| Call::Launch { cwd, branch }),
+        (
+            prop_oneof![Just(Split::Right), Just(Split::Down)],
+            proptest::option::of(any::<u32>()),
+            proptest::option::of(value()),
+            proptest::option::of(path()),
+        )
+            .prop_map(|(split, pane_id, session, fallback_cwd)| Call::NewPane { split, pane_id, session, fallback_cwd }),
     ]
 }

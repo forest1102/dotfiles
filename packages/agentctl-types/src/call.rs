@@ -5,6 +5,24 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+/// ペインを分ける向き。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
+pub enum Split {
+    Right,
+    Down,
+}
+
+impl Split {
+    /// コマンドラインの値。
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Right => "right",
+            Self::Down => "down",
+        }
+    }
+}
+
 /// agentctl を呼ぶ操作の全部（Zellij を直接呼ぶものは含まない）。
 // agents は `run_command` の context に入れて結果と突き合わせるので、serde で運べる必要がある
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,10 +44,12 @@ pub enum Call {
         path: String,
         cwd: PathBuf,
     },
-    /// `cwd` の HEAD から、新しいブランチの worktree を作る。
-    Launch {
-        cwd: PathBuf,
-        branch: String,
+    /// フォーカス中のペイン `pane_id`（端末にフォーカスが無ければ `None`）を分けて、Claude が今いる worktree で端末を開く。記録が無ければ `fallback_cwd`。
+    NewPane {
+        split: Split,
+        pane_id: Option<u32>,
+        session: Option<String>,
+        fallback_cwd: Option<PathBuf>,
     },
 }
 
@@ -51,18 +71,19 @@ impl Call {
                 argv
             }
             Self::Open { path: target, cwd } => vec![s("agentctl"), s("open"), s("--path"), target.clone(), s("--cwd"), path(cwd)],
-            Self::Launch { cwd, branch } => {
-                vec![
-                    s("agentctl"),
-                    s("launch"),
-                    s("--cwd"),
-                    path(cwd),
-                    s("--target"),
-                    s("child"),
-                    s("--branch"),
-                    branch.clone(),
-                    s("--json"),
-                ]
+            Self::NewPane { split, pane_id, session, fallback_cwd } => {
+                let mut argv = vec![s("agentctl"), s("new-pane"), s("--direction"), s(split.name())];
+                if let Some(pane_id) = pane_id {
+                    argv.extend([s("--pane"), pane_id.to_string()]);
+                }
+                if let Some(session) = session {
+                    argv.extend([s("--session"), session.clone()]);
+                }
+                if let Some(cwd) = fallback_cwd {
+                    argv.extend([s("--fallback-cwd"), path(cwd)]);
+                }
+                argv.push(s("--json"));
+                argv
             }
         }
     }

@@ -7,8 +7,8 @@ use agentctl_types::Observation;
 use super::{config, Ctx, Output};
 use crate::core::domain::detect::{is_running_claude, Manifest};
 use crate::core::domain::groups::SessionInfo;
+use crate::core::domain::pane::PaneInfo;
 use crate::core::error::{Error, Result};
-use crate::core::ports::zellij::PaneInfo;
 
 pub fn live_sessions(ctx: &Ctx) -> Result<Vec<SessionInfo>> {
     Ok(ctx.zellij.sessions()?.into_iter().filter(|session| !session.exited).collect())

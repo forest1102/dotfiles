@@ -22,6 +22,7 @@ impl FocusLease {
             matches!(
                 e,
                 Effect::FocusTab { .. }
+                    | Effect::NewTab { .. }
                     | Effect::FocusPane { .. }
                     | Effect::SwitchSession { .. }
                     | Effect::SwitchSessionTab { .. }
@@ -39,5 +40,30 @@ impl FocusLease {
         } else {
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type Fx = Effect<(), ()>;
+
+    #[test]
+    fn an_action_that_moves_the_focus_ends_the_loan_without_returning_to_the_previous_pane() {
+        let lease = FocusLease { previous: Some(4) };
+        let moving: [Fx; 4] = [
+            Effect::NewTab { cwd: None },
+            Effect::FocusTab { position: 1 },
+            Effect::SwitchSession { name: "x".into() },
+            Effect::FocusPane { pane_id: 3 },
+        ];
+        for effect in moving {
+            let mut effects = vec![effect.clone()];
+            assert!(lease.release(Some(Key::Enter), false, &mut effects), "{effect:?}");
+            assert_eq!(effects, [effect, Effect::SetSelectable(false)]);
+        }
+        let mut quiet: Vec<Fx> = vec![Effect::CloseTab { tab_id: 1 }];
+        assert!(!lease.release(Some(Key::Enter), false, &mut quiet), "an action that keeps the focus keeps the loan");
     }
 }

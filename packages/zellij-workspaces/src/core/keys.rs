@@ -7,5 +7,7 @@ pub enum RowKey {
     GroupsHeader,
     Group(String),
     Repo(PathBuf),
+    /// リンクした worktree の行。値は worktree のルート。
+    Worktree(PathBuf),
     Tab { session: Option<String>, id: u64 },
 }

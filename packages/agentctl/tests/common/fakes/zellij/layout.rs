@@ -44,6 +44,14 @@ impl Layout {
             .collect()
     }
 
+    /// コマンド `command` のペインの属性（文字列か真偽値）。
+    pub fn pane_property(&self, command: &str, key: &str) -> Option<String> {
+        let pane =
+            self.find("pane").into_iter().find(|pane| pane.get("command").and_then(|entry| entry.value().as_string()) == Some(command))?;
+        let value = pane.get(key)?.value();
+        value.as_string().map(str::to_string).or_else(|| value.as_bool().map(|flag| flag.to_string()))
+    }
+
     pub fn plugins(&self) -> Vec<(String, String)> {
         self.find("plugin")
             .into_iter()

@@ -8,11 +8,10 @@ pub enum Action {
     ClosePane,
     RemoveCheck,
     Remove { delete_branch: bool, force: bool },
-    NewWorktree,
 }
 
 impl Action {
-    const ALL: [Action; 8] = [
+    const ALL: [Action; 7] = [
         Action::Focus,
         Action::ClosePane,
         Action::RemoveCheck,
@@ -20,7 +19,6 @@ impl Action {
         Action::Remove { delete_branch: true, force: false },
         Action::Remove { delete_branch: false, force: true },
         Action::Remove { delete_branch: true, force: true },
-        Action::NewWorktree,
     ];
 
     pub fn id(self) -> &'static str {
@@ -32,7 +30,6 @@ impl Action {
             Action::Remove { delete_branch: true, force: false } => "remove_branch",
             Action::Remove { delete_branch: false, force: true } => "force_remove",
             Action::Remove { delete_branch: true, force: true } => "force_remove_branch",
-            Action::NewWorktree => "new_worktree",
         }
     }
 
@@ -50,7 +47,6 @@ impl Action {
             Action::Remove { delete_branch: true, force: false } => "Remove worktree + delete branch",
             Action::Remove { delete_branch: false, force: true } => "Force remove worktree",
             Action::Remove { delete_branch: true, force: true } => "Force remove + delete branch",
-            Action::NewWorktree => "New worktree",
         }
     }
 
@@ -58,7 +54,6 @@ impl Action {
     fn kind(self) -> Kind {
         match self {
             Action::RemoveCheck => Kind::Query { token: self.id().to_string() },
-            Action::NewWorktree => Kind::Input { prefill: String::new() },
             Action::Remove { .. } => Kind::Confirm,
             Action::Focus | Action::ClosePane => Kind::Run,
         }
@@ -67,24 +62,6 @@ impl Action {
     pub fn item(self) -> Item {
         Item::new(self.id(), self.label(), self.kind())
     }
-}
-
-/// 新しい worktree のブランチ名。空と、オプションに読まれる `-` 始まりは受けない。
-#[spec(
-    ensures: |ref result| match result {
-        Ok(name) => !name.is_empty() && !name.starts_with('-') && *name == name.trim() && branch.contains(*name),
-        Err(reason) => !reason.is_empty() && (branch.trim().is_empty() || branch.trim().starts_with('-')),
-    },
-)]
-pub fn validate_branch(branch: &str) -> Result<&str, String> {
-    let branch = branch.trim();
-    if branch.is_empty() {
-        return Err("branch name is empty".into());
-    }
-    if branch.starts_with('-') {
-        return Err("branch name must not start with `-`".into());
-    }
-    Ok(branch)
 }
 
 #[spec(
@@ -134,15 +111,6 @@ mod tests {
         ids.dedup();
         assert_eq!(ids.len(), Action::ALL.len());
         assert_eq!(Action::from_id("nope"), None);
-    }
-
-    #[test]
-    fn a_branch_name_is_trimmed_and_an_empty_or_dash_leading_one_is_refused() {
-        assert_eq!(validate_branch("  feat/x "), Ok("feat/x"));
-        assert_eq!(validate_branch("a-b"), Ok("a-b"));
-        for branch in ["", "   ", "-x", "  --force", "-"] {
-            assert!(validate_branch(branch).is_err(), "{branch:?}");
-        }
     }
 
     #[test]
