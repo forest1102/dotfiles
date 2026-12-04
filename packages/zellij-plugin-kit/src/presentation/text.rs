@@ -45,9 +45,10 @@ pub fn strip_ansi(text: &str) -> String {
             continue;
         }
         match chars.next() {
+            // CSI は終端バイト（ECMA-48 の 0x40-0x7E）で終わる。英字だけでなく `~`（`ESC [ 3 ~`）や `@` もある
             Some('[') => {
                 for n in chars.by_ref() {
-                    if n.is_ascii_alphabetic() {
+                    if ('\x40'..='\x7e').contains(&n) {
                         break;
                     }
                 }
