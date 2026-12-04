@@ -15,6 +15,9 @@ struct State {
     foreign: BTreeSet<PathBuf>,
     /// 今のディレクトリ（`absolute` の基準）。既定は `/`。
     cwd: Option<PathBuf>,
+    /// パスごとの `read` と `resolve` の回数（同じものを何度も読んでいないかを確かめる）。
+    reads: BTreeMap<PathBuf, usize>,
+    resolves: BTreeMap<PathBuf, usize>,
 }
 
 #[derive(Clone, Default)]
@@ -93,10 +96,19 @@ impl FakeFiles {
     pub fn is_private(&self, dir: &Path) -> bool {
         self.0.borrow().private.contains(dir)
     }
+
+    pub fn reads_of(&self, path: &Path) -> usize {
+        self.0.borrow().reads.get(path).copied().unwrap_or(0)
+    }
+
+    pub fn resolves_of(&self, path: &Path) -> usize {
+        self.0.borrow().resolves.get(path).copied().unwrap_or(0)
+    }
 }
 
 impl Files for FakeFiles {
     fn read(&self, path: &Path) -> Result<Option<String>> {
+        *self.0.borrow_mut().reads.entry(path.to_path_buf()).or_default() += 1;
         let state = self.0.borrow();
         match state.files.get(path) {
             Some(text) => Ok(Some(text.clone())),
@@ -118,6 +130,7 @@ impl Files for FakeFiles {
     }
 
     fn resolve(&self, path: &Path) -> Result<PathBuf> {
+        *self.0.borrow_mut().resolves.entry(path.to_path_buf()).or_default() += 1;
         let resolved = self.followed(path);
         if self.exists(&resolved) {
             Ok(resolved)

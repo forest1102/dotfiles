@@ -6,7 +6,7 @@ use serde::Serialize;
 
 use super::{config, Ctx, Output};
 use crate::core::domain::account;
-use crate::core::domain::config::Source;
+use crate::core::domain::config::{Config, Source};
 use crate::core::domain::naming::leaf_name;
 use crate::core::error::Result;
 
@@ -21,9 +21,8 @@ fn base_name(path: &Path) -> String {
     leaf_name(path).unwrap_or_default()
 }
 
-pub fn entries(ctx: &Ctx) -> Result<Vec<ProjectEntry>> {
-    let config = config::load(ctx, None)?;
-
+/// `config` のプロジェクトの一覧（名前、アカウント、ディレクトリがあるか）。
+pub fn entries(ctx: &Ctx, config: &Config) -> Vec<ProjectEntry> {
     let mut known: BTreeMap<PathBuf, Source> = BTreeMap::new();
     for project in &config.projects {
         known.entry(project.path.clone()).or_insert(project.source);
@@ -45,15 +44,15 @@ pub fn entries(ctx: &Ctx) -> Result<Vec<ProjectEntry>> {
             }
             let repo = ctx.git.repo(&path);
             let roots = repo.as_ref().map(|repo| (repo.toplevel.as_path(), repo.main_root.as_path()));
-            let config_dir = account::resolve(&config, &path, roots, ctx.home);
+            let config_dir = account::resolve(config, &path, roots, ctx.home);
             let project = Project { config_dir, exists: ctx.files.is_dir(&path), name, path };
             ProjectEntry { project, source }
         })
         .collect();
     entries.sort_by(|a, b| a.project.name.cmp(&b.project.name));
-    Ok(entries)
+    entries
 }
 
 pub fn run(ctx: &Ctx) -> Result<Output> {
-    Output::of(&entries(ctx)?)
+    Output::of(&entries(ctx, &config::load(ctx, None)?))
 }
