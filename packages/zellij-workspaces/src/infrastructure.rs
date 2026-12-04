@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use zellij_plugin_kit::core::badges::{self, Badges};
 use zellij_plugin_kit::core::event::Event as Ev;
@@ -10,7 +10,7 @@ use zellij_plugin_kit::presentation::Draw;
 use zellij_tile::prelude::*;
 
 use crate::core::cmd::Cmd;
-use crate::core::model::{sessions_from, Fold, Group, LiveSession, SavedFolds, SessionTab};
+use crate::core::model::{sessions_from, Fold, Group, LiveSession, Repos, SavedFolds, SessionTab};
 use crate::core::roles::{bar::Bar, daemon::Daemon, popup::Popup, view::View, Mode};
 use crate::core::{pipes, Incoming, Outgoing};
 
@@ -161,10 +161,34 @@ fn translate_own(event: &Event) -> Option<Ev<crate::core::cmd::Cmd, Incoming>> {
     }
 }
 
+/// pipe `workspaces-cwd` の本文。`cwd` は、キーがあって `null` のときだけ取り消しとして読む（キーがないのは壊れた本文）。
+#[derive(serde::Deserialize)]
+struct CwdMessage {
+    pane: u32,
+    #[serde(deserialize_with = "present")]
+    cwd: Option<PathBuf>,
+}
+
+/// `Option` のキーを省けなくする（`#[serde(default)]` を付けない `deserialize_with` のフィールドは、ないとエラーになる）。
+fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<PathBuf>, D::Error> {
+    serde::Deserialize::deserialize(deserializer)
+}
+
+/// 知らされた cwd を読む。壊れた本文、相対パスは無視する。
+fn told_cwd(payload: &str) -> Option<Incoming> {
+    let message: CwdMessage = serde_json::from_str(payload).ok()?;
+    if message.cwd.as_ref().is_some_and(|cwd| !cwd.is_absolute()) {
+        return None;
+    }
+    Some(Incoming::CwdOverride { pane_id: message.pane, cwd: message.cwd })
+}
+
 fn translate_pipe_own(name: &str, payload: Option<&str>) -> Option<crate::core::Ev> {
     match name {
         badges::PIPE => payload.and_then(|p| serde_json::from_str::<Badges>(p).ok()).map(|b| Ev::Ext(Incoming::Badges(b))),
-        pipes::REPOS => payload.and_then(|p| serde_json::from_str(p).ok()).map(|repos| Ev::Ext(Incoming::Repos(repos))),
+        pipes::REPOS => payload.and_then(|p| serde_json::from_str::<Repos>(p).ok()).map(|repos| Ev::Ext(Incoming::Repos(repos))),
+        // CLI から plugin を指定せずに送られる（全 plugin に届く）。daemon も view も読む
+        pipes::CWD => payload.and_then(told_cwd).map(Ev::Ext),
         pipes::FOLDS => payload.and_then(|p| serde_json::from_str(p).ok()).map(|folds| Ev::Ext(Incoming::Folds(folds))),
         pipes::SESSIONS => payload
             .and_then(|p| serde_json::from_str::<(Vec<Group>, BTreeMap<String, Vec<SessionTab>>)>(p).ok())
@@ -212,6 +236,16 @@ impl Plugin {
                 }
                 Some(Outgoing::SwitchSessionWithLayout { name, cwd, layout }) => {
                     switch_session_with_layout(Some(&name), LayoutInfo::File(layout, LayoutMetadata::default()), cwd);
+                }
+                // 答えられなかったペインは入れない（知らされた cwd があれば、view がそちらで判断する）
+                Some(Outgoing::QueryPaneCwds { root, pane_ids, force }) => {
+                    let cwds = pane_ids.into_iter().filter_map(|id| get_pane_cwd(PaneId::Terminal(id)).ok().map(|cwd| (id, cwd))).collect();
+                    follow_up.push(Ev::Ext(Incoming::PaneCwds { root, cwds, force }));
+                }
+                Some(Outgoing::ClosePanes { pane_ids }) => {
+                    for id in pane_ids {
+                        close_terminal_pane(id);
+                    }
                 }
                 None => {}
             }
@@ -288,6 +322,7 @@ mod tests {
     use zellij_plugin_kit::core::event::SidebarCmd;
 
     use super::*;
+    use crate::core::model::Place;
 
     #[test]
     fn badges_and_repos_sent_through_pipes_are_read_and_a_message_without_a_body_is_ignored() {
@@ -296,10 +331,16 @@ mod tests {
         assert_eq!(translate_pipe_own(badges::PIPE, Some(&json)), Some(Ev::Ext(Incoming::Badges(badges))));
         assert_eq!(translate_pipe_own(badges::PIPE, None), None, "a message without a body is ignored");
         assert_eq!(translate_pipe_own(badges::PIPE, Some("nonsense")), None);
-        assert_eq!(
-            translate_pipe_own(pipes::REPOS, Some(r#"{"3":"/r/a"}"#)),
-            Some(Ev::Ext(Incoming::Repos(BTreeMap::from([(3, "/r/a".into())]))))
-        );
+        let places = BTreeMap::from([
+            (3, Place { repo: "/r/a".into(), worktree: None }),
+            (4, Place { repo: "/r/a".into(), worktree: Some("/t/feat".into()) }),
+        ]);
+        let repos = Repos { places: places.clone(), overrides: BTreeMap::from([(10, PathBuf::from("/t/feat"))]) };
+        let json = serde_json::to_string(&repos).unwrap();
+        assert_eq!(translate_pipe_own(pipes::REPOS, Some(&json)), Some(Ev::Ext(Incoming::Repos(repos))));
+        assert_eq!(translate_pipe_own(pipes::REPOS, Some(r#"{"3":"/r/a"}"#)), None, "the old shape is not read");
+        let only_places = serde_json::to_string(&places).unwrap();
+        assert_eq!(translate_pipe_own(pipes::REPOS, Some(&only_places)), None, "nor the places without the told cwds");
         assert_eq!(translate_pipe_own("keybind", Some("collapse")), Some(Ev::Sidebar(SidebarCmd::Collapse)));
         let folds = crate::core::model::Folds { seq: 2, closed: std::collections::BTreeSet::from(["main".to_string()]), ..Default::default() };
         let json = serde_json::to_string(&folds).unwrap();
@@ -312,6 +353,17 @@ mod tests {
             Some(Ev::Ext(Incoming::SessionPush { groups: listing.0, tabs: listing.1 }))
         );
         assert_eq!(translate_pipe_own(pipes::SESSIONS, Some("nonsense")), None);
+    }
+
+    #[test]
+    fn a_told_cwd_is_read_from_its_pipe_and_a_broken_body_is_ignored() {
+        let told = |pane_id, cwd: Option<&str>| Some(Ev::Ext(Incoming::CwdOverride { pane_id, cwd: cwd.map(PathBuf::from) }));
+        assert_eq!(translate_pipe_own(pipes::CWD, Some(r#"{"pane":4,"cwd":"/w/a"}"#)), told(4, Some("/w/a")));
+        assert_eq!(translate_pipe_own(pipes::CWD, Some(r#"{"pane":4,"cwd":null}"#)), told(4, None));
+        for broken in ["nonsense", r#"{"pane":4}"#, r#"{"cwd":"/w/a"}"#, r#"{"pane":-1,"cwd":"/w/a"}"#, r#"{"pane":4,"cwd":"w/a"}"#, r#"{"pane":4,"cwd":3}"#] {
+            assert_eq!(translate_pipe_own(pipes::CWD, Some(broken)), None, "{broken}");
+        }
+        assert_eq!(translate_pipe_own(pipes::CWD, None), None, "a message without a body is ignored");
     }
 
     #[test]

@@ -4,6 +4,7 @@ pub mod keys;
 pub mod model;
 pub mod roles;
 pub mod tree;
+pub mod worktree;
 
 use zellij_plugin_kit::core::badges::Badges;
 use zellij_plugin_kit::core::event::{Effect, Event};
@@ -13,8 +14,11 @@ use self::cmd::Cmd;
 #[derive(Debug, Clone, PartialEq)]
 pub enum Incoming {
     Badges(Badges),
-    Repos(std::collections::BTreeMap<u64, std::path::PathBuf>),
+    /// daemon が求めた、タブごとの git の場所と、知らされた cwd（`workspaces-repos`）。
+    Repos(model::Repos),
     Cwd { pane_id: u32, cwd: std::path::PathBuf },
+    /// 外から知らされたペインの cwd（`workspaces-cwd`）。`None` は取り消し。daemon と view の両方に届く。
+    CwdOverride { pane_id: u32, cwd: Option<std::path::PathBuf> },
     Folds(model::Folds),
     /// `/cache` に保存してあった開き具合。起動時に 1 回だけ届く。
     SavedFolds(model::SavedFolds),
@@ -26,6 +30,8 @@ pub enum Incoming {
     SessionScan { groups: Vec<model::Group>, tabs: std::collections::BTreeMap<String, Vec<model::SessionTab>> },
     /// `RefreshSessions` の走査に失敗した。最後に届いた `SessionUpdate` の内容があれば、それで描き始める。
     SessionScanFailed,
+    /// `QueryPaneCwds` の答え。プロセスの cwd が分かったペインだけが入る。`force` は問いのものをそのまま返す。
+    PaneCwds { root: std::path::PathBuf, cwds: std::collections::BTreeMap<u32, std::path::PathBuf>, force: bool },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -45,6 +51,11 @@ pub enum Outgoing {
     /// `get_session_list()` でセッションを走査し直し、`Incoming::SessionScan` で返す。Zellij 0.46 は他のセッションを自分では走査しない。
     RefreshSessions,
     SwitchSessionWithLayout { name: String, cwd: Option<std::path::PathBuf>, layout: String },
+    /// 消す worktree（`root`）の中にいるペインを探すため、ペインのプロセスの cwd を問う。答えは `Incoming::PaneCwds`。
+    /// `force` は、答えのあとに `--force` で消すか（確かめ済み）。
+    QueryPaneCwds { root: std::path::PathBuf, pane_ids: Vec<u32>, force: bool },
+    /// 今のセッションの端末ペインを閉じる。
+    ClosePanes { pane_ids: Vec<u32> },
 }
 
 pub type Ev = Event<Cmd, Incoming>;
@@ -55,6 +66,8 @@ pub mod pipes {
     pub const FOLDS: &str = "workspaces-folds";
     /// 走査で変わったグループの一覧。タブが前に出たときに、背景の view が古い木を見せないよう、走査した view が配る。
     pub const SESSIONS: &str = "workspaces-sessions";
+    /// 外のプログラムが、ペインの cwd を知らせる。本文は `{"pane": <id>, "cwd": "<絶対パス>"}`、取り消しは `"cwd": null`。
+    pub const CWD: &str = "workspaces-cwd";
 }
 
 pub const WASM: &str = "zellij-workspaces.wasm";

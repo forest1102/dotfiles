@@ -14,4 +14,4 @@ pub use files::FakeFiles;
 pub use git::FakeGit;
 pub use jobs::FakeJobs;
 pub use stdin::FakeStdin;
-pub use zellij::{FakeZellij, Layout, OpenedPane, OpenedTab, Resurrect};
+pub use zellij::{FakeZellij, Layout, OpenedPane, OpenedTab, Pipe, Resurrect};

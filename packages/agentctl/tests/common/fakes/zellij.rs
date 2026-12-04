@@ -38,6 +38,15 @@ pub struct Resurrect {
     pub command: String,
 }
 
+/// `pipe` で送ったもの。`delivered` は、成功したか。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pipe {
+    pub session: Option<String>,
+    pub name: String,
+    pub payload: String,
+    pub delivered: bool,
+}
+
 struct Group {
     name: String,
     current: bool,
@@ -72,6 +81,7 @@ struct Failing {
     deleting: bool,
     new_pane: bool,
     resurrect: bool,
+    pipe: bool,
 }
 
 struct State {
@@ -87,6 +97,7 @@ struct State {
     list_calls: usize,
     resurrects: Vec<Resurrect>,
     cleared: Vec<(Option<String>, u32)>,
+    pipes: Vec<Pipe>,
     focused: Option<(String, u32)>,
 }
 
@@ -110,6 +121,7 @@ impl Default for FakeZellij {
                 list_calls: 0,
                 resurrects: Vec::new(),
                 cleared: Vec::new(),
+                pipes: Vec::new(),
                 focused: None,
             }),
         }
@@ -176,6 +188,10 @@ impl FakeZellij {
     pub fn new_pane_fails(&self) {
         self.state().failing.new_pane = true;
     }
+
+    pub fn piping_fails(&self) {
+        self.state().failing.pipe = true;
+    }
 }
 
 impl FakeZellij {
@@ -186,6 +202,11 @@ impl FakeZellij {
     /// `clear_resurrect_command` で消した（セッション、ペイン）。
     pub fn cleared_resurrects(&self) -> Vec<(Option<String>, u32)> {
         self.state().cleared.clone()
+    }
+
+    /// `pipe` で送ったもの（失敗したものも含む）。
+    pub fn pipes(&self) -> Vec<Pipe> {
+        self.state().pipes.clone()
     }
 
     pub fn resurrect_commands(&self) -> Vec<Resurrect> {
@@ -384,6 +405,16 @@ impl Zellij for FakeZellij {
             return Err(Error::process("zellij set-resurrect-command failed"));
         }
         state.cleared.push((session.map(str::to_string), pane_id));
+        Ok(())
+    }
+
+    fn pipe(&self, session: Option<&str>, name: &str, payload: &str) -> Result<()> {
+        let mut state = self.state();
+        let delivered = !state.failing.pipe;
+        state.pipes.push(Pipe { session: session.map(str::to_string), name: name.into(), payload: payload.into(), delivered });
+        if !delivered {
+            return Err(Error::process("zellij pipe failed"));
+        }
         Ok(())
     }
 

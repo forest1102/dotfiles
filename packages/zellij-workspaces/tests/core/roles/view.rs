@@ -8,15 +8,17 @@ use crate::common::{arrange, exited_other, running, screen, session_update, sess
 use zellij_workspaces::core::roles::REFRESH_SECS;
 use zellij_plugin_kit::core::badges::Badges;
 use zellij_plugin_kit::core::event::{Event, Key, Mouse, SidebarCmd};
-use zellij_plugin_kit::core::popup::{MenuResult, MenuSpec};
+use zellij_plugin_kit::core::layout::PaneRef;
+use zellij_plugin_kit::core::popup::{Kind, MenuResult, MenuSpec, Out, PopupState};
 use zellij_plugin_kit::core::role::Role;
 use zellij_plugin_kit::testing::{
     assert_effects, choose, left_click, opened_menu, panes, place, plugin, press, right_click, tab, tabs, terminal,
 };
 use zellij_workspaces::core::cmd::Cmd;
-use zellij_workspaces::core::model::{Fold, Folds, SavedFolds};
+use zellij_workspaces::core::model::{Fold, Folds, Repos, SavedFolds};
 use zellij_workspaces::core::roles::popup::Popup;
 use zellij_workspaces::core::roles::view::View;
+use zellij_workspaces::core::worktree::Job;
 use zellij_workspaces::core::{Ev, Fx, Incoming, Outgoing};
 
 /// 開き具合を配る・保存する効果を除いた、実際の操作。
@@ -62,7 +64,8 @@ fn names(list: &[&str]) -> std::collections::BTreeSet<String> {
 }
 
 fn repos(list: &[(u64, &str)]) -> Ev {
-    Event::Ext(Incoming::Repos(list.iter().map(|(id, repo)| (*id, repo.into())).collect()))
+    let place = |repo: &str| zellij_workspaces::core::model::Place { repo: repo.into(), worktree: None };
+    Event::Ext(Incoming::Repos(Repos { places: list.iter().map(|(id, repo)| (*id, place(repo))).collect(), overrides: BTreeMap::new() }))
 }
 
 fn badges(source: &str, tabs: &[(u64, &str)]) -> Ev {
@@ -390,18 +393,77 @@ fn rows_that_are_not_selectable_ignore_clicks_and_scrolling_moves_between_the_se
     view.handle(repos(&[(1, "/r/a"), (3, "/r/a")]));
     let shown = screen(&mut view, 20, 32);
     assert_eq!(shown.lines[..9], ["Groups", "▼ main", "  a", "    ◆ t1", "    ◇ t3", "  other", "    ◇ t2", "", "▶ other"]);
-    assert!(view.handle(left_click(shown.line_of("  a"), 1000)).is_empty());
-    assert_eq!(screen(&mut view, 20, 32).selected_line(), None, "a repository row cannot be selected");
+    assert!(view.handle(left_click(shown.line_of("  other"), 1000)).is_empty());
+    assert_eq!(screen(&mut view, 20, 32).selected_line(), None, "the `other` heading cannot be selected");
 
     view.handle(Event::Mouse(Mouse::ScrollDown));
     assert_eq!(screen(&mut view, 20, 32).selected_line(), Some("Groups"));
     view.handle(Event::Mouse(Mouse::ScrollDown));
     assert_eq!(screen(&mut view, 20, 32).selected_line(), Some("▼ main"), "the current group can be selected too");
     view.handle(Event::Mouse(Mouse::ScrollDown));
-    assert_eq!(screen(&mut view, 20, 32).selected_line(), Some("    ◆ t1"), "the repository row is skipped");
-    view.handle(Event::Mouse(Mouse::ScrollUp));
-    view.handle(Event::Mouse(Mouse::ScrollUp));
+    assert_eq!(screen(&mut view, 20, 32).selected_line(), Some("  a"), "so can the repository row");
+    for _ in 0..3 {
+        view.handle(Event::Mouse(Mouse::ScrollDown));
+    }
+    assert_eq!(screen(&mut view, 20, 32).selected_line(), Some("    ◇ t2"), "the `other` heading is skipped");
+    for _ in 0..5 {
+        view.handle(Event::Mouse(Mouse::ScrollUp));
+    }
     assert_eq!(screen(&mut view, 20, 32).selected_line(), Some("Groups"));
+}
+
+/// リポジトリとリンクした worktree を、タブ id ごとに知らせる。`worktree` が `None` ならメインのチェックアウト。
+fn places(list: &[(u64, &str, Option<&str>)]) -> Ev {
+    let place = |repo: &str, worktree: Option<&str>| zellij_workspaces::core::model::Place { repo: repo.into(), worktree: worktree.map(Into::into) };
+    Event::Ext(Incoming::Repos(Repos { places: list.iter().map(|(id, repo, worktree)| (*id, place(repo, *worktree))).collect(), overrides: BTreeMap::new() }))
+}
+
+#[test]
+fn a_worktree_tab_is_drawn_under_its_worktree_row() {
+    let mut view = running(View::default(), 1);
+    view.handle(places(&[(1, "/r/a", None), (2, "/r/a", Some("/t/x"))]));
+    let shown = screen(&mut view, 20, 32);
+    // メインのタブはリポジトリの直下、worktree のタブは worktree の行の下にもう一段下げて出る
+    assert_eq!(shown.lines[..8], ["Groups", "▼ main", "  a", "    ◆ t1", "    ⎇ x", "      ◇ t2", "  other", "    ◇ t3"]);
+}
+
+#[test]
+fn enter_on_a_repository_or_worktree_row_opens_its_menu_and_the_worktree_menu_opens_a_tab_there() {
+    let mut view = running(View::default(), 1);
+    view.handle(places(&[(1, "/r/a", None), (2, "/r/a", Some("/t/x"))]));
+    screen(&mut view, 20, 32);
+    for _ in 0..3 {
+        view.handle(press('j'));
+    }
+    assert_eq!(screen(&mut view, 20, 32).selected_line(), Some("  a"));
+    let repo_menu = opened_menu(&view.handle(key(Key::Enter))).expect("Enter opens the menu of the repository");
+    assert_eq!(labels(&repo_menu), ["New tab in this repo", "New worktree"]);
+    view.handle(press('j'));
+    view.handle(press('j'));
+    assert_eq!(screen(&mut view, 20, 32).selected_line(), Some("    ⎇ x"));
+    let worktree_menu = opened_menu(&view.handle(key(Key::Enter))).expect("Enter opens the menu of the worktree");
+    assert_eq!(worktree_menu.title, "x");
+    assert_eq!(labels(&worktree_menu), ["New tab here", "New worktree", "Delete worktree"]);
+    let result = choose(&worktree_menu, "New tab here", None).unwrap();
+    assert_eq!(view.handle(Event::MenuResult(result)), [Fx::NewTab { cwd: Some("/t/x".into()) }]);
+    // 右クリックでも同じメニュー
+    assert_eq!(labels(&menu_at(&mut view, "⎇ x")), ["New tab here", "New worktree", "Delete worktree"]);
+}
+
+#[test]
+fn folding_the_current_group_moves_a_selected_repository_or_worktree_row_to_the_group_row() {
+    for (steps, row) in [(3, "  a"), (5, "    ⎇ x")] {
+        let mut view = running(View::default(), 1);
+        view.handle(places(&[(1, "/r/a", None), (2, "/r/a", Some("/t/x"))]));
+        screen(&mut view, 20, 32);
+        for _ in 0..steps {
+            view.handle(press('j'));
+        }
+        assert_eq!(screen(&mut view, 20, 32).selected_line(), Some(row));
+        let line = screen(&mut view, 20, 32).line_of("▼ main");
+        view.handle(click_col(line, 0, 1000));
+        assert_eq!(screen(&mut view, 20, 32).selected_line(), Some("▶ main"), "from {row:?}");
+    }
 }
 
 #[test]
@@ -495,7 +557,7 @@ fn a_new_tab_in_this_repo_is_offered_where_the_repository_is_known() {
     assert_eq!(pick(&mut view, "t1", "New tab in this repo", None), [Fx::NewTab { cwd: Some("/work/proj".into()) }]);
     let repo_row = screen(&mut view, 20, 32).lines.iter().position(|l| l.trim() == "proj").expect("the repository row");
     let repo_menu = opened_menu(&view.handle(right_click(repo_row))).expect("a menu");
-    assert_eq!(labels(&repo_menu), ["New tab in this repo"]);
+    assert_eq!(labels(&repo_menu), ["New tab in this repo", "New worktree"]);
     let result = choose(&repo_menu, "New tab in this repo", None).unwrap();
     assert_eq!(view.handle(Event::MenuResult(result)), [Fx::NewTab { cwd: Some("/work/proj".into()) }]);
 }
@@ -647,8 +709,387 @@ fn borrowing_the_focus_ends_with_escape_back_to_the_previous_pane_or_with_an_act
 }
 
 #[test]
-fn the_worktree_keybind_is_left_to_agents() {
-    assert!(running(View::default(), 1).handle(Event::Sidebar(SidebarCmd::NewWorktree)).is_empty());
+fn a_tab_in_a_worktree_offers_a_new_tab_in_that_worktree() {
+    let mut view = running(View::default(), 1);
+    view.handle(places(&[(1, "/r/a", Some("/t/x")), (2, "/r/a", None)]));
+    assert_eq!(labels(&menu_at(&mut view, "t1")), ["Rename tab", "Close tab", "Delete worktree", "New tab here"]);
+    assert_eq!(pick(&mut view, "t1", "New tab here", None), [Fx::NewTab { cwd: Some("/t/x".into()) }]);
+    // メインのチェックアウトのタブは、これまでどおりリポジトリに開く
+    assert_eq!(pick(&mut view, "t2", "New tab in this repo", None), [Fx::NewTab { cwd: Some("/r/a".into()) }]);
+}
+
+fn job(src: &str, repo: &str, branch: &str) -> Job {
+    Job { src: src.into(), repo: repo.into(), branch: branch.into() }
+}
+
+fn done(view: &mut View, cmd: Cmd, result: Result<&str, &str>) -> Vec<Fx> {
+    view.handle(Event::CmdDone { cmd, result: result.map(str::to_string).map_err(str::to_string) })
+}
+
+/// 木で、表示がちょうど `text`（前後の空白を除く）の行を右クリックして開くメニュー。
+fn row_menu(view: &mut View, text: &str) -> MenuSpec {
+    let line = screen(view, 20, 32).lines.iter().position(|l| l.trim() == text).unwrap_or_else(|| panic!("no row {text:?}"));
+    opened_menu(&view.handle(right_click(line))).unwrap_or_else(|| panic!("no menu on {text:?}"))
+}
+
+fn new_worktree(view: &mut View, menu: &MenuSpec, branch: &str) -> Vec<Fx> {
+    let result = choose(menu, "New worktree", Some(branch)).expect("an input item");
+    view.handle(Event::MenuResult(result))
+}
+
+const CONFIG: &str = r#"{"worktree":{"path":"~/.worktrees/{repoName}/{name}"},"launch":{"focus":false},"projects":[]}"#;
+
+#[test]
+fn new_worktree_from_a_repo_row_runs_the_steps_and_opens_a_tab() {
+    let mut view = running(View::default(), 1);
+    view.handle(places(&[(1, "/r/a", None)]));
+    let menu = row_menu(&mut view, "a");
+    assert_eq!(menu.items[1].kind, zellij_plugin_kit::core::popup::Kind::Input { prefill: String::new() });
+    let job = job("/r/a", "/r/a", "feat");
+    let path = std::path::PathBuf::from("/h/.worktrees/a/feat");
+    assert_eq!(new_worktree(&mut view, &menu, "feat"), [Fx::Run(Cmd::Home { job: job.clone() })]);
+    assert_eq!(done(&mut view, Cmd::Home { job: job.clone() }, Ok("/h\n")), [Fx::Run(Cmd::WorktreeConfig { job: job.clone() })]);
+    assert_eq!(
+        done(&mut view, Cmd::WorktreeConfig { job: job.clone() }, Ok(CONFIG)),
+        [Fx::Run(Cmd::WorktreeList { job: job.clone(), path: path.clone() })]
+    );
+    let listing = "worktree /r/a\nHEAD aaa\nbranch refs/heads/main\n";
+    assert_eq!(
+        done(&mut view, Cmd::WorktreeList { job: job.clone(), path: path.clone() }, Ok(listing)),
+        [Fx::Run(Cmd::BranchKnown { job: job.clone(), path: path.clone() })]
+    );
+    assert_eq!(
+        done(&mut view, Cmd::BranchKnown { job: job.clone(), path: path.clone() }, Ok("")),
+        [Fx::Run(Cmd::WorktreeAdd { job: job.clone(), path: path.clone(), existing: false })]
+    );
+    assert_eq!(
+        done(&mut view, Cmd::WorktreeAdd { job: job.clone(), path: path.clone(), existing: false }, Ok("")),
+        [Fx::NewTab { cwd: Some(path) }]
+    );
+    // ホームは覚えていて、次は聞き直さない
+    let menu = row_menu(&mut view, "a");
+    assert_eq!(new_worktree(&mut view, &menu, "feat"), [Fx::Run(Cmd::WorktreeConfig { job })]);
+}
+
+#[test]
+fn new_worktree_from_a_worktree_row_starts_from_that_worktree_and_places_it_by_the_main_repository() {
+    let mut view = running(View::default(), 1);
+    view.handle(places(&[(1, "/r/a", None), (2, "/r/a", Some("/t/x"))]));
+    let menu = row_menu(&mut view, "⎇ x");
+    assert_eq!(new_worktree(&mut view, &menu, "feat"), [Fx::Run(Cmd::Home { job: job("/t/x", "/r/a", "feat") })]);
+}
+
+#[test]
+fn an_already_checked_out_branch_opens_a_tab_there() {
+    let mut view = running(View::default(), 1);
+    let job = job("/r/a", "/r/a", "feat");
+    let listing = "worktree /r/a\nHEAD aaa\nbranch refs/heads/main\n\nworktree /t/feat\nHEAD bbb\nbranch refs/heads/feat\n";
+    assert_eq!(
+        done(&mut view, Cmd::WorktreeList { job, path: "/h/.worktrees/a/feat".into() }, Ok(listing)),
+        [Fx::NewTab { cwd: Some("/t/feat".into()) }]
+    );
+}
+
+#[test]
+fn a_local_or_origin_branch_is_checked_out_without_b() {
+    let mut view = running(View::default(), 1);
+    let job = job("/r/a", "/r/a", "feat");
+    let path = std::path::PathBuf::from("/h/.worktrees/a/feat");
+    for (refs, existing) in [
+        ("refs/heads/feat\n", true),
+        ("refs/remotes/origin/feat\n", true),
+        ("refs/heads/feat\nrefs/remotes/origin/feat\n", true),
+        // `refs/heads/feat` を問うと、その下の `feat/login` も並ぶ。それは別のブランチ
+        ("refs/heads/feat/login\n", false),
+    ] {
+        assert_eq!(
+            done(&mut view, Cmd::BranchKnown { job: job.clone(), path: path.clone() }, Ok(refs)),
+            [Fx::Run(Cmd::WorktreeAdd { job: job.clone(), path: path.clone(), existing })],
+            "{refs:?}"
+        );
+    }
+}
+
+#[test]
+fn without_agentctl_the_default_place_is_used() {
+    let mut view = running(View::default(), 1);
+    let job = job("/r/a", "/r/a", "feat");
+    done(&mut view, Cmd::Home { job: job.clone() }, Ok("/h"));
+    let default = Fx::Run(Cmd::WorktreeList { job: job.clone(), path: "/h/.worktrees/a/feat".into() });
+    for answer in [Err("exit 127: agentctl: command not found"), Ok("not json"), Ok("{}")] {
+        assert_eq!(done(&mut view, Cmd::WorktreeConfig { job: job.clone() }, answer), std::slice::from_ref(&default), "{answer:?}");
+    }
+    // 設定にあれば、その置き場所
+    let custom = r#"{"worktree":{"path":"{repo}/.claude/worktrees/{name}"}}"#;
+    assert_eq!(
+        done(&mut view, Cmd::WorktreeConfig { job: job.clone() }, Ok(custom)),
+        [Fx::Run(Cmd::WorktreeList { job, path: "/r/a/.claude/worktrees/feat".into() })]
+    );
+}
+
+#[test]
+fn a_home_that_cannot_be_told_stops_with_a_hint() {
+    for answer in [Err("exit 1: boom"), Ok(""), Ok("relative/home\n")] {
+        let mut view = running(View::default(), 1);
+        assert!(done(&mut view, Cmd::Home { job: job("/r/a", "/r/a", "feat") }, answer).is_empty(), "{answer:?}");
+        let shown = screen(&mut view, 20, 60);
+        assert!(shown.shows("boom") || shown.shows("cannot tell the home directory"), "{answer:?}: {:?}", shown.lines);
+    }
+}
+
+#[test]
+fn an_existing_place_is_reported_and_nothing_is_removed() {
+    let refused = "fatal: '/h/.worktrees/a/feat' already exists";
+    // テストの書き方そのままの理由と、kit が失敗を伝える形（`exit <code>: <stderr の最初の行>`）
+    for error in [refused.to_string(), format!("exit 128: {refused}")] {
+        let mut view = running(View::default(), 1);
+        let add = Cmd::WorktreeAdd { job: job("/r/a", "/r/a", "feat"), path: "/h/.worktrees/a/feat".into(), existing: false };
+        assert!(done(&mut view, add, Err(&error)).is_empty(), "{error}");
+        let shown = screen(&mut view, 20, 60);
+        assert!(shown.shows(refused) && !shown.shows("exit 128"), "{error}: {:?}", shown.lines);
+    }
+}
+
+#[test]
+fn a_failed_step_is_explained_and_stops() {
+    let mut view = running(View::default(), 1);
+    let job = job("/r/a", "/r/a", "feat");
+    let path = std::path::PathBuf::from("/h/.worktrees/a/feat");
+    for step in [Cmd::WorktreeList { job: job.clone(), path: path.clone() }, Cmd::BranchKnown { job: job.clone(), path: path.clone() }] {
+        assert!(done(&mut view, step.clone(), Err("exit 128: fatal: not a git repository")).is_empty(), "{step:?}");
+        assert!(screen(&mut view, 20, 60).shows("not a git repository"), "{step:?}");
+    }
+}
+
+#[test]
+fn ctrl_b_g_asks_for_a_branch_from_the_place_of_the_active_tab() {
+    for (place, src) in [((1, "/r/a", None), "/r/a"), ((1, "/r/a", Some("/t/x")), "/t/x")] {
+        let mut view = running(View::default(), 1);
+        view.handle(places(&[place]));
+        let dialog = opened_menu(&view.handle(Event::Sidebar(SidebarCmd::NewWorktree))).expect("an input dialog");
+        assert!(dialog.dialog, "it opens straight into the name");
+        assert_eq!(labels(&dialog), ["New worktree"]);
+        assert_eq!(new_worktree(&mut view, &dialog, "feat"), [Fx::Run(Cmd::Home { job: job(src, "/r/a", "feat") })], "{src}");
+    }
+    // アクティブなタブの view だけが答える
+    let mut background = running(View::default(), 2);
+    background.handle(places(&[(1, "/r/a", None), (2, "/r/a", None)]));
+    assert!(background.handle(Event::Sidebar(SidebarCmd::NewWorktree)).is_empty());
+}
+
+#[test]
+fn ctrl_b_g_outside_a_repository_only_hints() {
+    let mut view = running(View::default(), 1);
+    view.handle(places(&[(2, "/r/a", None)]));
+    assert!(view.handle(Event::Sidebar(SidebarCmd::NewWorktree)).is_empty());
+    assert!(screen(&mut view, 20, 60).shows("no repository known for this tab yet"));
+}
+
+#[test]
+fn an_invalid_branch_name_is_refused_before_git_runs() {
+    let mut view = running(View::default(), 1);
+    view.handle(places(&[(1, "/r/a", None)]));
+    for name in ["-x", "a b", " feat"] {
+        let menu = row_menu(&mut view, "a");
+        assert!(new_worktree(&mut view, &menu, name).is_empty(), "{name:?}");
+        assert!(screen(&mut view, 20, 60).shows("invalid branch name"), "{name:?}");
+        view.handle(press('x'));
+    }
+}
+
+/// worktree `/t/x`（メインは `/r/a`）の中にタブ 2 があり、タブ 1 はメインのチェックアウトにある。
+fn with_worktree() -> View {
+    let mut view = running(View::default(), 1);
+    view.handle(places(&[(1, "/r/a", None), (2, "/r/a", Some("/t/x"))]));
+    view
+}
+
+fn remove(repo: &str, path: &str, force: bool, close: &[u32]) -> Cmd {
+    Cmd::WorktreeRemove { repo: repo.into(), path: path.into(), force, close: close.to_vec() }
+}
+
+/// 浮動メニューで `label`（`Kind::Confirm` の項目）を選び、浮動メニューが渡す続きを view に返して、view が開いた確認を返す。
+/// （`choose` は確認を浮動メニューの中だけで済ませ、view が確認を組み直すところを通らない。）
+fn confirmation(view: &mut View, menu: &MenuSpec, label: &str) -> MenuSpec {
+    let at = menu.items.iter().position(|item| item.label == label).unwrap_or_else(|| panic!("no such item: {label}"));
+    assert_eq!(menu.items[at].kind, Kind::Confirm, "{label}");
+    let mut popup = PopupState::new(menu.clone());
+    for _ in 0..at {
+        popup.key(Key::Down);
+    }
+    let handed = popup.key(Key::Enter).into_iter().find_map(|out| match out {
+        Out::Result(result) => Some(result),
+        _ => None,
+    });
+    let effects = acts(view.handle(Event::MenuResult(handed.expect("the popup hands the confirmation over"))));
+    let [Fx::OpenPopup { spec, .. }] = effects.as_slice() else { panic!("only the confirmation opens, nothing runs: {effects:?}") };
+    spec.clone()
+}
+
+/// worktree `x` の行から `Delete worktree` を選んで確かめる。そのあとの効果。
+fn delete_x(view: &mut View) -> Vec<Fx> {
+    let menu = row_menu(view, "⎇ x");
+    let confirm = confirmation(view, &menu, "Delete worktree");
+    view.handle(Event::MenuResult(choose(&confirm, "Delete worktree", None).unwrap()))
+}
+
+fn query(root: &str, pane_ids: &[u32]) -> Vec<Fx> {
+    vec![Fx::Ext(Outgoing::QueryPaneCwds { root: root.into(), pane_ids: pane_ids.to_vec(), force: false })]
+}
+
+/// `--force` で消す前の問い。
+fn forced_query(root: &str, pane_ids: &[u32]) -> Vec<Fx> {
+    vec![Fx::Ext(Outgoing::QueryPaneCwds { root: root.into(), pane_ids: pane_ids.to_vec(), force: true })]
+}
+
+fn answer(root: &str, cwds: &[(u32, &str)], force: bool) -> Ev {
+    let cwds = cwds.iter().map(|(id, cwd)| (*id, std::path::PathBuf::from(cwd))).collect();
+    Event::Ext(Incoming::PaneCwds { root: root.into(), cwds, force })
+}
+
+fn pane_cwds(root: &str, cwds: &[(u32, &str)]) -> Ev {
+    answer(root, cwds, false)
+}
+
+fn closes(pane_ids: &[u32]) -> Vec<Fx> {
+    vec![Fx::Ext(Outgoing::ClosePanes { pane_ids: pane_ids.to_vec() })]
+}
+
+#[test]
+fn the_main_checkout_has_no_delete_item() {
+    let mut view = with_worktree();
+    assert!(!labels(&row_menu(&mut view, "a")).contains(&"Delete worktree"), "the repository row");
+    assert!(!labels(&menu_at(&mut view, "t1")).contains(&"Delete worktree"), "a tab on the main checkout");
+    assert!(labels(&row_menu(&mut view, "⎇ x")).contains(&"Delete worktree"));
+    // 他のセッションのタブは、どこにあるかを知らない
+    with_other_expanded(&mut view);
+    assert!(!labels(&menu_at(&mut view, "remote")).contains(&"Delete worktree"));
+}
+
+#[test]
+fn a_tab_in_a_worktree_offers_delete_worktree_right_below_close_tab() {
+    let mut view = with_worktree();
+    let tab_menu = menu_at(&mut view, "t2");
+    assert_eq!(labels(&tab_menu), ["Switch", "Rename tab", "Close tab", "Delete worktree", "New tab here"]);
+    let from_tab = confirmation(&mut view, &tab_menu, "Delete worktree");
+    let row = row_menu(&mut view, "⎇ x");
+    let from_row = confirmation(&mut view, &row, "Delete worktree");
+    assert_eq!(from_tab, from_row, "the same confirmation as from the worktree row");
+}
+
+#[test]
+fn deleting_asks_first_then_removes_without_force() {
+    let mut view = with_worktree();
+    let menu = row_menu(&mut view, "⎇ x");
+    let confirm = confirmation(&mut view, &menu, "Delete worktree");
+    assert_eq!(confirm.title, "Delete worktree x?");
+    assert_eq!(confirm.notes, ["Removes x and closes the panes inside it.", "The branch stays; ignored files are deleted."]);
+    assert_eq!(labels(&confirm), ["Cancel", "Delete worktree"], "Cancel comes first");
+    let result = choose(&confirm, "Delete worktree", None).unwrap();
+    // 消すと cwd を答えられなくなるペインがあるので、消す前にペインの cwd を問い、その答えで消す
+    assert_eq!(view.handle(Event::MenuResult(result.clone())), query("/t/x", &[10, 11, 12]));
+    let cwds = [(10, "/r/a"), (11, "/t/x"), (12, "/r/a")];
+    assert_eq!(view.handle(pane_cwds("/t/x", &cwds)), [Fx::Run(remove("/r/a", "/t/x", false, &[11]))]);
+
+    // 確認のあいだに worktree のタブがなくなったら、メインのリポジトリが分からないので消さない
+    view.handle(places(&[(1, "/r/a", None)]));
+    assert!(view.handle(Event::MenuResult(result)).is_empty());
+    assert!(screen(&mut view, 20, 60).shows("the worktree is no longer open"));
+    view.handle(press('x'));
+    assert!(view.handle(pane_cwds("/t/x", &cwds)).is_empty(), "nor when the answer comes after the tab closed");
+    assert!(screen(&mut view, 20, 60).shows("the worktree is no longer open"));
+}
+
+#[test]
+fn the_note_of_the_confirmation_is_shown_whole_even_for_a_long_name() {
+    let mut view = running(View::default(), 1);
+    view.handle(places(&[(1, "/r/a", None), (2, "/r/a", Some("/t/feature-login-page-redesign-v2"))]));
+    let menu = menu_at(&mut view, "⎇ feature");
+    let confirm = confirmation(&mut view, &menu, "Delete worktree");
+    assert_eq!(
+        confirm.notes.join(" "),
+        "Removes feature-login-page-redesign-v2 and closes the panes inside it. The branch stays; ignored files are deleted."
+    );
+    let (width, height) = confirm.popup_size();
+    let shown = screen(&mut Popup::new(confirm.clone(), 9), height, width);
+    for note in &confirm.notes {
+        assert!(shown.shows(note), "{note:?} is cut: {:?}", shown.lines);
+    }
+}
+
+#[test]
+fn a_refusal_for_changes_asks_again_before_forcing() {
+    let refused = "exit 128: fatal: '/t/x' contains modified or untracked files, use --force to delete it";
+    let mut view = with_worktree();
+    let effects = acts(done(&mut view, remove("/r/a", "/t/x", false, &[11]), Err(refused)));
+    let [Fx::OpenPopup { spec: ask, .. }] = effects.as_slice() else { panic!("a second question, and nothing runs or closes: {effects:?}") };
+    // 1 つの確認で済む（浮動メニューの `Kind::Confirm` と同じ形。既定は先頭の Cancel）
+    assert_eq!(ask.title, "Force delete x?");
+    assert_eq!(ask.notes, ["x has modified or untracked files.", "Force delete discards them. The branch stays."]);
+    assert_eq!(labels(ask), ["Cancel", "Force delete (discard changes)"], "Cancel comes first");
+    assert_eq!(choose(ask, "Cancel", None), None, "cancelling hands nothing back");
+    // `--force` の前にも、ペインの cwd を問い直す（確かめているあいだに、ペインが worktree に出入りしているかもしれない）
+    let result = choose(ask, "Force delete (discard changes)", None).unwrap();
+    assert_eq!(view.handle(Event::MenuResult(result)), forced_query("/t/x", &[10, 11, 12]));
+    let now = [(10, "/t/x"), (11, "/r/a"), (12, "/t/x/sub")];
+    assert_eq!(view.handle(answer("/t/x", &now, true)), [Fx::Run(remove("/r/a", "/t/x", true, &[10, 12]))], "the panes inside now");
+    assert_eq!(done(&mut view, remove("/r/a", "/t/x", true, &[10, 12]), Ok("")), closes(&[10, 12]));
+
+    // 他の理由の失敗と、`--force` でも断られたときは、確かめずに理由だけを出し、何も閉じない
+    for (cmd, error) in [
+        (remove("/r/a", "/t/x", false, &[11]), "exit 128: fatal: cannot remove a locked working tree"),
+        (remove("/r/a", "/t/x", true, &[11]), refused),
+    ] {
+        let mut view = with_worktree();
+        assert!(done(&mut view, cmd.clone(), Err(error)).is_empty(), "{cmd:?}");
+        let shown = screen(&mut view, 20, 100);
+        assert!(shown.shows(error.trim_start_matches("exit 128: ")) && !shown.shows("exit 128"), "{cmd:?}: {:?}", shown.lines);
+    }
+}
+
+#[test]
+fn only_the_panes_inside_the_removed_worktree_are_closed() {
+    let mut view = with_worktree();
+    // 浮いているペインも数える。隠れているペインは数えない
+    let mut own = plugin(9, URL);
+    own.y = 1;
+    let floating = PaneRef { is_floating: true, ..terminal(13, 0, 0, false) };
+    let hidden = PaneRef { is_suppressed: true, ..terminal(14, 0, 0, false) };
+    view.handle(Event::Panes(panes(vec![
+        (0, vec![own, terminal(10, 32, 0, true), floating]),
+        (1, vec![terminal(11, 32, 0, false), hidden]),
+        (2, vec![terminal(12, 32, 0, false)]),
+    ])));
+    // ペイン 10 の知らされた cwd は、daemon が配る内容で届く
+    let places = |overrides: &[(u32, &str)]| {
+        let Event::Ext(Incoming::Repos(repos)) = places(&[(1, "/r/a", None), (2, "/r/a", Some("/t/x"))]) else { unreachable!() };
+        let overrides = overrides.iter().map(|(id, cwd)| (*id, std::path::PathBuf::from(cwd))).collect();
+        Event::Ext(Incoming::Repos(Repos { overrides, ..repos }))
+    };
+    view.handle(places(&[(10, "/t/x")]));
+    let removes = |close: &[u32]| vec![Fx::Run(remove("/r/a", "/t/x", false, close))];
+
+    // 消す前に問う
+    assert_eq!(delete_x(&mut view), query("/t/x", &[10, 11, 12, 13]));
+    let cwds = [(10, "/r/a"), (11, "/r/a"), (12, "/t/x/sub"), (13, "/t/x")];
+    assert_eq!(view.handle(pane_cwds("/t/x", &cwds)), removes(&[10, 12, 13]));
+    // プロセスの cwd が分からなくても、知らされた cwd があれば閉じる
+    assert_eq!(view.handle(pane_cwds("/t/x", &cwds[1..])), removes(&[10, 12, 13]));
+    // 消せたら、そのペインを閉じる。断られたら、何も閉じない
+    assert_eq!(done(&mut view, remove("/r/a", "/t/x", false, &[10, 12, 13]), Ok("")), closes(&[10, 12, 13]));
+    assert!(done(&mut view, remove("/r/a", "/t/x", false, &[10, 12, 13]), Err("exit 128: fatal: boom")).is_empty());
+    let cwds = &cwds[..3];
+
+    // daemon が取り消した知らせは、view からも消える
+    view.handle(places(&[]));
+    assert_eq!(view.handle(pane_cwds("/t/x", cwds)), removes(&[12]));
+    // pipe から直接届いた知らせも数える
+    view.handle(Event::Ext(Incoming::CwdOverride { pane_id: 11, cwd: Some("/t/x/docs".into()) }));
+    assert_eq!(view.handle(pane_cwds("/t/x", cwds)), removes(&[11, 12]));
+    // 中に誰もいなければ、消したあとに閉じるものはない
+    view.handle(Event::Ext(Incoming::CwdOverride { pane_id: 11, cwd: None }));
+    assert_eq!(view.handle(pane_cwds("/t/x", &[(12, "/r/b")])), removes(&[]));
+    assert!(done(&mut view, remove("/r/a", "/t/x", false, &[]), Ok("")).is_empty());
 }
 
 /// 列を指定したクリック。左の余白（1 桁）と矢印の領域は列 0 から 2、名前は列 3 から。

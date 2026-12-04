@@ -15,6 +15,7 @@ use crate::core::keys::RowKey;
 use crate::core::model::{ensure_current, keep_live, validate_group_name, Fold, Folds, Listing, Model, SavedFolds};
 use crate::core::roles::REFRESH_SECS;
 use crate::core::tree::{build, GroupLine, Row, TabLine};
+use crate::core::worktree::{self, Job};
 use crate::core::{Ev, Fx, Incoming, Outgoing};
 
 /// 追加の走査までの秒数。`NewTabIn`・kill・delete のあと、残した group の消失を確かめるときに使う。
@@ -32,10 +33,13 @@ enum Action {
     DeleteSession,
     NewTab,
     NewGroup,
+    NewWorktree,
+    DeleteWorktree,
+    ForceDeleteWorktree,
 }
 
 impl Action {
-    const ALL: [Action; 9] = [
+    const ALL: [Action; 12] = [
         Action::Switch,
         Action::GoToTab,
         Action::RenameTab,
@@ -45,6 +49,9 @@ impl Action {
         Action::DeleteSession,
         Action::NewTab,
         Action::NewGroup,
+        Action::NewWorktree,
+        Action::DeleteWorktree,
+        Action::ForceDeleteWorktree,
     ];
 
     fn id(self) -> &'static str {
@@ -58,6 +65,9 @@ impl Action {
             Action::DeleteSession => "delete_session",
             Action::NewTab => "new_tab",
             Action::NewGroup => "new_group",
+            Action::NewWorktree => "new_worktree",
+            Action::DeleteWorktree => "delete_worktree",
+            Action::ForceDeleteWorktree => "force_delete_worktree",
         }
     }
 
@@ -72,6 +82,9 @@ impl Action {
             Action::DeleteSession => "Delete session",
             Action::NewTab => "New tab in this repo",
             Action::NewGroup => "New group",
+            Action::NewWorktree => "New worktree",
+            Action::DeleteWorktree => "Delete worktree",
+            Action::ForceDeleteWorktree => "Force delete (discard changes)",
         }
     }
 
@@ -82,6 +95,8 @@ impl Action {
     fn item(self, title: &str) -> Item {
         let kind = match self {
             Action::RenameTab | Action::RenameSession => Kind::Input { prefill: title.to_string() },
+            Action::NewWorktree => Kind::Input { prefill: String::new() },
+            Action::DeleteWorktree => Kind::Confirm,
             _ => Kind::Run,
         };
         Item::new(self.id(), self.label(), kind)
@@ -140,6 +155,58 @@ pub enum Screen<'a> {
     Tree { hint: Option<&'a str>, rows: &'a [Row<'a>], selected: Option<usize>, footer: bool },
 }
 
+/// パスの最後の名前（行の表示と同じ）。
+fn leaf(path: &std::path::Path) -> String {
+    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// 浮動メニューの注記 1 行の、切れずに出る最大の桁数（浮動メニューの幅の上限から、余白を引いたもの）。
+const NOTE_COLS: usize = 54;
+
+/// `text` を、語の区切りで `cols` 桁以内の行に分ける（1 語で `cols` を超えるものは、そのまま 1 行にする）。
+fn wrap(text: &str, cols: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        match lines.last_mut() {
+            Some(line) if line.width() + 1 + word.width() <= cols => {
+                line.push(' ');
+                line.push_str(word);
+            }
+            _ => lines.push(word.to_string()),
+        }
+    }
+    lines
+}
+
+/// worktree を消す確認。どの行（worktree の行、その中のタブの行）から選んでも同じで、worktree の行を指す。
+/// 浮動メニューの `Kind::Confirm` が作る確認と同じ形（既定は先頭の Cancel）。
+fn delete_confirmation(root: &std::path::Path) -> MenuSpec {
+    let name = leaf(root);
+    let notes = [format!("Removes {name} and closes the panes inside it."), "The branch stays; ignored files are deleted.".to_string()];
+    let action = Action::DeleteWorktree;
+    MenuSpec {
+        target: serde_json::to_string(&RowKey::Worktree(root.to_path_buf())).unwrap_or_default(),
+        title: format!("{} {name}?", action.label()),
+        notes: notes.iter().flat_map(|note| wrap(note, NOTE_COLS)).collect(),
+        items: vec![Item::new("", "Cancel", Kind::Cancel), Item::new(action.id(), action.label(), Kind::Run)],
+        dialog: false,
+    }
+}
+
+/// 変更・untracked のファイルがあって git が断ったあとの、変更を捨てて消すかの確認（既定は先頭の Cancel）。
+fn force_confirmation(root: &std::path::Path) -> MenuSpec {
+    let name = leaf(root);
+    let notes = [format!("{name} has modified or untracked files."), "Force delete discards them. The branch stays.".to_string()];
+    let action = Action::ForceDeleteWorktree;
+    MenuSpec {
+        target: serde_json::to_string(&RowKey::Worktree(root.to_path_buf())).unwrap_or_default(),
+        title: format!("Force delete {name}?"),
+        notes: notes.iter().flat_map(|note| wrap(note, NOTE_COLS)).collect(),
+        items: vec![Item::new("", "Cancel", Kind::Cancel), Item::new(action.id(), action.label(), Kind::Run)],
+        dialog: false,
+    }
+}
+
 #[derive(Default)]
 pub struct View {
     model: Model,
@@ -196,6 +263,8 @@ pub struct View {
     menu_unavailable: bool,
     dirty: bool,
     group_layout: Option<String>,
+    /// worktree の置き場所の `~` に使うホーム。最初の worktree を作るときに `Cmd::Home` で尋ね、あとは覚えておく。
+    home: Option<PathBuf>,
 }
 
 const DEFAULT_GROUP_LAYOUT: &str = "workspace";
@@ -206,7 +275,7 @@ impl View {
     }
 
     fn active_repo(&self) -> Option<&PathBuf> {
-        self.model.layout.tabs.iter().find(|t| t.active).and_then(|t| self.model.repos.get(&t.tab_id))
+        self.model.layout.tabs.iter().find(|t| t.active).and_then(|t| self.model.repos.get(&t.tab_id)).map(|place| &place.repo)
     }
 
     /// 開いて見えるグループか。`open`（自分で開いた）にあるか、`closed`（自分で畳んだ）になくて、
@@ -296,7 +365,8 @@ impl View {
                     name: t.name.clone(),
                     active: t.active,
                     session: session.map(str::to_string),
-                    repo: session.is_none().then(|| m.repos.get(&t.tab_id).cloned()).flatten(),
+                    repo: session.is_none().then(|| m.repos.get(&t.tab_id).map(|place| place.repo.clone())).flatten(),
+                    worktree: session.is_none().then(|| m.repos.get(&t.tab_id).and_then(|place| place.worktree.clone())).flatten(),
                     badge: if session.is_none() { m.badges.tab(t.tab_id) } else { String::new() },
                 })
                 .collect();
@@ -399,10 +469,13 @@ impl View {
         self.model.groups.iter().any(|g| g.name == name && g.current)
     }
 
-    /// 畳んだグループの中のタブが選ばれていたら、選択をそのグループの行へ移す。
+    /// 畳んだグループの中の行が選ばれていたら、選択をそのグループの行へ移す。
+    /// リポジトリと worktree の行は、今のセッションのタブにだけ出る。
     fn settle_selection(&mut self) {
         let hidden = match &self.list.selected {
-            Some(RowKey::Tab { session: None, .. }) => self.model.groups.iter().find(|g| g.current && !self.is_open(&g.name)),
+            Some(RowKey::Tab { session: None, .. } | RowKey::Repo(_) | RowKey::Worktree(_)) => {
+                self.model.groups.iter().find(|g| g.current && !self.is_open(&g.name))
+            }
             Some(RowKey::Tab { session: Some(name), .. }) if !self.is_open(name) => self.model.groups.iter().find(|g| &g.name == name),
             _ => None,
         };
@@ -469,11 +542,11 @@ impl View {
                 self.model.layout.tab(*id).map(|t| vec![Fx::FocusTab { position: t.position }]).unwrap_or_default()
             }
             RowKey::Tab { session: Some(session), id } => self.go_to_tab(session, *id),
-            RowKey::GroupsHeader => {
+            // 見出し・リポジトリ・worktree の行は、メニューを開く
+            RowKey::GroupsHeader | RowKey::Repo(_) | RowKey::Worktree(_) => {
                 let line = self.line_of(key);
                 self.open_menu(self.menu_spec(key), line)
             }
-            RowKey::Repo(_) => Vec::new(),
         }
     }
 
@@ -545,10 +618,19 @@ impl View {
                     actions.push(Action::Switch);
                 }
                 actions.extend([Action::RenameTab, Action::CloseTab]);
+                // worktree の中のタブだけ（メインのチェックアウトは消さない）
+                if m.repos.get(id).is_some_and(|place| place.worktree.is_some()) {
+                    actions.push(Action::DeleteWorktree);
+                }
                 if m.repos.contains_key(id) {
                     actions.push(Action::NewTab);
                 }
-                Some(spec(tab.name.clone(), actions))
+                let mut spec = spec(tab.name.clone(), actions);
+                // worktree の中のタブなら、新しいタブもその worktree に開く
+                if m.repos.get(id).is_some_and(|place| place.worktree.is_some()) {
+                    spec.items.iter_mut().filter(|item| item.id == Action::NewTab.id()).for_each(|item| item.label = "New tab here".into());
+                }
+                Some(spec)
             }
             RowKey::Tab { session: Some(session), id } => {
                 let tab = m.other_tabs.get(session)?.iter().find(|t| t.tab_id == *id)?;
@@ -556,7 +638,14 @@ impl View {
             }
             RowKey::Repo(root) => {
                 let title = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                Some(spec(title, vec![Action::NewTab]))
+                Some(spec(title, vec![Action::NewTab, Action::NewWorktree]))
+            }
+            RowKey::Worktree(root) => {
+                let title = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let mut spec = spec(title, vec![Action::NewTab, Action::NewWorktree, Action::DeleteWorktree]);
+                // 開くタブの cwd は worktree のルート（リポジトリのルートではない）
+                spec.items[0].label = "New tab here".into();
+                Some(spec)
             }
         }
     }
@@ -582,7 +671,16 @@ impl View {
 
     fn perform(&mut self, result: MenuResult) -> Vec<Fx> {
         if let Some(next) = result.next {
-            let line = serde_json::from_str::<RowKey>(&result.target).map_or(0, |key| self.line_of(&key));
+            let target = serde_json::from_str::<RowKey>(&result.target).ok();
+            let line = target.as_ref().map_or(0, |key| self.line_of(key));
+            // worktree を消す確認は、どの行から選んでも同じもの（worktree の名前と注記）にする
+            if next.items.iter().any(|item| item.id == Action::DeleteWorktree.id()) {
+                let Some(root) = target.and_then(|key| self.worktree_of(&key)) else {
+                    self.set_hint(Some("the worktree is no longer open".into()));
+                    return Vec::new();
+                };
+                return self.open_menu(Some(delete_confirmation(&root)), line);
+            }
             return self.open_menu(Some(next), line);
         }
         let (Ok(target), Some(action)) = (serde_json::from_str::<RowKey>(&result.target), Action::from_id(&result.item)) else {
@@ -590,6 +688,13 @@ impl View {
         };
         if let (Action::NewGroup, RowKey::GroupsHeader, Some(name)) = (action, &target, &result.text) {
             return self.new_group(name.clone());
+        }
+        if let (Action::NewWorktree, Some(branch)) = (action, &result.text) {
+            return self.new_worktree(&target, branch.clone());
+        }
+        if let Action::DeleteWorktree | Action::ForceDeleteWorktree = action {
+            let force = action == Action::ForceDeleteWorktree;
+            return self.delete_worktree(&target, force);
         }
         let m = &self.model;
         match (action, target, result.text) {
@@ -609,9 +714,9 @@ impl View {
             }
             (Action::KillSession, RowKey::Group(name), _) => vec![Fx::Run(Cmd::KillSession { name })],
             (Action::DeleteSession, RowKey::Group(name), _) => vec![Fx::Run(Cmd::DeleteSession { name })],
-            (Action::NewTab, RowKey::Repo(root), _) => vec![Fx::NewTab { cwd: Some(root) }],
+            (Action::NewTab, RowKey::Repo(root) | RowKey::Worktree(root), _) => vec![Fx::NewTab { cwd: Some(root) }],
             (Action::NewTab, RowKey::Tab { session: None, id }, _) => {
-                vec![Fx::NewTab { cwd: m.repos.get(&id).cloned() }]
+                vec![Fx::NewTab { cwd: m.repos.get(&id).map(|place| place.worktree.clone().unwrap_or_else(|| place.repo.clone())) }]
             }
             _ => Vec::new(),
         }
@@ -638,9 +743,157 @@ impl View {
                 let line = self.line_of(&RowKey::GroupsHeader);
                 self.new_group_dialog(line)
             }
-            // worktree は agents が作る
-            SidebarCmd::NewWorktree => Vec::new(),
+            SidebarCmd::NewWorktree => self.new_worktree_dialog(),
         }
+    }
+
+    /// `ctrl+b G`。今のタブの場所（worktree の中ならその worktree、でなければリポジトリ）を元に、ブランチ名の入力から始める。
+    fn new_worktree_dialog(&mut self) -> Vec<Fx> {
+        let place = self.model.layout.tabs.iter().find(|t| t.active).and_then(|t| self.model.repos.get(&t.tab_id));
+        let Some(place) = place else {
+            self.set_hint(Some("no repository known for this tab yet".into()));
+            return Vec::new();
+        };
+        let key = match &place.worktree {
+            Some(worktree) => RowKey::Worktree(worktree.clone()),
+            None => RowKey::Repo(place.repo.clone()),
+        };
+        let dialog = self.menu_spec(&key).map(|spec| MenuSpec {
+            dialog: true,
+            items: spec.items.into_iter().filter(|item| item.id == Action::NewWorktree.id()).collect(),
+            ..spec
+        });
+        let line = self.line_of(&key);
+        self.open_menu(dialog, line)
+    }
+
+    /// メニューで入力したブランチの worktree を、行の場所から作り始める。元はリポジトリの行ならメインのルート、worktree の行ならその worktree。
+    /// 手順は `Cmd` が持ち回り、ホームが分かっていれば、それを尋ねる手順を飛ばす。
+    fn new_worktree(&mut self, target: &RowKey, branch: String) -> Vec<Fx> {
+        let (src, repo) = match target {
+            RowKey::Repo(root) => (root.clone(), root.clone()),
+            RowKey::Worktree(root) => {
+                let repo = self.model.repos.values().find(|place| place.worktree.as_ref() == Some(root)).map(|place| place.repo.clone());
+                // 置き場所の `{repo}` に要るメインのルートが分からない（タブが閉じられた）ときは、推し量らない
+                let Some(repo) = repo else {
+                    self.set_hint(Some("the worktree is no longer open".into()));
+                    return Vec::new();
+                };
+                (root.clone(), repo)
+            }
+            _ => return Vec::new(),
+        };
+        if let Err(hint) = worktree::validate_branch(&branch) {
+            self.set_hint(Some(hint));
+            return Vec::new();
+        }
+        let job = Job { src, repo, branch };
+        vec![Fx::Run(if self.home.is_some() { Cmd::WorktreeConfig { job } } else { Cmd::Home { job } })]
+    }
+
+    /// worktree を作る手順の 1 つが終わった。結果で次の手順に進む。git が断ったら、その理由をヒントにして止まる（何も消さない）。
+    fn worktree_step(&mut self, cmd: Cmd, result: Result<String, String>) -> Vec<Fx> {
+        match (cmd, result) {
+            (Cmd::Home { job }, Ok(out)) => {
+                let home = PathBuf::from(out.trim());
+                // 相対のホームで `~` を展開すると、リポジトリの下に `~` を作ってしまう
+                if !home.is_absolute() {
+                    self.hint = Some("cannot tell the home directory".into());
+                    return Vec::new();
+                }
+                self.home = Some(home);
+                vec![Fx::Run(Cmd::WorktreeConfig { job })]
+            }
+            // agentctl が無い・読めないときは、既定の置き場所にする
+            (Cmd::WorktreeConfig { job }, result) => {
+                let Some(home) = self.home.clone() else { return vec![Fx::Run(Cmd::Home { job })] };
+                let template = result.ok().and_then(|out| worktree::template_of(&out)).unwrap_or_else(|| worktree::DEFAULT_PATH.to_string());
+                let path = worktree::place(&template, &job.repo, &job.branch, &home);
+                vec![Fx::Run(Cmd::WorktreeList { job, path })]
+            }
+            // もうどこかの worktree にあるブランチは、そこにタブを開くだけ
+            (Cmd::WorktreeList { job, path }, Ok(out)) => match worktree::checked_out_at(&out, &job.branch) {
+                Some(at) => vec![Fx::NewTab { cwd: Some(at) }],
+                None => vec![Fx::Run(Cmd::BranchKnown { job, path })],
+            },
+            (Cmd::BranchKnown { job, path }, Ok(out)) => {
+                let existing = worktree::known_branch(&out, &job.branch);
+                vec![Fx::Run(Cmd::WorktreeAdd { job, path, existing })]
+            }
+            (Cmd::WorktreeAdd { path, .. }, Ok(_)) => vec![Fx::NewTab { cwd: Some(path) }],
+            (_, Err(error)) => {
+                self.hint = Some(worktree::refusal(&error));
+                Vec::new()
+            }
+            (_, Ok(_)) => Vec::new(),
+        }
+    }
+
+    /// 行が指す linked worktree のルート。worktree の行か、worktree の中にある今のセッションのタブ。メインのチェックアウトは `None`。
+    fn worktree_of(&self, key: &RowKey) -> Option<PathBuf> {
+        match key {
+            RowKey::Worktree(root) => Some(root.clone()),
+            RowKey::Tab { session: None, id } => self.model.repos.get(id).and_then(|place| place.worktree.clone()),
+            _ => None,
+        }
+    }
+
+    /// 行が指す worktree のメインのリポジトリ。分からない（その worktree のタブがもうない）ときは、推し量らずにヒントを出して `None`。
+    fn main_repo_of(&mut self, root: &std::path::Path) -> Option<PathBuf> {
+        let repo = self.model.repos.values().find(|place| place.worktree.as_deref() == Some(root)).map(|place| place.repo.clone());
+        let repo = repo.filter(|repo| repo != root);
+        if repo.is_none() {
+            self.set_hint(Some("the worktree is no longer open".into()));
+        }
+        repo
+    }
+
+    /// 確認を経て、行が指す worktree を消し始める。消すと cwd を答えられなくなるペインがあるので、先に今のセッションのペインの cwd を問う。
+    /// `--force` のときも問い直す（確かめているあいだに、ペインが worktree に出入りしているかもしれない）。
+    fn delete_worktree(&mut self, target: &RowKey, force: bool) -> Vec<Fx> {
+        let Some(root) = self.worktree_of(target) else { return Vec::new() };
+        if self.main_repo_of(&root).is_none() {
+            return Vec::new();
+        }
+        vec![Fx::Ext(Outgoing::QueryPaneCwds { root, pane_ids: self.terminal_panes(), force })]
+    }
+
+    /// 消す前に問うたペインの cwd が届いた。中にいるペイン（知らされた cwd があればそれ、なければプロセスの cwd で見る）を持って消す。
+    fn pane_cwds(&mut self, root: PathBuf, cwds: &BTreeMap<u32, PathBuf>, force: bool) -> Vec<Fx> {
+        let Some(repo) = self.main_repo_of(&root) else { return Vec::new() };
+        let close = self.inside(&root, cwds);
+        vec![Fx::Run(Cmd::WorktreeRemove { repo, path: root, force, close })]
+    }
+
+    /// worktree を消し終えた、または git が断った。消せたら、消す前に求めた中にいるペインを閉じる。断られたら何も閉じない。
+    /// 変更・untracked のファイルで断られたら（`--force` なしのときだけ）、変更を捨てて消すかをもう一度確かめる。他の理由はヒントにする。
+    fn removed(&mut self, path: PathBuf, force: bool, close: Vec<u32>, result: Result<String, String>) -> Vec<Fx> {
+        match result {
+            Ok(_) if close.is_empty() => Vec::new(),
+            Ok(_) => vec![Fx::Ext(Outgoing::ClosePanes { pane_ids: close })],
+            Err(error) if !force && worktree::refused_for_changes(&error) => {
+                let line = self.line_of(&RowKey::Worktree(path.clone()));
+                self.open_menu(Some(force_confirmation(&path)), line)
+            }
+            Err(error) => {
+                self.hint = Some(worktree::refusal(&error));
+                Vec::new()
+            }
+        }
+    }
+
+    /// 今のセッションの、隠れていない端末ペイン（浮いているペインも入る）。
+    fn terminal_panes(&self) -> Vec<u32> {
+        let panes = self.model.layout.panes.values().flatten();
+        let ids: BTreeSet<u32> = panes.filter(|p| !p.is_plugin && !p.is_suppressed).map(|p| p.id).collect();
+        ids.into_iter().collect()
+    }
+
+    /// worktree の中にいるペイン。ペインの cwd は、知らされた cwd があればそれ、なければプロセスの cwd（`cwds`）。
+    fn inside(&self, root: &std::path::Path, cwds: &BTreeMap<u32, PathBuf>) -> Vec<u32> {
+        let effective: BTreeMap<u32, PathBuf> =
+            self.terminal_panes().into_iter().filter_map(|id| Some((id, self.model.effective_cwd(id, cwds.get(&id))?))).collect();
+        worktree::panes_inside(root, &effective)
     }
 
     /// 一覧を挟まず、名前の入力から始める（キーの近道と `+ New` で同じ）。
@@ -942,6 +1195,15 @@ impl View {
     fn cmd_done(&mut self, cmd: Cmd, result: Result<String, String>) -> Vec<Fx> {
         self.dirty = true;
         match (cmd, result) {
+            (
+                cmd @ (Cmd::Home { .. }
+                | Cmd::WorktreeConfig { .. }
+                | Cmd::WorktreeList { .. }
+                | Cmd::BranchKnown { .. }
+                | Cmd::WorktreeAdd { .. }),
+                result,
+            ) => self.worktree_step(cmd, result),
+            (Cmd::WorktreeRemove { path, force, close, .. }, result) => self.removed(path, force, close, result),
             // 足したタブが木に出るよう、そのグループを開いて、走査し直す
             // 他のセッションのメタデータは 1 秒ほどに 1 回しか書かれないので、少し遅れてもう 1 回走査する
             (Cmd::NewTabIn { session }, Ok(_)) => {
@@ -1036,9 +1298,20 @@ impl Role<Cmd, Incoming, Outgoing> for View {
                 self.dirty |= self.model.badges.apply(badges);
                 Vec::new()
             }
+            // 知らされた cwd は、daemon が持つものに揃える（取り消しも、この view が開く前の知らせも届く）
             Event::Ext(Incoming::Repos(repos)) => {
-                self.dirty |= self.model.repos != repos;
-                self.model.repos = repos;
+                self.dirty |= self.model.repos != repos.places;
+                self.model.repos = repos.places;
+                self.model.cwd_overrides = repos.overrides;
+                Vec::new()
+            }
+            Event::Ext(Incoming::PaneCwds { root, cwds, force }) => self.pane_cwds(root, &cwds, force),
+            // 消した worktree の中にいるペインを閉じるのに使う。描く内容は変わらない
+            Event::Ext(Incoming::CwdOverride { pane_id, cwd }) => {
+                match cwd {
+                    Some(cwd) => self.model.cwd_overrides.insert(pane_id, cwd),
+                    None => self.model.cwd_overrides.remove(&pane_id),
+                };
                 Vec::new()
             }
             Event::Ext(Incoming::Folds(folds)) => self.receive(folds),

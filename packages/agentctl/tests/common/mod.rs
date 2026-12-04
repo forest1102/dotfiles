@@ -15,7 +15,7 @@ use std::path::Path;
 
 #[allow(unused_imports)]
 pub use fakes::{
-    FakeClaude, FakeClock, FakeEditor, FakeFiles, FakeGit, FakeJobs, FakeStdin, FakeZellij, Layout, Opened, OpenedPane, OpenedTab,
+    FakeClaude, FakeClock, FakeEditor, FakeFiles, FakeGit, FakeJobs, FakeStdin, FakeZellij, Layout, Opened, OpenedPane, OpenedTab, Pipe,
     Resurrect,
 };
 #[allow(unused_imports)]

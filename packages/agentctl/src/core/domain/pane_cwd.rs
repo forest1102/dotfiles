@@ -4,6 +4,8 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use anodized::spec;
+use serde::Serialize;
 use serde_json::{json, Value};
 
 use super::shell::shell_word;
@@ -61,6 +63,23 @@ impl Record {
         let session_id = value.get("session_id").and_then(Value::as_str).map(str::to_string);
         Some(Self { cwd, session_id })
     }
+}
+
+/// サイドバー（`zellij-workspaces`）に、ペインの Claude が今いるディレクトリを知らせる pipe の名前。
+pub const SIDEBAR_PIPE: &str = "workspaces-cwd";
+
+/// `SIDEBAR_PIPE` の本文。キーは `pane`, `cwd` の順。`cwd` が無いのは、Claude がそのペインを去った（知らせた値の取り消し）。
+/// パスは UTF-8 であること（JSON の文字列にできないパスは、呼ぶ側で送らない。`null` にすると取り消しの意味になってしまう）。
+#[spec(
+    requires: cwd.is_none_or(|cwd| cwd.to_str().is_some()),
+)]
+pub fn sidebar_payload(pane: u32, cwd: Option<&Path>) -> String {
+    #[derive(Serialize)]
+    struct Payload<'a> {
+        pane: u32,
+        cwd: Option<&'a str>,
+    }
+    serde_json::to_string(&Payload { pane, cwd: cwd.and_then(Path::to_str) }).unwrap_or_default()
 }
 
 /// `claude --settings` に足す JSON。cwd が変わりうる場面で記録し、セッションの終わりで消す。
@@ -165,6 +184,14 @@ mod tests {
         for bad in ["", "nonsense", "{}", r#"{"session_id":3}"#, r#"{"session_id":""}"#] {
             assert_eq!(session_id_of_hook(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn the_sidebar_is_told_the_pane_and_its_directory_or_null_when_claude_left() {
+        assert_eq!(SIDEBAR_PIPE, "workspaces-cwd");
+        assert_eq!(sidebar_payload(12, Some(Path::new("/w/feat"))), r#"{"pane":12,"cwd":"/w/feat"}"#);
+        assert_eq!(sidebar_payload(12, None), r#"{"pane":12,"cwd":null}"#);
+        assert_eq!(sidebar_payload(0, Some(Path::new(r#"/w/a "b""#))), r#"{"pane":0,"cwd":"/w/a \"b\""}"#);
     }
 
     #[test]

@@ -20,6 +20,8 @@ pub trait Zellij: Sync {
     fn set_resurrect_command(&self, session: Option<&str>, pane_id: u32, cwd: &Path, command: &str) -> Result<()>;
     /// `set_resurrect_command` の宣言を消す（そのペインは、検出されたコマンドと実際の cwd で保存される）。
     fn clear_resurrect_command(&self, session: Option<&str>, pane_id: u32) -> Result<()>;
+    /// `name` の pipe で、セッションのプラグインに `payload` を送る。`session` が無ければ、自分のセッション。受け手がいなくても成功する。
+    fn pipe(&self, session: Option<&str>, name: &str, payload: &str) -> Result<()>;
     /// 端末ペインの画面（スクロールバックは含まない、ANSI なし）。
     fn dump_screen(&self, session: &str, pane_id: u32) -> Result<String>;
     fn close_pane(&self, session: &str, pane_id: u32) -> Result<()>;

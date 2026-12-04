@@ -6,7 +6,9 @@ use zellij_plugin_kit::core::role::Role;
 use zellij_plugin_kit::presentation::text::strip_ansi;
 use zellij_plugin_kit::testing::press;
 use zellij_workspaces::core::roles::view::{View, ARROW_COLS, PAD_COLS};
-use zellij_workspaces::core::{Ev, Fx};
+use zellij_workspaces::core::model::{Place, Repos};
+use zellij_workspaces::core::{Ev, Fx, Incoming};
+use zellij_workspaces::presentation::roles::view::{REPO_ICON, TAB_ICON, WORKTREE_ICON};
 
 use crate::common::{running, screen};
 
@@ -91,4 +93,18 @@ fn groups_are_told_apart_by_a_blank_row_that_cannot_be_selected_or_clicked() {
         view.handle(press('k'));
         assert!(screen(&mut view, 20, 32).selected.iter().all(|line| *line != gap));
     }
+}
+
+#[test]
+fn a_worktree_row_is_indented_one_step_under_its_repository_and_its_tabs_one_step_further() {
+    let mut view = running(View::default(), 1);
+    let places = [(1u64, Place { repo: "/r/a".into(), worktree: None }), (2, Place { repo: "/r/a".into(), worktree: Some("/t/x".into()) })];
+    view.handle(Event::Ext(Incoming::Repos(Repos { places: places.into_iter().collect(), overrides: Default::default() })));
+    let shown = screen(&mut view, 20, 32);
+    // 一段は 2 桁。リポジトリは今のグループの一段下、worktree はその次の段（メインのタブと同じ段）、worktree のタブはもう一段下
+    let repo = column_of(&shown.raw[shown.line_of("  a")], REPO_ICON);
+    assert_eq!(repo, PAD_COLS + 2);
+    assert_eq!(column_of(&shown.raw[shown.line_of("t1")], TAB_ICON), repo + 2);
+    assert_eq!(column_of(&shown.raw[shown.line_of("⎇ x")], WORKTREE_ICON), repo + 2);
+    assert_eq!(column_of(&shown.raw[shown.line_of("t2")], TAB_ICON), repo + 4);
 }

@@ -4,7 +4,6 @@ mod paint;
 use crate::common::{agent, arrange, listed, running, show, URL};
 use agentctl_agents::core::cmd::Cmd;
 use agentctl_agents::core::model::Order;
-use agentctl_agents::core::roles::popup::Popup;
 use agentctl_agents::core::roles::view::View;
 use agentctl_agents::core::roles::REFRESH_SECS;
 use agentctl_agents::core::{Ev, Fx, Incoming, Outgoing};
@@ -130,11 +129,10 @@ fn a_session_nobody_watches_is_not_asked_and_a_stuck_request_is_given_up_after_1
 }
 
 #[test]
-fn closing_removing_or_launching_refreshes_the_list_at_once_and_a_failure_is_shown() {
+fn closing_or_removing_refreshes_the_list_at_once_and_a_failure_is_shown() {
     let cmds = [
         Cmd::ClosePane { session: "main".into(), pane_id: 7 },
         Cmd::Agentctl(Call::Remove { path: "/w".into(), delete_branch: false, force: false }),
-        Cmd::Agentctl(Call::Launch { cwd: "/w".into(), branch: "b".into() }),
     ];
     for cmd in cmds {
         let mut view = running();
@@ -421,61 +419,11 @@ fn when_the_menu_cannot_open_the_view_says_so_and_stops_trying() {
     assert!(screen(&mut view, 20, 32).shows("menu unavailable"));
 }
 
-fn ask_for_worktree_in(view: &mut View, cwd: &str) -> zellij_plugin_kit::core::popup::MenuSpec {
-    assert_eq!(view.handle(Event::Sidebar(SidebarCmd::NewWorktree)), [Fx::Ext(Outgoing::QueryCwd { pane_id: 10 })]);
-    opened_menu(&view.handle(Event::Ext(Incoming::Cwd { pane_id: 10, cwd: Some(cwd.into()) }))).expect("an input menu")
-}
-
 #[test]
-fn a_new_worktree_starts_from_the_directory_of_the_focused_pane() {
+fn creating_a_worktree_is_left_to_workspaces() {
     let mut view = running();
-    let spec = ask_for_worktree_in(&mut view, "/work/a");
-    assert!(spec.dialog, "it opens straight into the name");
-    assert_eq!(spec.notes, ["from a"]);
-    let (width, height) = spec.popup_size();
-    let shown = screen(&mut Popup::new(spec.clone(), 9), height, width);
-    assert!(shown.shows("new worktree") && shown.shows("from a"), "the dialog says what it is for and where from: {:?}", shown.lines);
-    let result = choose(&spec, "New worktree", Some("feat/x")).expect("an input item");
-    assert_eq!(
-        view.handle(Event::MenuResult(result)),
-        [Fx::Run(Cmd::Agentctl(Call::Launch { cwd: "/work/a".into(), branch: "feat/x".into() }))]
-    );
-}
-
-#[test]
-fn an_unusable_branch_name_is_explained_and_launches_nothing() {
-    let mut view = running();
-    for name in ["-x", "   "] {
-        let spec = ask_for_worktree_in(&mut view, "/work/a");
-        let result = choose(&spec, "New worktree", Some(name)).expect("an input item");
-        assert!(view.handle(Event::MenuResult(result)).is_empty(), "{name:?}");
-        assert!(screen(&mut view, 20, 60).shows("branch name"), "{name:?}");
-        view.handle(press('x'));
-    }
-}
-
-#[test]
-fn a_new_worktree_needs_a_known_directory_that_was_asked_for() {
-    let mut view = running();
+    assert!(view.handle(Event::Sidebar(SidebarCmd::NewWorktree)).is_empty());
     assert!(view.handle(Event::Ext(Incoming::Cwd { pane_id: 10, cwd: Some("/w".into()) })).is_empty(), "nobody asked");
-    view.handle(Event::Sidebar(SidebarCmd::NewWorktree));
-    assert!(view.handle(Event::Ext(Incoming::Cwd { pane_id: 10, cwd: None })).is_empty());
-    assert!(screen(&mut view, 20, 60).shows("cannot tell the directory"));
-}
-
-#[test]
-fn a_new_worktree_needs_a_focused_terminal_and_the_active_tab() {
-    let mut unfocused = View::default();
-    let mut own = plugin(9, URL);
-    own.y = 1;
-    place(&mut unfocused, "main", 9, tabs(1), panes(vec![(0, vec![own, terminal(10, 32, 0, false)])]));
-    assert!(unfocused.handle(Event::Sidebar(SidebarCmd::NewWorktree)).is_empty());
-    assert!(screen(&mut unfocused, 20, 60).shows("no terminal pane is focused"));
-
-    let mut background = running();
-    background.handle(Event::Tabs(tabs(2)));
-    assert!(background.handle(Event::Sidebar(SidebarCmd::NewWorktree)).is_empty());
-    assert!(!screen(&mut background, 20, 60).shows("no terminal pane"));
 }
 
 #[test]

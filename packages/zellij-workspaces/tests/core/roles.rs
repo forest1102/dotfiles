@@ -39,6 +39,17 @@ fn the_bar_and_the_daemon_ignore_the_folds_the_views_send_each_other() {
 }
 
 #[test]
+fn a_told_cwd_is_taken_quietly_by_every_role() {
+    let told = |cwd: Option<&str>| Event::Ext(Incoming::CwdOverride { pane_id: 4, cwd: cwd.map(std::path::PathBuf::from) });
+    for mode in [Mode::View, Mode::Daemon, Mode::Bar] {
+        let mut role = build(mode, &BTreeMap::new()).unwrap_or_else(|| panic!("{mode:?}"));
+        role.handle(told(Some("/t/feat")));
+        role.handle(told(None));
+        assert!(!role.take_dirty(), "{mode:?}: nothing to redraw");
+    }
+}
+
+#[test]
 fn the_bar_and_the_daemon_ignore_the_sessions_the_views_send_each_other() {
     for mode in [Mode::Bar, Mode::Daemon] {
         let mut role = build(mode, &BTreeMap::new()).unwrap_or_else(|| panic!("{mode:?}"));

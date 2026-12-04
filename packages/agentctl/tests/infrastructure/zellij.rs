@@ -310,6 +310,44 @@ fn the_resurrect_command_is_set_for_the_pane_in_the_session_with_the_directory_a
 }
 
 #[test]
+fn a_pipe_is_sent_to_the_session_by_name_with_the_payload_after_the_double_dash() {
+    let world = RealWorld::new();
+    let seen = world.root.join("seen");
+    let body = format!("for a in \"$@\"; do printf '%s\\n' \"$a\" >> '{}'; done", seen.display());
+    let zellij = RealZellij { bin: world.script("zellij", &body).into() };
+
+    zellij.pipe(Some("-odd"), "workspaces-cwd", r#"{"pane":3,"cwd":"/w/feat"}"#).unwrap();
+    zellij.pipe(None, "workspaces-cwd", "-x").unwrap();
+
+    let args = std::fs::read_to_string(&seen).unwrap();
+    let args: Vec<&str> = args.lines().collect();
+    assert_eq!(args[..5], ["--session=-odd", "pipe", "--name", "workspaces-cwd", "--"]);
+    assert_eq!(args[5..], [r#"{"pane":3,"cwd":"/w/feat"}"#, "pipe", "--name", "workspaces-cwd", "--", "-x"]);
+}
+
+#[test]
+fn a_pipe_that_does_not_finish_in_time_is_an_error_not_a_hang() {
+    let world = RealWorld::new();
+    let zellij = RealZellij { bin: world.script("zellij", "exec sleep 30").into() };
+    let start = Instant::now();
+
+    let error = zellij.pipe(Some("stuck"), "workspaces-cwd", "{}").unwrap_err();
+
+    assert!(error.message.contains("timed out"), "{}", error.message);
+    assert!(start.elapsed() < Duration::from_secs(15));
+}
+
+#[test]
+fn a_pipe_that_zellij_refuses_is_an_error() {
+    let world = RealWorld::new();
+    let zellij = RealZellij { bin: world.script("zellij", "echo 'no such session' >&2; exit 1").into() };
+
+    let error = zellij.pipe(Some("gone"), "workspaces-cwd", "{}").unwrap_err();
+
+    assert!(error.message.contains("no such session"), "{}", error.message);
+}
+
+#[test]
 fn the_resurrect_command_of_a_pane_is_cleared_with_the_pane_id_in_the_session() {
     let world = RealWorld::new();
     let seen = world.root.join("seen");

@@ -146,13 +146,41 @@ impl SavedFolds {
     }
 }
 
+/// タブの最初のペインがいる git の場所。daemon が求めて、view に配る。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Place {
+    /// メインのリポジトリのルート（linked worktree の中でも、メインのほう）。
+    pub repo: PathBuf,
+    /// linked worktree の中にいるときだけ、その worktree のルート。メインのチェックアウトでは `None`。
+    pub worktree: Option<PathBuf>,
+}
+
+/// daemon が view に配る内容（`workspaces-repos`）。知らされた cwd も入れて、知らせ（pipe は 1 回だけ）のあとに開いた view にも届ける。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Repos {
+    /// タブ id ごとの git の場所。
+    pub places: BTreeMap<u64, Place>,
+    /// ペインごとの、知らされた cwd（`Model::cwd_overrides`）。
+    pub overrides: BTreeMap<u32, PathBuf>,
+}
+
 #[derive(Debug, Default)]
 pub struct Model {
     pub layout: Layout,
     pub groups: Vec<Group>,
     pub other_tabs: BTreeMap<String, Vec<TabRef>>,
-    pub repos: BTreeMap<u64, PathBuf>,
+    pub repos: BTreeMap<u64, Place>,
     pub badges: BadgeBoard,
+    /// pipe `workspaces-cwd` で知らされた、ペインごとの cwd。プロセスの cwd より優先する。
+    pub cwd_overrides: BTreeMap<u32, PathBuf>,
+}
+
+impl Model {
+    /// ペインの実効の cwd。知らされた cwd があればそれ、なければ `actual`（プロセスの cwd）。
+    #[spec(ensures: |ref cwd| cwd.as_ref() == self.cwd_overrides.get(&pane).or(actual))]
+    pub fn effective_cwd(&self, pane: u32, actual: Option<&PathBuf>) -> Option<PathBuf> {
+        self.cwd_overrides.get(&pane).or(actual).cloned()
+    }
 }
 
 /// Zellij の `SessionUpdate` にある生きているセッション 1 つ分。Zellij の型を持ち込まずに変換を確かめられるようにした形。
@@ -242,6 +270,18 @@ pub fn ensure_current(groups: &mut Vec<Group>, tabs: &mut BTreeMap<String, Vec<S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_told_cwd_wins_over_the_actual_one_and_without_either_there_is_none() {
+        let mut model = Model::default();
+        let actual = PathBuf::from("/r/a");
+        assert_eq!(model.effective_cwd(4, Some(&actual)), Some(actual.clone()));
+        assert_eq!(model.effective_cwd(4, None), None);
+        model.cwd_overrides.insert(4, "/t/feat".into());
+        assert_eq!(model.effective_cwd(4, Some(&actual)), Some(PathBuf::from("/t/feat")));
+        assert_eq!(model.effective_cwd(4, None), Some(PathBuf::from("/t/feat")));
+        assert_eq!(model.effective_cwd(5, Some(&actual)), Some(actual), "only the told pane");
+    }
 
     #[test]
     fn plain_names_are_accepted_and_a_name_that_breaks_a_rule_is_refused() {

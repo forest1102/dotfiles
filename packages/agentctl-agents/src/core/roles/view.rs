@@ -14,7 +14,7 @@ use zellij_plugin_kit::core::role::Role;
 use crate::core::badges::badges;
 use crate::core::cmd::Cmd;
 use crate::core::keys::{MenuTarget, Row, RowKey};
-use crate::core::menu::{validate_branch, Action};
+use crate::core::menu::Action;
 use crate::core::model::{sorted, Model, Order};
 use crate::core::path::clean_path;
 use crate::core::roles::{IN_FLIGHT_SECS, REFRESH_SECS};
@@ -40,7 +40,6 @@ pub struct View {
     list: ListState<Row>,
     order: Order,
     picker: Option<Picker>,
-    awaiting_cwd: Option<u32>,
     /// 新しいペインのために、ディレクトリを尋ねている端末と向き。
     awaiting_split: Option<(u32, Split)>,
     hint: Option<String>,
@@ -225,17 +224,6 @@ impl View {
         })
     }
 
-    fn new_worktree_spec(cwd: PathBuf) -> MenuSpec {
-        let from = cwd.file_name().map_or_else(|| cwd.display().to_string(), |name| name.to_string_lossy().into_owned());
-        MenuSpec {
-            target: serde_json::to_string(&MenuTarget::NewWorktree(cwd)).unwrap_or_default(),
-            title: "New worktree".into(),
-            notes: vec![format!("from {from}")],
-            items: vec![Action::NewWorktree.item()],
-            dialog: true,
-        }
-    }
-
     fn open_menu(&mut self, spec: Option<MenuSpec>, anchor_line: usize) -> Vec<Fx> {
         let Some(spec) = spec else { return Vec::new() };
         let layout = &self.model.layout;
@@ -269,32 +257,9 @@ impl View {
             (MenuTarget::Agent { cwd, .. }, Action::Remove { delete_branch, force }) => {
                 vec![Fx::Run(Cmd::Agentctl(Call::Remove { path: cwd, delete_branch, force }))]
             }
-            (MenuTarget::NewWorktree(cwd), Action::NewWorktree) => match result.text {
-                Some(branch) => self.launch(cwd, &branch),
-                None => Vec::new(),
-            },
             // 状態を調べるのは浮動メニューの中。ここには届かない
             _ => Vec::new(),
         }
-    }
-
-    fn launch(&mut self, cwd: PathBuf, branch: &str) -> Vec<Fx> {
-        match validate_branch(branch) {
-            Ok(branch) => vec![Fx::Run(Cmd::Agentctl(Call::Launch { cwd, branch: branch.to_string() }))],
-            Err(hint) => {
-                self.set_hint(Some(hint));
-                Vec::new()
-            }
-        }
-    }
-
-    fn ask_for_worktree(&mut self) -> Vec<Fx> {
-        let Some(pane_id) = self.model.layout.focused_terminal() else {
-            self.set_hint(Some("no terminal pane is focused".into()));
-            return Vec::new();
-        };
-        self.awaiting_cwd = Some(pane_id);
-        vec![Fx::Ext(Outgoing::QueryCwd { pane_id })]
     }
 
     fn open_pane(&self, split: Split, pane_id: Option<u32>, fallback_cwd: Option<PathBuf>) -> Vec<Fx> {
@@ -318,19 +283,12 @@ impl View {
     }
 
     fn cwd_answered(&mut self, pane_id: u32, cwd: Option<PathBuf>) -> Vec<Fx> {
-        if let Some((asked, split)) = self.awaiting_split.filter(|(asked, _)| *asked == pane_id) {
-            self.awaiting_split = None;
-            return self.open_pane(split, Some(asked), cwd);
-        }
-        if self.awaiting_cwd.take() != Some(pane_id) {
-            return Vec::new();
-        }
-        match cwd {
-            Some(cwd) => self.open_menu(Some(Self::new_worktree_spec(cwd)), 0),
-            None => {
-                self.set_hint(Some("cannot tell the directory of the focused pane".into()));
-                Vec::new()
+        match self.awaiting_split.filter(|(asked, _)| *asked == pane_id) {
+            Some((asked, split)) => {
+                self.awaiting_split = None;
+                self.open_pane(split, Some(asked), cwd)
             }
+            None => Vec::new(),
         }
     }
 
@@ -349,9 +307,8 @@ impl View {
                 self.lease = Some(lease);
                 effects
             }
-            SidebarCmd::NewWorktree => self.ask_for_worktree(),
-            // グループは workspaces が作る
-            SidebarCmd::NewGroup => Vec::new(),
+            // グループと worktree は workspaces が作る
+            SidebarCmd::NewGroup | SidebarCmd::NewWorktree => Vec::new(),
         }
     }
 
@@ -461,7 +418,7 @@ impl View {
                 self.hint = result.err();
             }
             // ペインや worktree が変わったので、次の定期を待たずに取り直す
-            (Cmd::ClosePane { .. } | Cmd::Agentctl(Call::Remove { .. }) | Cmd::Agentctl(Call::Launch { .. }), result) => {
+            (Cmd::ClosePane { .. } | Cmd::Agentctl(Call::Remove { .. }), result) => {
                 self.hint = result.err();
                 return self.refresh();
             }

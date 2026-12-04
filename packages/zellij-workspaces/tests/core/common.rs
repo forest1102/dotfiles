@@ -5,14 +5,14 @@ use zellij_workspaces::core::model::{Group, SessionTab};
 use zellij_workspaces::core::roles::view::View;
 use zellij_workspaces::core::roles::view::{ARROW_CLOSED, ARROW_OPEN, PAD_COLS};
 use zellij_workspaces::core::{Ev, Fx, Incoming};
-use zellij_workspaces::presentation::roles::view::{REPO_ICON, TAB_ICON};
+use zellij_workspaces::presentation::roles::view::{REPO_ICON, TAB_ICON, WORKTREE_ICON};
 
 use zellij_plugin_kit::core::event::Event;
 use zellij_plugin_kit::core::role::Role;
 use zellij_plugin_kit::presentation::Draw;
 
 /// 描かれた画面。アイコン（Nerd Font の字は、読んでも見分けがつかない）と今のタブの棒を、テストが読める字に置き換える:
-/// 左端の余白は落とす。開いた矢印は `▼`、畳んだ矢印は `▶`、リポジトリのアイコンは消し、タブのアイコンはアクティブなタブ（左端の棒 `▌` か foam のアイコンがある行）なら `◆`、それ以外は `◇`。
+/// 左端の余白は落とす。開いた矢印は `▼`、畳んだ矢印は `▶`、リポジトリのアイコンは消し、worktree のアイコンは `⎇`、タブのアイコンはアクティブなタブ（左端の棒 `▌` か foam のアイコンがある行）なら `◆`、それ以外は `◇`。
 /// 色（帯やカーソル）は `raw` と `selected` に残るので、それは別のテストで見る。
 pub fn screen<C, I, O>(role: &mut (impl Role<C, I, O> + Draw), rows: usize, cols: usize) -> Screen {
     let mut shown = zellij_plugin_kit::testing::screen(role, rows, cols);
@@ -23,8 +23,12 @@ pub fn screen<C, I, O>(role: &mut (impl Role<C, I, O> + Draw), rows: usize, cols
         let tab_mark = if active { "\u{25c6} " } else { "\u{25c7} " };
         // 左端の余白（`PAD_COLS` 桁）は、テストの読みやすさのために落とす。今のタブでは、余白の桁が棒になっている
         let unpadded: String = line.chars().skip(PAD_COLS).collect();
-        *line =
-            unpadded.replace(TAB_ICON, tab_mark).replace(ARROW_OPEN, "\u{25bc} ").replace(ARROW_CLOSED, "\u{25b6} ").replace(REPO_ICON, "");
+        *line = unpadded
+            .replace(TAB_ICON, tab_mark)
+            .replace(ARROW_OPEN, "\u{25bc} ")
+            .replace(ARROW_CLOSED, "\u{25b6} ")
+            .replace(REPO_ICON, "")
+            .replace(WORKTREE_ICON, "\u{2387} ");
     }
     shown
 }

@@ -123,6 +123,24 @@ impl Zellij for RealZellij {
         self.action_os(session, &args).map(drop)
     }
 
+    fn pipe(&self, session: Option<&str>, name: &str, payload: &str) -> Result<()> {
+        // hook から呼ばれるので、固まった Zellij でも Claude を待たせないよう、時間の上限を付ける。
+        // 本文は `--` の後ろに置き、`-` で始まっても引数と取り違えさせない
+        let mut command = Command::new(&self.bin);
+        if let Some(session) = session {
+            command.arg(format!("--session={session}"));
+        }
+        command.args(["pipe", "--name", name, "--", payload]);
+        let place = session.map(|session| format!(" in {session}")).unwrap_or_default();
+        let output = run_with_timeout(&mut command, SESSION_TIMEOUT)
+            .map_err(|error| Error::process(format!("failed to run zellij: {error}")))?
+            .ok_or_else(|| Error::process(format!("zellij pipe timed out{place}")))?;
+        if !output.status.success() {
+            return Err(Error::process(format!("zellij pipe failed{place}: {}", String::from_utf8_lossy(&output.stderr).trim())));
+        }
+        Ok(())
+    }
+
     fn sessions(&self) -> Result<Vec<SessionInfo>> {
         let mut command = Command::new(&self.bin);
         command.args(["list-sessions", "--no-formatting"]);

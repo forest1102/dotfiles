@@ -551,3 +551,48 @@ fn a_failure_to_clear_the_declaration_does_not_stop_the_shell_and_nothing_is_cle
 
     assert_eq!(events.last().map(String::as_str), Some("exec zsh"));
 }
+
+#[test]
+fn a_claude_that_ends_tells_the_sidebar_it_left() {
+    use agentctl::core::ports::jobs::Wait;
+    let mut world = World::new();
+    let repo = world.repo("repo");
+    world.jobs.waits(&[Wait::Killed]);
+    then_shell(&world, &repo.path, &[]);
+    assert_eq!(world.zellij.pipes(), [], "outside Zellij nothing is told");
+
+    world.in_pane("main", "3");
+    world.jobs.waits(&[Wait::Killed]);
+    let events = then_shell(&world, &repo.path, &[]);
+
+    let left =
+        Pipe { session: Some("main".into()), name: "workspaces-cwd".into(), payload: r#"{"pane":3,"cwd":null}"#.into(), delivered: true };
+    assert_eq!(world.zellij.pipes(), [left]);
+    assert_eq!(events.last().map(String::as_str), Some("exec zsh"), "told before the shell replaces the process");
+}
+
+#[test]
+fn a_failing_pipe_or_clear_does_not_stop_the_shell_or_skip_the_other() {
+    let mut world = World::new();
+    let repo = world.repo("repo");
+    world.in_pane("main", "3");
+    world.zellij.resurrecting_fails();
+    world.zellij.piping_fails();
+
+    let events = then_shell(&world, &repo.path, &[]);
+
+    assert_eq!(events.last().map(String::as_str), Some("exec zsh"));
+    assert_eq!(world.zellij.pipes().len(), 1, "a failed clear does not skip telling the sidebar");
+}
+
+#[test]
+fn a_nested_claude_does_not_tell_the_sidebar_that_the_outer_one_left() {
+    let mut world = World::new();
+    let repo = world.repo("repo");
+    world.in_pane("main", "3");
+    world.hooked_pane = Some("main/3".into());
+
+    then_shell(&world, &repo.path, &[]);
+
+    assert_eq!(world.zellij.pipes(), []);
+}

@@ -1,6 +1,5 @@
 use crate::common::{agent, running, show};
 use agentctl_agents::core::cmd::Cmd;
-use agentctl_agents::core::keys::MenuTarget;
 use agentctl_agents::core::roles::popup::Popup;
 use agentctl_agents::core::roles::view::View;
 use agentctl_agents::core::{Ev, Fx};
@@ -127,8 +126,8 @@ fn removing_a_dirty_worktree_checks_then_confirms_and_runs_the_removal_once() {
 #[test]
 fn a_query_from_a_menu_that_is_not_about_an_agent_does_nothing() {
     let spec = MenuSpec {
-        target: serde_json::to_string(&MenuTarget::NewWorktree("/w".into())).unwrap(),
-        title: "New worktree".into(),
+        target: "not an agent".into(),
+        title: "Something else".into(),
         items: vec![Item::new("remove_check", "Check", Kind::Query { token: "t".into() })],
         ..MenuSpec::default()
     };

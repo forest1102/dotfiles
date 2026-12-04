@@ -222,9 +222,9 @@ in
                 ${viewMessage agentsUrl "focus"}
                 SwitchToMode "Normal"
             }
-            // G: 新しい worktree（agents が、ブランチ名を尋ねて子の worktree を作る）/ o: 新しいグループ（workspaces が名前を尋ねる）
+            // G: 新しい worktree（workspaces が、ブランチ名を尋ねて今のタブの場所から作る）/ o: 新しいグループ（workspaces が名前を尋ねる）
             bind "G" {
-                ${viewMessage agentsUrl "new_worktree"}
+                ${viewMessage workspacesUrl "new_worktree"}
                 SwitchToMode "Normal"
             }
             bind "o" {

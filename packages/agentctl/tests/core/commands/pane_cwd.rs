@@ -192,3 +192,63 @@ fn ending_a_session_and_outside_zellij_set_nothing() {
 
     assert_eq!(world.zellij.resurrect_commands(), []);
 }
+
+fn told(cwd: Option<&str>) -> Pipe {
+    let payload = json!({"pane": 3, "cwd": cwd}).to_string();
+    Pipe { session: Some("main".into()), name: "workspaces-cwd".into(), payload, delivered: true }
+}
+
+/// 本文を JSON として読む（キーの順はドメインのテストで固定している）。
+fn value_of(pipe: &Pipe) -> (Option<String>, String, Value, bool) {
+    (pipe.session.clone(), pipe.name.clone(), serde_json::from_str(&pipe.payload).unwrap(), pipe.delivered)
+}
+
+fn told_values(world: &World) -> Vec<(Option<String>, String, Value, bool)> {
+    world.zellij.pipes().iter().map(value_of).collect()
+}
+
+#[test]
+fn a_recorded_cwd_is_also_told_to_the_sidebar() {
+    let world = pane_world();
+
+    record(&world, &input("/w/feat"));
+
+    assert_eq!(told_values(&world), [value_of(&told(Some("/w/feat")))]);
+}
+
+#[test]
+fn forgetting_tells_the_sidebar_only_when_the_record_is_removed() {
+    let world = pane_world();
+    record(&world, &input_of("outer", "/w/a"));
+
+    forget_with(&world, &input_of("inner", "/w/x"));
+    assert_eq!(told_values(&world), [value_of(&told(Some("/w/a")))], "another session's record stays, so nothing is told");
+
+    forget_with(&world, &input_of("outer", "/w/a"));
+    assert_eq!(told_values(&world), [value_of(&told(Some("/w/a"))), value_of(&told(None))]);
+}
+
+#[test]
+fn a_failing_pipe_does_not_fail_the_hook() {
+    let world = pane_world();
+    world.zellij.piping_fails();
+
+    record(&world, &input_of("s", "/w/feat"));
+    assert_eq!(recorded(&world, "main", "3").map(|record| record.0), Some("/w/feat".into()), "the record is written");
+    forget_with(&world, &input_of("s", "/w/feat"));
+
+    let failed = |cwd| Pipe { delivered: false, ..told(cwd) };
+    assert_eq!(told_values(&world), [value_of(&failed(Some("/w/feat"))), value_of(&failed(None))], "both were tried");
+    assert!(!world.exists(&world.record_file("main", "3")));
+}
+
+#[test]
+fn outside_zellij_or_with_broken_input_nothing_is_told() {
+    let mut world = pane_world();
+    record(&world, "nonsense");
+    world.pane = None;
+    record(&world, &input("/w/feat"));
+    forget(&world);
+
+    assert_eq!(world.zellij.pipes(), []);
+}

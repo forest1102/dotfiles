@@ -25,5 +25,4 @@ pub enum Row {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MenuTarget {
     Agent { session: String, pane_id: u32, cwd: PathBuf },
-    NewWorktree(PathBuf),
 }

@@ -97,7 +97,8 @@ fn only_the_tab_the_user_is_on_has_the_band_and_the_bar_even_when_another_expand
 #[test]
 fn repo_rows_and_tab_rows_carry_their_icons_followed_by_a_space() {
     let mut view = running(View::default(), 1);
-    view.handle(Event::Ext(Incoming::Repos([(1u64, "/r/proj"), (3, "/r/proj")].iter().map(|(id, repo)| (*id, (*repo).into())).collect())));
+    let places = [(1u64, "/r/proj"), (3, "/r/proj")].iter().map(|(id, repo)| (*id, zellij_workspaces::core::model::Place { repo: (*repo).into(), worktree: None })).collect();
+    view.handle(Event::Ext(Incoming::Repos(zellij_workspaces::core::model::Repos { places, overrides: Default::default() })));
     let shown = screen(&mut view, 20, 32);
     let plain = |text: &str| strip_ansi(&shown.raw[shown.line_of(text)]);
     assert!(REPO_ICON.ends_with(' ') && TAB_ICON.ends_with(' '));

@@ -1,6 +1,6 @@
 use anodized::spec;
 use zellij_plugin_kit::presentation::list::{draw_list, Line};
-use zellij_plugin_kit::presentation::palette::{CURRENT, FOAM, GOLD, PANEL, SUBTLE};
+use zellij_plugin_kit::presentation::palette::{CURRENT, FOAM, GOLD, IRIS, PANEL, SUBTLE};
 use zellij_plugin_kit::presentation::text::{blank, paint, Seg, Style};
 use zellij_plugin_kit::presentation::Draw;
 
@@ -11,6 +11,8 @@ use crate::core::tree::{Row, RowKind};
 pub const REPO_ICON: &str = "\u{f401} ";
 /// タブ（Nerd Font の git-branch）。アイコンのあとの空白 1 桁まで含む。今のタブは、アイコンではなく帯で見分ける。
 pub const TAB_ICON: &str = "\u{e725} ";
+/// リンクした worktree（Nerd Font の git-branch。`TAB_ICON` とは別の字）。アイコンのあとの空白 1 桁まで含む。
+pub const WORKTREE_ICON: &str = "\u{f418} ";
 /// 今のタブの左端に立てる棒。
 const ACCENT_BAR: &str = "▌";
 
@@ -55,6 +57,12 @@ pub fn lines(rows: &[Row], selected: Option<usize>) -> Vec<Line> {
                 RowKind::Repo(name) => {
                     let mut segs = lead(row.depth, false);
                     segs.push(Seg::new(format!("{REPO_ICON}{name}"), Style::Bold));
+                    segs
+                }
+                // リポジトリより一段軽く見せるので、太字にしない
+                RowKind::Worktree(name) => {
+                    let mut segs = lead(row.depth, false);
+                    segs.push(Seg::new(format!("{WORKTREE_ICON}{name}"), Style::Fg(IRIS)));
                     segs
                 }
                 RowKind::OtherHeader => {
@@ -129,6 +137,7 @@ mod tests {
             active: position == 0,
             session: None,
             repo: Some(PathBuf::from("/r/a")),
+            worktree: None,
             badge: String::new(),
         }
     }

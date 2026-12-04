@@ -112,6 +112,11 @@ fn run_then_shell(ctx: &Ctx, invocation: &Invocation, declared: Option<(&str, u3
         if let Err(error) = ctx.zellij.clear_resurrect_command(Some(session), pane) {
             eprintln!("agentctl: warning: {error}");
         }
+        // Claude が去ったことをサイドバーに知らせる（シグナルで死んで `SessionEnd` の hook が走らなかったときの分も）
+        let left = pane_cwd::sidebar_payload(pane, None);
+        if let Err(error) = ctx.zellij.pipe(Some(session), pane_cwd::SIDEBAR_PIPE, &left) {
+            eprintln!("agentctl: warning: {error}");
+        }
     }
     jobs.restore_job_signals();
     jobs.exec_shell(ctx.shell)

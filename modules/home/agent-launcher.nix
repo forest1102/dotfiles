@@ -81,13 +81,13 @@ let
     _: name: "${config.xdg.configHome}/zellij/plugins/${name}.wasm"
   ) wasmPlugins;
 
-  # wt-launcher mod を読み込むチェックアウトのパス（シェル式）
-  dotfilesCheckout = "$HOME/dotfiles";
-
   tomlFormat = pkgs.formats.toml { };
 
   # 既定値と違うものだけを書く（既定値は agentctl が持つ）
   settings = {
+    # worktree の置き場所（agentctl の既定値とは違う）。{repo} {repoName} {branch} {name} と先頭の ~ が使える
+    worktree.path = "~/.worktrees/{repoName}/{name}";
+
     # プロジェクトごとに Claude アカウント（CLAUDE_CONFIG_DIR）を切り替える。
     # path はメインのリポジトリのルート。例:
     # {
@@ -96,6 +96,8 @@ let
     # }
     projects = [ ];
   };
+
+  agentctlConfigFile = tomlFormat.generate "agentctl-config.toml" settings;
 
   # "~" と "~/..." を $HOME 基準のシェル式に変換する
   shellPath =
@@ -173,16 +175,25 @@ in
       AGENTCTL_SHELL = config.agentLauncher.shell;
     };
 
-    xdg.configFile =
-      lib.mapAttrs' (
-        _: name:
-        lib.nameValuePair "zellij/plugins/${name}.wasm" {
-          source = "${buildWasmPlugin name}/bin/${name}.wasm";
-        }
-      ) wasmPlugins
-      // {
-        "agentctl/config.toml".source = tomlFormat.generate "agentctl-config.toml" settings;
-      };
+    xdg.configFile = lib.mapAttrs' (
+      _: name:
+      lib.nameValuePair "zellij/plugins/${name}.wasm" {
+        source = "${buildWasmPlugin name}/bin/${name}.wasm";
+      }
+    ) wasmPlugins;
+
+    # config.toml は手で編集するファイルなので、無いときだけ Nix の settings から作る。
+    # 以前の Nix ストアへのシンボリックリンクは、普通のファイルに置き換える
+    home.activation.seedAgentctlConfig = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
+      dest="''${XDG_CONFIG_HOME:-$HOME/.config}/agentctl/config.toml"
+      if [ -L "$dest" ] && [[ "$(readlink "$dest")" == /nix/store/* ]]; then
+        run rm "$dest"
+      fi
+      if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
+        run mkdir -p "$(dirname "$dest")"
+        run install -m 644 ${agentctlConfigFile} "$dest"
+      fi
+    '';
 
     home.activation.prepareClaudeAccounts =
       lib.hm.dag.entryAfter [ "writeBoundary" "seedAiAgentFiles" ]
@@ -192,16 +203,19 @@ in
         '';
 
     programs.zsh.initContent = ''
-      # wt-launcher mod はリポジトリのチェックアウトから読み込む（nix store は書き込み不可のため）
-      __wt_launcher_mod="${dotfilesCheckout}/modules/home/ai-agents/claude/mods/wt-launcher"
-      case ":''${CLAUDE_CODE_PLUGIN_DIRS:-}:" in
-        *":$__wt_launcher_mod:"*) ;;
-        *) export CLAUDE_CODE_PLUGIN_DIRS="''${CLAUDE_CODE_PLUGIN_DIRS:+$CLAUDE_CODE_PLUGIN_DIRS:}$__wt_launcher_mod" ;;
-      esac
-      unset __wt_launcher_mod
-
+      # Claude が終わったら、サイドバーに知らせた cwd を取り消す（`SessionEnd` の hook が走らずに死んだときの分）。
+      # 外側の Claude の Bash ツールの中の `claude`（目印の環境変数がある）は、外側の知らせを取り消さない。
+      # Zellij が固まっていてもシェルを待たせないよう、裏で送って切り離す。終了コードは run-claude のもの
       claude() {
         agentctl run-claude --cwd "$PWD" -- "$@"
+        local __status=$?
+        # 外側の Claude の Bash ツールの中（同じセッション・ペインの印がある）では、外側の知らせを取り消さない
+        if [[ $ZELLIJ_PANE_ID == <-> && "$AGENTCTL_PANE_CWD_HOOKED" != "$ZELLIJ_SESSION_NAME/$ZELLIJ_PANE_ID" ]]; then
+          # 裏のジョブの優先度は下げない（nice が許されない環境でも、警告を出さない）
+          setopt local_options no_bg_nice
+          command zellij pipe --name workspaces-cwd -- "{\"pane\":$ZELLIJ_PANE_ID,\"cwd\":null}" </dev/null >/dev/null 2>&1 &!
+        fi
+        return $__status
       }
 
       # 引数なしの zellij は、カレントディレクトリ名のセッション（グループ）に入る（無ければ作る）。
