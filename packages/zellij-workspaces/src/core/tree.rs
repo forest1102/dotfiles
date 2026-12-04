@@ -81,7 +81,9 @@ fn worktree_label(root: &Path) -> String {
 
 /// タブをリポジトリごとにまとめる。リポジトリの直下にメインのタブ、その後ろに worktree の行とその子のタブを置く。
 /// リポジトリのないタブは、リポジトリがあるときだけ `other` の下に置く。
-fn tab_rows<'a>(tabs: &'a [TabLine], base: usize, out: &mut Vec<Row<'a>>) {
+/// 他のセッションのタブ（`own` でない）も同じ形にするが、リポジトリと worktree の行は選べず、鍵も持たない
+/// （同じリポジトリが今のセッションにもあると鍵が重なり、メニューの操作も今のセッションにしか効かないため）。
+fn tab_rows<'a>(tabs: &'a [TabLine], base: usize, own: bool, out: &mut Vec<Row<'a>>) {
     let mut order: Vec<&Path> = Vec::new();
     let mut by_repo: HashMap<&Path, RepoTabs<'a>> = HashMap::new();
     // worktree が置かれたリポジトリ。同じ worktree の行は 1 つだけにする（選べる行の鍵を重ねない）
@@ -110,13 +112,13 @@ fn tab_rows<'a>(tabs: &'a [TabLine], base: usize, out: &mut Vec<Row<'a>>) {
     }
     for repo in &order {
         let duplicated = names[repo.file_name().unwrap_or_default()] > 1;
-        out.push(row(RowKind::Repo(repo_label(repo, duplicated)), base, Some(RowKey::Repo(repo.to_path_buf())), true));
+        out.push(row(RowKind::Repo(repo_label(repo, duplicated)), base, own.then(|| RowKey::Repo(repo.to_path_buf())), own));
         let group = &by_repo[repo];
         for tab in &group.main {
             out.push(row(RowKind::Tab(tab), base + 1, Some(tab.key()), true));
         }
         for (root, children) in &group.worktrees {
-            out.push(row(RowKind::Worktree(worktree_label(root)), base + 1, Some(RowKey::Worktree(root.to_path_buf())), true));
+            out.push(row(RowKind::Worktree(worktree_label(root)), base + 1, own.then(|| RowKey::Worktree(root.to_path_buf())), own));
             for tab in children {
                 out.push(row(RowKind::Tab(tab), base + 2, Some(tab.key()), true));
             }
@@ -149,7 +151,7 @@ fn tab_rows<'a>(tabs: &'a [TabLine], base: usize, out: &mut Vec<Row<'a>>) {
 pub fn build<'a>(groups: &[GroupLine], exited_hidden: usize, current: &'a [TabLine], others: &'a [(String, Vec<TabLine>)]) -> Vec<Row<'a>> {
     let mut rows = Vec::new();
     if groups.is_empty() {
-        tab_rows(current, 0, &mut rows);
+        tab_rows(current, 0, true, &mut rows);
         return rows;
     }
     rows.push(row(RowKind::GroupsHeader, 0, Some(RowKey::GroupsHeader), true));
@@ -160,10 +162,10 @@ pub fn build<'a>(groups: &[GroupLine], exited_hidden: usize, current: &'a [TabLi
         rows.push(row(RowKind::Group(group.clone()), 0, Some(RowKey::Group(group.name.clone())), true));
         if group.current {
             if group.expanded {
-                tab_rows(current, 1, &mut rows);
+                tab_rows(current, 1, true, &mut rows);
             }
         } else if let Some((_, tabs)) = others.iter().find(|(name, _)| *name == group.name) {
-            tab_rows(tabs, 1, &mut rows);
+            tab_rows(tabs, 1, false, &mut rows);
         }
     }
     if exited_hidden > 0 {
@@ -287,6 +289,45 @@ mod tests {
             ]
         );
         assert!(matches!(rows.last().map(|r| &r.kind), Some(RowKind::ExitedNote(2))));
+    }
+
+    #[test]
+    fn another_sessions_tabs_take_the_same_shape_but_its_repository_and_worktree_rows_are_not_selectable() {
+        let group = |name: &str, current| GroupLine { name: name.into(), current, expanded: true, exited: false };
+        let other = |tab: TabLine| TabLine { session: Some("g2".into()), ..tab };
+        let current = [tab(0, 1, Some("/r/a")), wt_tab(1, 2, "/r/a", "/t/x")];
+        // 今のセッションと同じリポジトリ・worktree（鍵が重なってはいけない）
+        let others =
+            [("g2".to_string(), vec![other(tab(0, 1, Some("/r/a"))), other(wt_tab(1, 2, "/r/a", "/t/x")), other(tab(2, 3, None))])];
+        let rows = build(&[group("g1", true), group("g2", false)], 0, &current, &others);
+        let shape = |from: usize| -> Vec<String> {
+            rows[from..]
+                .iter()
+                .map(|r| match &r.kind {
+                    RowKind::Repo(n) => format!("repo {n} @{}", r.depth),
+                    RowKind::Worktree(n) => format!("wt {n} @{}", r.depth),
+                    RowKind::Tab(t) => format!("tab {} @{}", t.name, r.depth),
+                    RowKind::OtherHeader => format!("other @{}", r.depth),
+                    RowKind::Group(g) => format!("group {}", g.name),
+                    RowKind::Gap => "gap".to_string(),
+                    _ => "?".to_string(),
+                })
+                .collect()
+        };
+        let at = rows.iter().position(|r| matches!(&r.kind, RowKind::Group(g) if g.name == "g2")).unwrap();
+        assert_eq!(shape(1)[1..5], ["repo a @1", "tab t1 @2", "wt x @2", "tab t2 @3"], "the current session");
+        assert_eq!(
+            shape(at),
+            ["group g2", "repo a @1", "tab t1 @2", "wt x @2", "tab t2 @3", "other @1", "tab t3 @2"],
+            "the same shape in another one"
+        );
+        let keyless: Vec<bool> = rows[at..]
+            .iter()
+            .filter(|r| matches!(r.kind, RowKind::Repo(_) | RowKind::Worktree(_)))
+            .map(|r| r.selectable || r.key.is_some())
+            .collect();
+        assert_eq!(keyless, [false, false]);
+        assert!(rows[at..].iter().filter(|r| matches!(r.kind, RowKind::Tab(_))).all(|r| r.selectable), "its tabs can still be chosen");
     }
 
     #[test]

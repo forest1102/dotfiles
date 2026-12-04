@@ -22,6 +22,10 @@ pub enum Incoming {
     Folds(model::Folds),
     /// `/cache` に保存してあった開き具合。起動時に 1 回だけ届く。
     SavedFolds(model::SavedFolds),
+    /// `/cache` に保存してある、セッションごとの git の場所と知らされた cwd。daemon と view の起動時と、view の走査のたびに届く。
+    SavedPlaces(model::SavedRepos),
+    /// 走査で分かった今のセッションの名前。daemon は画面なしの plugin で、`ModeUpdate` はモードが変わるまで届かないため、これで知る。
+    CurrentSession(String),
     /// Zellij の `SessionUpdate`。サーバーが持つ一覧（他の view の走査で更新される）で、古いことがある。
     Sessions { groups: Vec<model::Group>, tabs: std::collections::BTreeMap<String, Vec<model::SessionTab>> },
     /// 他の view が走査して、変わった一覧（`workspaces-sessions`）。送り手が確かめた一覧なので、group の消失も受け入れる。
@@ -46,6 +50,12 @@ pub enum Outgoing {
     MarkVisited { name: String },
     /// 消えたセッションの名前を、保存内容から忘れる（読み直して外す。読めなければ書かない）。
     ForgetFolds { names: Vec<String> },
+    /// `session` のタブごとの git の場所と知らされた cwd を、`/cache` の保存内容に書く（読み直して、そのセッションの分だけを置き換える）。
+    SavePlaces { session: String, repos: model::Repos },
+    /// 今のセッションの名前を、セッションの走査で求める。分かれば `Incoming::CurrentSession` で返す。
+    QuerySession,
+    /// セッションの git の場所を、保存内容から忘れる（消えたセッションと、名前を変える前の名前）。
+    ForgetPlaces { names: Vec<String> },
     /// 走査で変わった一覧（`Incoming::Sessions` と同じ内容の JSON）を、他の view に配る。
     PushSessions { to: Vec<u32>, json: String },
     /// `get_session_list()` でセッションを走査し直し、`Incoming::SessionScan` で返す。Zellij 0.46 は他のセッションを自分では走査しない。

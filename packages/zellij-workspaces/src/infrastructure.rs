@@ -10,7 +10,7 @@ use zellij_plugin_kit::presentation::Draw;
 use zellij_tile::prelude::*;
 
 use crate::core::cmd::Cmd;
-use crate::core::model::{sessions_from, Fold, Group, LiveSession, Repos, SavedFolds, SessionTab};
+use crate::core::model::{attach_places, sessions_from, Fold, Group, LiveSession, Repos, SavedFolds, SavedRepos, SessionTab};
 use crate::core::roles::{bar::Bar, daemon::Daemon, popup::Popup, view::View, Mode};
 use crate::core::{pipes, Incoming, Outgoing};
 
@@ -51,7 +51,9 @@ pub struct Plugin {
 fn subscriptions(mode: Mode) -> Vec<EventType> {
     let mut events = vec![EventType::PermissionRequestResult];
     match mode {
+        // ModeUpdate は、git の場所を保存するセッションの名前を知るため
         Mode::Daemon => events.extend([
+            EventType::ModeUpdate,
             EventType::TabUpdate,
             EventType::PaneUpdate,
             EventType::Timer,
@@ -77,6 +79,8 @@ fn subscriptions(mode: Mode) -> Vec<EventType> {
 /// 開き具合の保存先。`/cache` は同じ plugin の全 view・全セッションで共有され、残る（`/data` は view ごとで消える）。
 const CACHE_DIR: &str = "/cache";
 const FOLDS_FILE: &str = "folds.json";
+/// セッションごとの git の場所と知らされた cwd（`SavedRepos`）。各セッションの daemon が自分の分を書き、view と起動し直した daemon が読む。
+const PLACES_FILE: &str = "places.json";
 
 /// 保存した開き具合を読む。ファイルがなくても、読めなくても `None`。
 fn read_saved_folds(dir: &Path) -> Option<SavedFolds> {
@@ -86,11 +90,53 @@ fn read_saved_folds(dir: &Path) -> Option<SavedFolds> {
 /// 一時ファイルに書いてから改名して、読む側が書きかけを見ないようにする。失敗は無視する。
 /// 一時ファイル名は `tag`（zellij の pid、client id、plugin id）ごとに分け、同時に書く view が互いの一時ファイルを壊さないようにする。
 /// plugin id はサーバー内で、client どうしで共有されるので、plugin id だけでは足りない。
-fn write_saved_folds(dir: &Path, json: &str, tag: &str) {
-    let tmp = dir.join(format!("{FOLDS_FILE}.tmp.{tag}"));
+fn write_file(dir: &Path, file: &str, json: &str, tag: &str) {
+    let tmp = dir.join(format!("{file}.tmp.{tag}"));
     if std::fs::write(&tmp, json).is_ok() {
-        let _ = std::fs::rename(&tmp, dir.join(FOLDS_FILE));
+        let _ = std::fs::rename(&tmp, dir.join(file));
     }
+}
+
+fn write_saved_folds(dir: &Path, json: &str, tag: &str) {
+    write_file(dir, FOLDS_FILE, json, tag);
+}
+
+/// 保存したセッションごとの git の場所と知らされた cwd を読む。ファイルがなくても、読めなくても空。
+fn read_saved_places(dir: &Path) -> SavedRepos {
+    std::fs::read_to_string(dir.join(PLACES_FILE)).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
+}
+
+/// 保存済みの場所を読み直して、`change` で変えて書く。ほかのセッションの daemon が書いた分は残す。変わらなければ書かない。
+/// 開き具合と違い、git の場所は問い直せば分かるものなので、読めない内容は空として上書きする。
+fn merge_places(dir: &Path, tag: &str, change: impl FnOnce(&mut SavedRepos) -> bool) {
+    let mut saved = read_saved_places(dir);
+    if change(&mut saved) {
+        write_file(dir, PLACES_FILE, &serde_json::to_string(&saved).unwrap_or_default(), tag);
+    }
+}
+
+/// `session` の内容を置き換える。場所も知らされた cwd もなければ、そのセッションの分を消す。
+fn save_places(dir: &Path, session: &str, repos: Repos, tag: &str) {
+    merge_places(dir, tag, |saved| {
+        let before = saved.get(session).cloned();
+        if repos == Repos::default() {
+            saved.remove(session);
+        } else {
+            saved.insert(session.to_string(), repos);
+        }
+        saved.get(session) != before.as_ref()
+    });
+}
+
+/// セッションの場所を忘れる。
+fn forget_places(dir: &Path, names: &[String], tag: &str) {
+    merge_places(dir, tag, |saved| {
+        let before = saved.len();
+        for name in names {
+            saved.remove(name);
+        }
+        saved.len() != before
+    });
 }
 
 /// 書き足すために読む。ファイルがなければ空の内容、あるのに読めなければ `None`（壊れた内容を空として上書きしない）。
@@ -142,7 +188,13 @@ fn sessions_of(sessions: &[SessionInfo], resurrectable: &[(String, std::time::Du
             tabs: session
                 .tabs
                 .iter()
-                .map(|tab| SessionTab { position: tab.position, tab_id: tab.tab_id as u64, name: tab.name.clone(), active: tab.active })
+                .map(|tab| SessionTab {
+                    position: tab.position,
+                    tab_id: tab.tab_id as u64,
+                    name: tab.name.clone(),
+                    active: tab.active,
+                    place: None,
+                })
                 .collect(),
         })
         .collect();
@@ -220,19 +272,30 @@ impl Plugin {
                 Some(Outgoing::SetFold { name, fold }) => set_fold_in_file(Path::new(CACHE_DIR), &name, fold, &writer_tag()),
                 Some(Outgoing::MarkVisited { name }) => mark_visited_in_file(Path::new(CACHE_DIR), &name, &writer_tag()),
                 Some(Outgoing::ForgetFolds { names }) => forget_in_file(Path::new(CACHE_DIR), &names, &writer_tag()),
+                Some(Outgoing::SavePlaces { session, repos }) => save_places(Path::new(CACHE_DIR), &session, repos, &writer_tag()),
+                Some(Outgoing::QuerySession) => {
+                    let current =
+                        get_session_list().ok().and_then(|snapshot| snapshot.live_sessions.into_iter().find(|s| s.is_current_session));
+                    follow_up.extend(current.map(|session| Ev::Ext(Incoming::CurrentSession(session.name))));
+                }
+                Some(Outgoing::ForgetPlaces { names }) => forget_places(Path::new(CACHE_DIR), &names, &writer_tag()),
                 Some(Outgoing::PushSessions { to, json }) => {
                     for id in to {
                         zellij_plugin_kit::infrastructure::send(id, pipes::SESSIONS, Some(json.clone()));
                     }
                 }
+                // 他のセッションのタブには、そのセッションの daemon が保存した git の場所を付ける。view が忘れる名前を決められるよう、保存内容も渡す
                 Some(Outgoing::RefreshSessions) => {
+                    let places = read_saved_places(Path::new(CACHE_DIR));
                     follow_up.push(Ev::Ext(match get_session_list() {
                         Ok(snapshot) => {
-                            let (groups, tabs) = sessions_of(&snapshot.live_sessions, &snapshot.resurrectable_sessions);
+                            let (groups, mut tabs) = sessions_of(&snapshot.live_sessions, &snapshot.resurrectable_sessions);
+                            attach_places(&mut tabs, &places);
                             Incoming::SessionScan { groups, tabs }
                         }
                         Err(_) => Incoming::SessionScanFailed,
                     }));
+                    follow_up.push(Ev::Ext(Incoming::SavedPlaces(places)));
                 }
                 Some(Outgoing::SwitchSessionWithLayout { name, cwd, layout }) => {
                     switch_session_with_layout(Some(&name), LayoutInfo::File(layout, LayoutMetadata::default()), cwd);
@@ -284,6 +347,10 @@ impl ZellijPlugin for Plugin {
             if let Some(saved) = read_saved_folds(Path::new(CACHE_DIR)) {
                 self.dispatch(Ev::Ext(Incoming::SavedFolds(saved)));
             }
+        }
+        // Zellij はセッションに入るたびに plugin を起動し直す。前に分かった git の場所を初期値にして、問い直すあいだも同じ形で描く
+        if matches!(mode, Mode::View | Mode::Daemon) {
+            self.dispatch(Ev::Ext(Incoming::SavedPlaces(read_saved_places(Path::new(CACHE_DIR)))));
         }
         request_permission(&PERMISSIONS);
         subscribe(&subscriptions(mode));
@@ -391,7 +458,7 @@ mod tests {
         let marks: Vec<_> = groups.iter().map(|g| (g.name.as_str(), g.current, g.exited)).collect();
         assert_eq!(marks, [("a", true, false), ("b", false, false), ("old", false, true)]);
         assert_eq!(tabs.keys().collect::<Vec<_>>(), ["b"]);
-        assert_eq!(tabs["b"], [SessionTab { position: 0, tab_id: 4, name: "x".into(), active: true }]);
+        assert_eq!(tabs["b"], [SessionTab { position: 0, tab_id: 4, name: "x".into(), active: true, place: None }]);
     }
 
     #[test]
@@ -420,6 +487,32 @@ mod tests {
         forget_in_file(dir.path(), &["a".to_string(), "x".to_string()], "1");
         let kept = read_saved_folds(dir.path()).unwrap();
         assert_eq!((kept.open.len(), kept.closed.iter().map(String::as_str).collect::<Vec<_>>(), kept.visited.iter().map(String::as_str).collect::<Vec<_>>()), (0, vec!["y"], vec!["b"]));
+    }
+
+    #[test]
+    fn each_session_replaces_only_its_own_places_and_a_session_without_any_or_forgotten_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let place = |repo: &str| Place { repo: repo.into(), worktree: None };
+        let repos = |id, repo: &str| Repos { places: BTreeMap::from([(id, place(repo))]), overrides: BTreeMap::new() };
+        assert!(read_saved_places(dir.path()).is_empty(), "no file yet");
+        save_places(dir.path(), "a", repos(1, "/r/a"), "t");
+        save_places(dir.path(), "b", repos(1, "/r/b"), "t");
+        let told = Repos { overrides: BTreeMap::from([(7, PathBuf::from("/t/x"))]), ..repos(2, "/r/x") };
+        save_places(dir.path(), "a", told.clone(), "t");
+        let saved = read_saved_places(dir.path());
+        assert_eq!(saved["a"], told, "the places and the told cwds");
+        assert_eq!(saved["b"], repos(1, "/r/b"), "the other session's are kept");
+        assert!(!dir.path().join("places.json.tmp.t").exists(), "the temporary file is renamed away");
+        save_places(dir.path(), "b", Repos::default(), "t");
+        assert_eq!(read_saved_places(dir.path()).keys().collect::<Vec<_>>(), ["a"]);
+        forget_places(dir.path(), &["a".to_string(), "zzz".to_string()], "t");
+        assert!(read_saved_places(dir.path()).is_empty());
+
+        // 壊れた内容は空として読み、上書きする（git に問い直せば分かる）
+        std::fs::write(dir.path().join(PLACES_FILE), "nonsense").unwrap();
+        assert!(read_saved_places(dir.path()).is_empty());
+        save_places(dir.path(), "a", repos(1, "/r/a"), "t");
+        assert_eq!(read_saved_places(dir.path()).len(), 1);
     }
 
     #[test]

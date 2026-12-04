@@ -450,7 +450,7 @@ impl StateMachineTest for Sut {
                 let tabs = names
                     .iter()
                     .enumerate()
-                    .map(|(i, name)| SessionTab { position: i, tab_id: 9 + i as u64, name: name.clone(), active: i == 0 })
+                    .map(|(i, name)| SessionTab { position: i, tab_id: 9 + i as u64, name: name.clone(), active: i == 0, place: None })
                     .collect();
                 let groups = vec![Group { name: "main".into(), current: true, exited: false }, Group { name: "other".into(), current: false, exited: false }];
                 view.handle(Event::Ext(Incoming::SessionPush { groups, tabs: BTreeMap::from([("other".to_string(), tabs)]) }))

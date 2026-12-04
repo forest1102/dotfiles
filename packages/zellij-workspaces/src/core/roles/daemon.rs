@@ -7,7 +7,7 @@ use zellij_plugin_kit::core::push::Pushed;
 use zellij_plugin_kit::core::role::Role;
 
 use crate::core::cmd::{git_place, Cmd};
-use crate::core::model::{Model, Place, Repos};
+use crate::core::model::{Model, Place, Repos, SavedRepos};
 use crate::core::roles::REFRESH_SECS;
 use crate::core::{Ev, Fx, Incoming, Outgoing};
 
@@ -34,6 +34,15 @@ pub struct Daemon {
     git_roots: BTreeMap<PathBuf, Option<Place>>,
     asked: BTreeSet<PathBuf>,
     pushed: Pushed,
+    /// 起動したときに読んだ、セッションごとの保存済みの git の場所と知らされた cwd。
+    saved: SavedRepos,
+    /// 今のセッションの保存済みの場所。git にまだ答えてもらっていないタブは、前に分かった場所か、これを使う（答えが届いたタブの分は捨てる）。
+    /// Zellij はセッションに入るたびに plugin を起動し直すので、問い直すあいだにタブがリポジトリの外に見えないようにする。
+    seed: BTreeMap<u64, Place>,
+    /// 最後に保存した、今のセッションの内容。変わったときだけ書く。
+    saved_own: Option<Repos>,
+    /// 最初のタイマーが鳴ったか。セッションの名前が分からないままでも、そのあとは配る（保存はしない）。
+    waited: bool,
 }
 
 impl Daemon {
@@ -69,22 +78,35 @@ impl Daemon {
         effects
     }
 
+    /// タブごとの git の場所を求め直して、view に配り、変わっていれば保存する。
+    /// cwd か git の答えがまだないタブは、前に分かった場所（なければ保存済みの場所）のままにする。
+    /// タブが分かるまでは、配りも保存もしない（保存済みの分を空の内容で消さない）。セッションの名前が分かるまでは保存せず、
+    /// 最初のタイマーが鳴るまでは配りもしない（保存済みの場所を初期値にする前に、view に空の内容を配らない）。
     fn repos(&mut self) -> Vec<Fx> {
         let mut effects = Vec::new();
         let mut repos: BTreeMap<u64, Place> = BTreeMap::new();
         let mut used: BTreeSet<PathBuf> = BTreeSet::new();
         for tab in &self.model.layout.tabs {
             let pane = self.model.layout.panes.get(&tab.position).and_then(|p| first_pane(p));
+            let known = self.model.repos.get(&tab.tab_id).or_else(|| self.seed.get(&tab.tab_id)).cloned();
             // 知らされた cwd があっても、プロセスの cwd の答えは残す（取り消されたときに問い直さない）
             used.extend(pane.and_then(|pane| self.cwds.get(&pane)).cloned());
-            let Some(cwd) = pane.and_then(|pane| self.model.effective_cwd(pane, self.cwds.get(&pane))) else { continue };
+            let Some(cwd) = pane.and_then(|pane| self.model.effective_cwd(pane, self.cwds.get(&pane))) else {
+                repos.extend(known.map(|place| (tab.tab_id, place)));
+                continue;
+            };
             used.insert(cwd.clone());
             match self.git_roots.get(&cwd) {
+                // git が答えたタブは、保存済みの場所を使わない（あとで問い直しになっても、古い場所に戻さない）
                 Some(Some(place)) => {
                     repos.insert(tab.tab_id, place.clone());
+                    self.seed.remove(&tab.tab_id);
                 }
-                Some(None) => {}
+                Some(None) => {
+                    self.seed.remove(&tab.tab_id);
+                }
                 None => {
+                    repos.extend(known.map(|place| (tab.tab_id, place)));
                     if self.asked.insert(cwd.clone()) {
                         effects.push(Fx::Run(Cmd::GitRoot { cwd }));
                     }
@@ -95,8 +117,18 @@ impl Daemon {
         // どのタブも使っていない cwd の答えは忘れる。消して同じ場所に作り直したディレクトリ（別のリポジトリの worktree など）を、もう一度問う
         self.git_roots.retain(|cwd, _| used.contains(cwd));
         self.asked.retain(|cwd| used.contains(cwd));
+        let session = self.model.layout.session.clone();
+        if self.model.layout.tabs.is_empty() || (session.is_none() && !self.waited) {
+            return effects;
+        }
         // 知らされた cwd も配る。知らせのあとに開いた view も、消す worktree の中にいるペインを見分けられるように
         let pushed = Repos { places: self.model.repos.clone(), overrides: self.model.cwd_overrides.clone() };
+        if let Some(session) = session {
+            if self.saved_own.as_ref() != Some(&pushed) {
+                self.saved_own = Some(pushed.clone());
+                effects.push(Fx::Ext(Outgoing::SavePlaces { session, repos: pushed.clone() }));
+            }
+        }
         let json = serde_json::to_string(&pushed).unwrap_or_default();
         let to = self.pushed.plan(&json, self.model.layout.siblings(crate::core::WASM));
         if !to.is_empty() {
@@ -104,14 +136,58 @@ impl Daemon {
         }
         effects
     }
+
+    /// セッションの名前が分かった・変わった。初めて分かったら、保存済みの場所と知らされた cwd を初期値にして配る（保存済みの内容は、変わるまで書き直さない）。
+    /// 知らされた cwd は 1 回しか送られないので、起動し直した daemon はこれで取り戻す（閉じたペインの分と、もう知らされている分は除く）。
+    /// 名前を変えたら、新しい名前で保存し直して、古い名前の分を忘れる。
+    fn named(&mut self, session: Option<String>) -> Vec<Fx> {
+        let previous = std::mem::replace(&mut self.model.layout.session, session.clone());
+        let mut effects = Vec::new();
+        match (previous, session) {
+            (previous, session) if previous == session => return effects,
+            (None, Some(name)) => {
+                let saved = self.saved.get(&name).cloned().unwrap_or_default();
+                let layout = &self.model.layout;
+                let live: BTreeSet<u32> = layout.panes.values().flatten().filter(|p| !p.is_plugin).map(|p| p.id).collect();
+                for (pane, cwd) in &saved.overrides {
+                    if !layout.panes_seen || live.contains(pane) {
+                        self.model.cwd_overrides.entry(*pane).or_insert_with(|| cwd.clone());
+                    }
+                }
+                self.seed = saved.places.clone();
+                self.saved_own = Some(saved);
+            }
+            (Some(old), Some(_)) => {
+                self.saved_own = None;
+                effects.push(Fx::Ext(Outgoing::ForgetPlaces { names: vec![old] }));
+            }
+            _ => {}
+        }
+        effects.extend(self.repos());
+        effects
+    }
 }
 
 impl Role<Cmd, Incoming, Outgoing> for Daemon {
     fn handle(&mut self, event: Ev) -> Vec<Fx> {
         match event {
-            Event::Granted => vec![Fx::SetTimeout(REFRESH_SECS)],
+            // 画面なしの plugin には、`ModeUpdate` はモードが変わるまで届かない。セッションの名前は走査で求める
+            Event::Granted => vec![Fx::SetTimeout(REFRESH_SECS), Fx::Ext(Outgoing::QuerySession)],
+            Event::Ext(Incoming::SavedPlaces(saved)) => {
+                self.saved = saved;
+                Vec::new()
+            }
+            Event::Mode { session, .. } => self.named(session),
+            // 走査で分かった名前は、まだ名前を知らないときだけ使う（名前の変更は `ModeUpdate` で知る）
+            Event::Ext(Incoming::CurrentSession(name)) if self.model.layout.session.is_none() => self.named(Some(name)),
             Event::Timer => {
                 let mut effects = self.auto_name(true);
+                if self.model.layout.session.is_none() {
+                    effects.push(Fx::Ext(Outgoing::QuerySession));
+                }
+                if !std::mem::replace(&mut self.waited, true) {
+                    effects.extend(self.repos());
+                }
                 effects.push(Fx::SetTimeout(REFRESH_SECS));
                 effects
             }

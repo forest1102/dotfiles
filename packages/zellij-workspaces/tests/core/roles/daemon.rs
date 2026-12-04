@@ -117,7 +117,7 @@ fn a_directory_whose_name_is_only_digits_or_empty_is_not_used() {
 #[test]
 fn the_directory_is_asked_again_on_the_timer_up_to_five_times_in_all() {
     let mut daemon = Daemon::default();
-    assert_eq!(daemon.handle(Event::Granted), [Fx::SetTimeout(REFRESH_SECS)]);
+    assert_eq!(daemon.handle(Event::Granted), [Fx::SetTimeout(REFRESH_SECS), Fx::Ext(Outgoing::QuerySession)]);
     let effects = place(&mut daemon, "main", 1, named(&["Tab #1"]), terminals(&[&[(10, 0, 0)]]));
     let mut asked = asked_cwds(&effects).len();
     for _ in 0..8 {
@@ -396,4 +396,135 @@ fn the_told_cwd_of_a_pane_that_closed_is_dropped_even_when_a_plugin_has_the_same
     layout.get_mut(&1).unwrap().push(plugin(20, "file:/x/other.wasm"));
     let effects = daemon.handle(Event::Panes(layout));
     assert_eq!(pushed_overrides(&effects), [(vec![8], [(10, PathBuf::from("/t/a"))].into())]);
+}
+
+/// `/cache` に保存するよう頼んだ、（セッション、タブごとの場所）。
+fn saved_places(effects: &[Fx]) -> Vec<(String, BTreeMap<u64, Place>)> {
+    effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Fx::Ext(Outgoing::SavePlaces { session, repos }) => Some((session.clone(), repos.places.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn forgotten_places(effects: &[Fx]) -> Vec<String> {
+    effects
+        .iter()
+        .flat_map(|effect| match effect {
+            Fx::Ext(Outgoing::ForgetPlaces { names }) => names.clone(),
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
+#[test]
+fn the_places_are_saved_for_the_session_each_time_they_change_and_only_once_its_name_and_tabs_are_known() {
+    let mut daemon = Daemon::default();
+    let named_only = daemon.handle(Event::Mode { session: Some("main".into()), keymap: Default::default() });
+    assert!(saved_places(&named_only).is_empty(), "no tabs yet");
+    let mut layout = terminals(&[&[(10, 0, 0)], &[(20, 0, 0)]]);
+    layout.get_mut(&0).unwrap().push(plugin(8, VIEW_URL));
+    daemon.handle(Event::Tabs(named(&["a", "b"])));
+    daemon.handle(Event::Panes(layout));
+    daemon.handle(cwd(10, "/r/a"));
+    let answered = daemon.handle(git_root_done("/r/a", Ok(&in_main("/r/a"))));
+    assert_eq!(saved_places(&answered), [("main".to_string(), [(1, main_place("/r/a"))].into())]);
+    assert!(saved_places(&daemon.handle(cwd(20, "/elsewhere"))).is_empty(), "nothing changed while git is asked");
+    let outside = daemon.handle(git_root_done("/elsewhere", Err("not a git repository")));
+    assert!(saved_places(&outside).is_empty(), "still nothing in a repository");
+}
+
+#[test]
+fn a_restarted_daemon_tells_the_saved_places_at_once_and_keeps_them_until_git_answers() {
+    // Zellij はセッションに入るたびに plugin を起動し直す。保存済みの場所を、git に問い直すあいだも配る
+    let mut daemon = Daemon::default();
+    daemon.handle(saved_main(&[(1, main_place("/r/a")), (2, linked_place("/r/a", "/t/x"))], &[]));
+    let started = with_view_pane(&mut daemon);
+    let seeded: BTreeMap<u64, Place> = [(1, main_place("/r/a")), (2, linked_place("/r/a", "/t/x"))].into();
+    assert_eq!(pushed_repos(&started).last(), Some(&(vec![8], seeded.clone())), "the saved places of this session, not of another one");
+    assert!(saved_places(&started).is_empty(), "what was saved is not written back");
+
+    assert!(pushed_repos(&daemon.handle(cwd(10, "/r/a"))).is_empty(), "the place stays while git is asked");
+    assert!(pushed_repos(&daemon.handle(git_root_done("/r/a", Ok(&in_main("/r/a"))))).is_empty(), "git agrees");
+    daemon.handle(cwd(20, "/r/b"));
+    let moved = daemon.handle(git_root_done("/r/b", Ok(&in_main("/r/b"))));
+    let now: BTreeMap<u64, Place> = [(1, main_place("/r/a")), (2, main_place("/r/b"))].into();
+    assert_eq!(pushed_repos(&moved), [(vec![8], now.clone())], "git's answer replaces the saved place");
+    assert_eq!(saved_places(&moved), [("main".to_string(), now)]);
+}
+
+#[test]
+fn a_renamed_session_saves_its_places_under_the_new_name_and_forgets_the_old_one() {
+    let mut daemon = Daemon::default();
+    with_view_pane(&mut daemon);
+    daemon.handle(cwd(10, "/r/a"));
+    daemon.handle(git_root_done("/r/a", Ok(&in_main("/r/a"))));
+    let renamed = daemon.handle(Event::Mode { session: Some("work".into()), keymap: Default::default() });
+    assert_eq!(forgotten_places(&renamed), ["main"]);
+    assert_eq!(saved_places(&renamed), [("work".to_string(), [(1, main_place("/r/a"))].into())]);
+    let same = daemon.handle(Event::Mode { session: Some("work".into()), keymap: Default::default() });
+    assert!(same.is_empty());
+}
+
+/// 保存済みの `main` の場所と知らされた cwd（と、別のセッション `other` の場所）。
+fn saved_main(places: &[(u64, Place)], told: &[(u32, &str)]) -> Event<Cmd, Incoming> {
+    let main =
+        Repos { places: places.iter().cloned().collect(), overrides: told.iter().map(|(pane, cwd)| (*pane, PathBuf::from(cwd))).collect() };
+    let other = Repos { places: [(1, main_place("/r/zzz"))].into(), overrides: BTreeMap::new() };
+    Event::Ext(Incoming::SavedPlaces(BTreeMap::from([("main".to_string(), main), ("other".to_string(), other)])))
+}
+
+#[test]
+fn a_background_daemon_learns_its_session_from_a_scan_and_tells_nothing_before_that_until_its_first_timer() {
+    // 画面なしの plugin には、モードが変わるまで `ModeUpdate` が届かない
+    let mut daemon = Daemon::default();
+    daemon.handle(saved_main(&[(1, main_place("/r/a"))], &[]));
+    let mut layout = terminals(&[&[(10, 0, 0)], &[(20, 0, 0)]]);
+    layout.get_mut(&0).unwrap().push(plugin(8, VIEW_URL));
+    daemon.layout_mut().own_id = Some(1);
+    daemon.handle(Event::Tabs(named(&["a", "b"])));
+    assert!(pushed_repos(&daemon.handle(Event::Panes(layout))).is_empty(), "not without the session's saved places");
+    let named_now = daemon.handle(Event::Ext(Incoming::CurrentSession("main".into())));
+    assert_eq!(pushed_repos(&named_now), [(vec![8], [(1, main_place("/r/a"))].into())]);
+    assert!(daemon.handle(Event::Ext(Incoming::CurrentSession("other".into()))).is_empty(), "a later scan does not rename it");
+
+    // 走査で名前が分からなくても、最初のタイマーのあとは配る（保存はしない）
+    let mut nameless = Daemon::default();
+    let mut layout = terminals(&[&[(10, 0, 0)]]);
+    layout.get_mut(&0).unwrap().push(plugin(8, VIEW_URL));
+    nameless.layout_mut().own_id = Some(1);
+    nameless.handle(Event::Tabs(named(&["a"])));
+    nameless.handle(Event::Panes(layout));
+    let ticked = nameless.handle(Event::Timer);
+    assert!(ticked.contains(&Fx::Ext(Outgoing::QuerySession)), "it asks again");
+    assert_eq!(pushed_repos(&ticked), [(vec![8], BTreeMap::new())]);
+    assert!(saved_places(&ticked).is_empty());
+}
+
+#[test]
+fn a_restarted_daemon_gets_back_the_told_cwds_and_keeps_a_worktree_tab_in_its_worktree() {
+    // 知らされた cwd は 1 回しか送られない。保存しておかないと、プロセスの cwd（メインのチェックアウト）でまとめ直してしまう
+    let mut daemon = Daemon::default();
+    daemon.handle(saved_main(&[(1, linked_place("/r/a", "/t/x"))], &[(10, "/t/x"), (99, "/closed")]));
+    let started = with_view_pane(&mut daemon);
+    let (_, told) = pushed(&started).pop().unwrap();
+    assert_eq!(told.overrides, BTreeMap::from([(10, PathBuf::from("/t/x"))]), "the closed pane's is dropped");
+    assert_eq!(told.places, BTreeMap::from([(1, linked_place("/r/a", "/t/x"))]));
+    assert_eq!(asked_git_roots(&started), [PathBuf::from("/t/x")]);
+    assert!(pushed_repos(&daemon.handle(cwd(10, "/r/a"))).is_empty(), "the process cwd does not move it");
+    assert!(pushed_repos(&daemon.handle(git_root_done("/t/x", Ok(&in_linked("/r/a", "/t/x"))))).is_empty());
+}
+
+#[test]
+fn once_git_has_answered_for_a_tab_its_saved_place_is_not_used_again() {
+    let mut daemon = Daemon::default();
+    daemon.handle(saved_main(&[(1, main_place("/r/a"))], &[]));
+    with_view_pane(&mut daemon);
+    daemon.handle(cwd(10, "/tmp/scratch"));
+    let outside = daemon.handle(git_root_done("/tmp/scratch", Err("not a git repository")));
+    assert_eq!(pushed_repos(&outside), [(vec![8], BTreeMap::new())]);
+    // 次の cwd を問っているあいだも、保存済みの場所には戻らない（知らされた cwd が変わったので配るが、場所は空のまま）
+    assert_eq!(pushed_repos(&daemon.handle(told(10, Some("/r/new")))), [(vec![8], BTreeMap::new())]);
 }

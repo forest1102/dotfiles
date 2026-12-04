@@ -15,7 +15,7 @@ use zellij_plugin_kit::testing::{
     assert_effects, choose, left_click, opened_menu, panes, place, plugin, press, right_click, tab, tabs, terminal,
 };
 use zellij_workspaces::core::cmd::Cmd;
-use zellij_workspaces::core::model::{Fold, Folds, Repos, SavedFolds};
+use zellij_workspaces::core::model::{Fold, Folds, Group, Place, Repos, SavedFolds, SessionTab};
 use zellij_workspaces::core::roles::popup::Popup;
 use zellij_workspaces::core::roles::view::View;
 use zellij_workspaces::core::worktree::Job;
@@ -2134,7 +2134,7 @@ fn a_group_that_is_kept_while_its_removal_is_unconfirmed_keeps_its_fold_state() 
     let line = screen(&mut view, 20, 32).line_of("▶ other");
     view.handle(click_col(line, 0, 1000));
     let group = |name: &str, current| zellij_workspaces::core::model::Group { name: name.into(), current, exited: false };
-    let tab = zellij_workspaces::core::model::SessionTab { position: 0, tab_id: 9, name: "remote".into(), active: true };
+    let tab = zellij_workspaces::core::model::SessionTab { position: 0, tab_id: 9, name: "remote".into(), active: true, place: None };
     for _ in 0..3 {
         // 2 回の走査が見失っても、間に配られた一覧（生きている）があれば、続けて見失ったことにはならない
         let effects = view.handle(gone());
@@ -2175,4 +2175,110 @@ fn renaming_or_closing_a_tab_of_another_session_scans_now_and_once_more_a_little
         assert_eq!(effects, [refresh(), Fx::SetTimeout(1.5)]);
         assert_eq!(view.handle(Event::Timer), [refresh()], "the extra scan");
     }
+}
+
+/// 保存済みの場所（リポジトリ、linked worktree ならそのルート）。
+type SavedPlace<'a> = (&'a str, Option<&'a str>);
+
+/// 他のセッション `other` のタブ（タブ id、名前、保存済みの場所）を、場所を付けて走査したもの。
+fn scan_with_places(tabs: &[(u64, &str, Option<SavedPlace>)]) -> Ev {
+    let tabs = tabs
+        .iter()
+        .enumerate()
+        .map(|(position, (tab_id, name, place))| SessionTab {
+            position,
+            tab_id: *tab_id,
+            name: name.to_string(),
+            active: position == 0,
+            place: place.map(|(repo, worktree)| Place { repo: repo.into(), worktree: worktree.map(Into::into) }),
+        })
+        .collect();
+    let group = |name: &str, current| Group { name: name.into(), current, exited: false };
+    let groups = vec![group("main", true), group("other", false)];
+    Event::Ext(Incoming::SessionScan { groups, tabs: BTreeMap::from([("other".to_string(), tabs)]) })
+}
+
+/// 保存済みの、セッションごとのタブ（タブ id、リポジトリ、linked worktree）の場所。
+type SessionPlaces<'a> = (&'a str, &'a [(u64, &'a str, Option<&'a str>)]);
+
+fn saved_places(list: &[SessionPlaces]) -> Ev {
+    let place = |repo: &str, worktree: Option<&str>| Place { repo: repo.into(), worktree: worktree.map(Into::into) };
+    let session = |tabs: &[(u64, &str, Option<&str>)]| Repos {
+        places: tabs.iter().map(|(id, repo, wt)| (*id, place(repo, *wt))).collect(),
+        overrides: BTreeMap::new(),
+    };
+    Event::Ext(Incoming::SavedPlaces(list.iter().map(|(name, tabs)| (name.to_string(), session(tabs))).collect()))
+}
+
+#[test]
+fn another_sessions_tabs_are_drawn_under_their_repository_and_worktree_like_the_current_sessions() {
+    let mut view = running(View::default(), 1);
+    view.handle(places(&[(1, "/r/a", None), (2, "/r/a", Some("/t/x"))]));
+    view.handle(scan_with_places(&[(7, "w1", Some(("/r/a", None))), (8, "w2", Some(("/r/a", Some("/t/x")))), (9, "loose", None)]));
+    with_other_expanded(&mut view);
+    let shown = screen(&mut view, 30, 32);
+    let at = shown.lines.iter().position(|line| line == "▼ other").unwrap();
+    // 今のセッションと同じ、リポジトリ → worktree → タブの形
+    assert_eq!(shown.lines[2..6], ["  a", "    ◆ t1", "    ⎇ x", "      ◇ t2"]);
+    assert_eq!(shown.lines[at..at + 7], ["▼ other", "  a", "    ◆ w1", "    ⎇ x", "      ◇ w2", "  other", "    ◇ loose"]);
+
+    // 他のセッションのリポジトリと worktree の行は選べない（j / k で飛ばし、メニューも開かない）
+    let line = shown.line_of("    ⎇ x");
+    let below = shown.lines[at..].iter().position(|l| l == "    ⎇ x").map(|i| i + at).unwrap();
+    assert_ne!(line, below);
+    assert!(opened_menu(&view.handle(right_click(below))).is_none());
+    assert!(opened_menu(&view.handle(right_click(at + 1))).is_none());
+}
+
+#[test]
+fn a_restarted_view_groups_the_tabs_by_the_saved_places_until_the_daemon_tells_its_own() {
+    // Zellij はセッションに入るたびに plugin を起動し直す。git に問い直すあいだも、前と同じ形で描く
+    let mut view = View::default();
+    view.handle(saved_places(&[("main", &[(1, "/r/a", None), (2, "/r/a", Some("/t/x"))]), ("other", &[(1, "/r/zzz", None)])]));
+    view.handle(Event::Granted);
+    arrange(&mut view, 1);
+    view.handle(standard_sessions());
+    let shown = screen(&mut view, 20, 32);
+    assert_eq!(shown.lines[..8], ["Groups", "▼ main", "  a", "    ◆ t1", "    ⎇ x", "      ◇ t2", "  other", "    ◇ t3"]);
+
+    // daemon が配った内容が勝つ（それ以降、保存済みの内容は使わない）
+    view.handle(repos(&[(3, "/r/b")]));
+    view.handle(saved_places(&[("main", &[(1, "/r/a", None)])]));
+    let shown = screen(&mut view, 20, 32);
+    assert_eq!(shown.lines[..6], ["Groups", "▼ main", "  b", "    ◇ t3", "  other", "    ◆ t1"]);
+}
+
+#[test]
+fn the_saved_places_of_a_session_missing_from_two_scans_in_a_row_are_forgotten() {
+    let forgotten = |effects: &[Fx]| -> Vec<String> {
+        effects
+            .iter()
+            .flat_map(|fx| match fx {
+                Fx::Ext(Outgoing::ForgetPlaces { names }) => names.clone(),
+                _ => Vec::new(),
+            })
+            .collect()
+    };
+    let mut view = running(View::default(), 1);
+    view.handle(saved_places(&[("main", &[(1, "/r/a", None)]), ("other", &[(9, "/r/o", None)]), ("gone", &[(1, "/r/g", None)])]));
+    assert!(forgotten(&view.handle(standard_sessions())).is_empty(), "once is not enough");
+    let effects = view.handle(standard_sessions());
+    assert_eq!(forgotten(&effects), ["gone"]);
+    assert!(!effects.iter().any(|fx| matches!(fx, Fx::Ext(Outgoing::ForgetFolds { .. }))), "it had no folds to forget");
+    assert!(forgotten(&view.handle(standard_sessions())).is_empty(), "and only once");
+}
+
+#[test]
+fn before_the_mode_tells_its_name_the_view_groups_its_tabs_by_the_places_saved_for_the_scanned_current_session() {
+    let mut view = View::default();
+    view.handle(saved_places(&[("main", &[(1, "/r/a", None)])]));
+    view.handle(Event::Granted);
+    let mut own = plugin(9, URL);
+    own.y = 1;
+    view.layout_mut().own_id = Some(9);
+    view.handle(Event::Tabs(tabs(1)));
+    view.handle(Event::Panes(panes(vec![(0, vec![own, terminal(10, 32, 0, true)]), (1, vec![terminal(11, 32, 0, false)])])));
+    view.handle(standard_sessions());
+    let shown = screen(&mut view, 20, 32);
+    assert_eq!(shown.lines[..4], ["Groups", "▼ main", "  a", "    ◆ t1"]);
 }

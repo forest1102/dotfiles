@@ -70,7 +70,13 @@ pub fn session_update(groups: &[(&str, bool, bool)], tabs: &[(&str, &[(u64, &str
                 let tabs = tabs
                     .iter()
                     .enumerate()
-                    .map(|(position, (tab_id, name))| SessionTab { position, tab_id: *tab_id, name: name.to_string(), active: position == 0 })
+                    .map(|(position, (tab_id, name))| SessionTab {
+                        position,
+                        tab_id: *tab_id,
+                        name: name.to_string(),
+                        active: position == 0,
+                        place: None,
+                    })
                     .collect();
                 (session.to_string(), tabs)
             })

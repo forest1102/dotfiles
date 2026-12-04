@@ -12,7 +12,7 @@ use zellij_plugin_kit::core::role::Role;
 
 use crate::core::cmd::Cmd;
 use crate::core::keys::RowKey;
-use crate::core::model::{ensure_current, keep_live, validate_group_name, Fold, Folds, Listing, Model, SavedFolds};
+use crate::core::model::{ensure_current, keep_live, validate_group_name, Fold, Folds, Listing, Model, Places, SavedFolds, SavedRepos};
 use crate::core::roles::REFRESH_SECS;
 use crate::core::tree::{build, GroupLine, Row, TabLine};
 use crate::core::worktree::{self, Job};
@@ -233,8 +233,12 @@ pub struct View {
     /// 前の走査で、生きていたはずの group が終わった・ないと報告されたので、残してある名前。
     /// 次の自分の走査でも同じなら、消えたと認める（書き込み中のメタデータを 1 回読んだだけでは、消えたと決めない）。
     suspect: BTreeSet<String>,
-    /// 前の自分の走査にない、開き具合を持っている名前。次の走査にもなければ、消えたセッションとして忘れる。
+    /// 前の自分の走査にない、開き具合か保存済みの git の場所を持っている名前。次の走査にもなければ、消えたセッションとして忘れる。
     absent_last: BTreeSet<String>,
+    /// 最後に読んだ、保存済みの git の場所と知らされた cwd（`/cache/places.json`）。daemon が配るまでの、今のセッションの初期値に使う。
+    saved_places: SavedRepos,
+    /// daemon から今のセッションの git の場所（`workspaces-repos`）を受け取ったか。受け取ったら、保存済みの場所は使わない。
+    repos_known: bool,
     /// 追加の走査のタイマー（`NewTabIn`・kill・delete のあと、残した group の確かめ）の残り数。
     /// 先に鳴ったものを追加の分として使い、周期のタイマーの鎖は 1 本に保つ。
     extra_timers: usize,
@@ -325,18 +329,27 @@ impl View {
     /// 自分の走査の一覧にまったくない名前（生きても、復活できる終わったものでもない）が、2 回続けてなければ、消えたセッション。
     /// 3 つの集合から忘れる。同じ名前で作り直したセッションが、古い開き具合を引き継がない。保存済みの内容からも、1 回の差分で忘れる。
     /// 開き具合の変化なので、番号を進めて他の view にも配る（`share` が、基準との違いから進める）。
+    /// 保存済みの git の場所も、同じ決め方で忘れる（作り直したセッションのタブを、古い場所でまとめない）。
     /// 一覧が変わらなくても、自分の走査のたびに調べる。
     fn forget_deleted(&mut self, scan: &Listing) -> Vec<Fx> {
         if scan.0.is_empty() {
             return Vec::new();
         }
         let present = |name: &String| scan.0.iter().any(|g| &g.name == name) || self.model.groups.iter().any(|g| g.current && &g.name == name);
-        let absent: BTreeSet<String> = self.open.iter().chain(&self.closed).chain(&self.visited).filter(|name| !present(name)).cloned().collect();
+        let known = self.open.iter().chain(&self.closed).chain(&self.visited).chain(self.saved_places.keys());
+        let absent: BTreeSet<String> = known.filter(|name| !present(name)).cloned().collect();
         // 一覧にまだ残してある group（確かめ中）の名前は、忘れない
         let gone: Vec<String> = absent.intersection(&self.absent_last).filter(|name| !self.model.groups.iter().any(|g| &g.name == *name)).cloned().collect();
         self.absent_last = absent.into_iter().filter(|name| !gone.contains(name)).collect();
+        let mut effects = Vec::new();
+        let places: Vec<String> = gone.iter().filter(|name| self.saved_places.remove(*name).is_some()).cloned().collect();
+        if !places.is_empty() {
+            effects.push(Fx::Ext(Outgoing::ForgetPlaces { names: places }));
+        }
+        let gone: Vec<String> =
+            gone.into_iter().filter(|name| self.open.contains(name) || self.closed.contains(name) || self.visited.contains(name)).collect();
         if gone.is_empty() {
-            return Vec::new();
+            return effects;
         }
         for name in &gone {
             for set in [&mut self.open, &mut self.closed, &mut self.visited] {
@@ -345,7 +358,32 @@ impl View {
         }
         self.touched = true;
         self.dirty = true;
-        vec![Fx::Ext(Outgoing::ForgetFolds { names: gone })]
+        effects.push(Fx::Ext(Outgoing::ForgetFolds { names: gone }));
+        effects
+    }
+
+    /// 保存済みの git の場所を読んだ（起動時と、走査のたび）。daemon が今のセッションの場所を配るまでは、その初期値にする。
+    fn saved_places(&mut self, places: SavedRepos) -> Vec<Fx> {
+        self.saved_places = places;
+        self.seed_repos();
+        Vec::new()
+    }
+
+    /// daemon が配るまでの、今のセッションの git の場所と知らされた cwd。セッションに入るたびに plugin が起動し直されるので、
+    /// daemon が git に問い直すあいだも、前と同じリポジトリ → worktree → タブの形で描く。
+    /// セッションの名前は `ModeUpdate` のものか、まだ届いていなければ走査の一覧にある今のセッションのもの。
+    fn seed_repos(&mut self) {
+        if self.repos_known {
+            return;
+        }
+        let Some(session) = self.model.layout.session.as_ref().or(self.current_name.as_ref()) else { return };
+        let seed = self.saved_places.get(session).cloned().unwrap_or_default();
+        self.dirty |= self.model.repos != seed.places;
+        self.model.repos = seed.places;
+        // 先に知らされた cwd（`workspaces-cwd`）のほうが新しい
+        for (pane, cwd) in seed.overrides {
+            self.model.cwd_overrides.entry(pane).or_insert(cwd);
+        }
     }
 
     /// 木を描いてよいか。走査が届き、今のセッションのタブが届き、一覧に今のセッションがあるとき。
@@ -356,7 +394,12 @@ impl View {
 
     fn with_rows<R>(&self, f: impl FnOnce(&[Row<'_>]) -> R) -> R {
         let m = &self.model;
+        // 他のセッションのタブも、そのセッションの daemon が保存した場所で、今のセッションと同じ形にまとめる
         let tab_lines = |tabs: &[TabRef], session: Option<&str>| {
+            let places = match session {
+                None => Some(&m.repos),
+                Some(name) => m.other_places.get(name),
+            };
             let mut lines: Vec<TabLine> = tabs
                 .iter()
                 .map(|t| TabLine {
@@ -365,8 +408,8 @@ impl View {
                     name: t.name.clone(),
                     active: t.active,
                     session: session.map(str::to_string),
-                    repo: session.is_none().then(|| m.repos.get(&t.tab_id).map(|place| place.repo.clone())).flatten(),
-                    worktree: session.is_none().then(|| m.repos.get(&t.tab_id).and_then(|place| place.worktree.clone())).flatten(),
+                    repo: places.and_then(|places| places.get(&t.tab_id)).map(|place| place.repo.clone()),
+                    worktree: places.and_then(|places| places.get(&t.tab_id)).and_then(|place| place.worktree.clone()),
                     badge: if session.is_none() { m.badges.tab(t.tab_id) } else { String::new() },
                 })
                 .collect();
@@ -1170,6 +1213,7 @@ impl View {
         self.scanned |= scanned;
         self.dirty |= first_scan;
         self.rebuild_listing();
+        self.seed_repos();
         let effects = self.materialise();
         self.settle_selection();
         effects
@@ -1185,11 +1229,16 @@ impl View {
                 ensure_current(&mut groups, &mut tabs, name.as_deref());
             }
         }
+        let places: Places = tabs
+            .iter()
+            .map(|(session, tabs)| (session.clone(), tabs.iter().filter_map(|t| Some((t.tab_id, t.place.clone()?))).collect()))
+            .collect();
         let tabs: BTreeMap<String, Vec<TabRef>> =
             tabs.into_iter().map(|(session, tabs)| (session, tabs.into_iter().map(TabRef::from).collect())).collect();
-        self.dirty |= self.model.groups != groups || self.model.other_tabs != tabs;
+        self.dirty |= self.model.groups != groups || self.model.other_tabs != tabs || self.model.other_places != places;
         self.model.groups = groups;
         self.model.other_tabs = tabs;
+        self.model.other_places = places;
     }
 
     fn cmd_done(&mut self, cmd: Cmd, result: Result<String, String>) -> Vec<Fx> {
@@ -1287,6 +1336,7 @@ impl Role<Cmd, Incoming, Outgoing> for View {
                 }
                 if changed {
                     self.dirty = true;
+                    self.seed_repos();
                     self.rebuild_listing();
                     self.settle_selection();
                     self.materialise()
@@ -1300,6 +1350,7 @@ impl Role<Cmd, Incoming, Outgoing> for View {
             }
             // 知らされた cwd は、daemon が持つものに揃える（取り消しも、この view が開く前の知らせも届く）
             Event::Ext(Incoming::Repos(repos)) => {
+                self.repos_known = true;
                 self.dirty |= self.model.repos != repos.places;
                 self.model.repos = repos.places;
                 self.model.cwd_overrides = repos.overrides;
@@ -1316,6 +1367,7 @@ impl Role<Cmd, Incoming, Outgoing> for View {
             }
             Event::Ext(Incoming::Folds(folds)) => self.receive(folds),
             Event::Ext(Incoming::SavedFolds(saved)) => self.adopt_saved(saved),
+            Event::Ext(Incoming::SavedPlaces(places)) => self.saved_places(places),
             Event::Ext(Incoming::Sessions { groups, tabs }) => self.session_update((groups, tabs)),
             Event::Ext(Incoming::SessionPush { groups, tabs }) => self.session_push((groups, tabs)),
             Event::Ext(Incoming::SessionScan { groups, tabs }) => self.session_scan((groups, tabs)),

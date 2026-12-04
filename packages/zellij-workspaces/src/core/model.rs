@@ -62,6 +62,10 @@ pub struct SessionTab {
     pub name: String,
     #[serde(default)]
     pub active: bool,
+    /// そのセッションの daemon が保存した、このタブの git の場所（`Places`）。分からなければ `None`。
+    /// 今のセッションのタブと同じく、リポジトリ → worktree → タブの形で描くのに使う。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<Place>,
 }
 
 impl From<SessionTab> for TabRef {
@@ -164,11 +168,38 @@ pub struct Repos {
     pub overrides: BTreeMap<u32, PathBuf>,
 }
 
+/// セッションの名前ごとの、タブ id ごとの git の場所。
+pub type Places = BTreeMap<String, BTreeMap<u64, Place>>;
+
+/// セッションの名前ごとの、daemon が配った内容（タブごとの git の場所と、知らされた cwd）。各セッションの daemon が `/cache/places.json` に保存し、
+/// view は他のセッションのタブを今のセッションと同じ形で描くのに、daemon と view は起動したときの初期値に使う。
+/// Zellij はセッションに入るたびに plugin を起動し直すので、git に問い直すあいだも同じ形で描けるようにする。
+/// 知らされた cwd（`workspaces-cwd`）は 1 回しか送られないので、これも残さないと、起動し直した daemon が worktree のタブをメインのリポジトリへ移してしまう。
+pub type SavedRepos = BTreeMap<String, Repos>;
+
+/// 他のセッションのタブに、保存してある git の場所を付ける（ないタブは `None` にする）。
+#[spec(
+    ensures: tabs.iter().all(|(session, list)| {
+        let by_tab = saved.get(session).map(|repos| &repos.places);
+        list.iter().all(|tab| tab.place.as_ref() == by_tab.and_then(|by_tab| by_tab.get(&tab.tab_id)))
+    }),
+)]
+pub fn attach_places(tabs: &mut BTreeMap<String, Vec<SessionTab>>, saved: &SavedRepos) {
+    for (session, list) in tabs.iter_mut() {
+        let by_tab = saved.get(session).map(|repos| &repos.places);
+        for tab in list {
+            tab.place = by_tab.and_then(|by_tab| by_tab.get(&tab.tab_id)).cloned();
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Model {
     pub layout: Layout,
     pub groups: Vec<Group>,
     pub other_tabs: BTreeMap<String, Vec<TabRef>>,
+    /// 他のセッションのタブの git の場所（セッションの名前、タブ id ごと）。
+    pub other_places: Places,
     pub repos: BTreeMap<u64, Place>,
     pub badges: BadgeBoard,
     /// pipe `workspaces-cwd` で知らされた、ペインごとの cwd。プロセスの cwd より優先する。
@@ -298,7 +329,13 @@ mod tests {
         let tabs = tabs
             .iter()
             .enumerate()
-            .map(|(position, (tab_id, name))| SessionTab { position, tab_id: *tab_id, name: name.to_string(), active: position == 0 })
+            .map(|(position, (tab_id, name))| SessionTab {
+                position,
+                tab_id: *tab_id,
+                name: name.to_string(),
+                active: position == 0,
+                place: None,
+            })
             .collect();
         LiveSession { name: name.into(), current, tabs }
     }
@@ -399,6 +436,23 @@ mod tests {
         let ((groups, _), kept) = keep_live(&prev, incoming, &confirmed);
         assert_eq!(marks(&groups), [("a", false, false), ("m", true, false), ("z", false, true)]);
         assert_eq!(kept.iter().collect::<Vec<_>>(), ["a"]);
+    }
+
+    #[test]
+    fn the_saved_places_of_a_session_are_attached_to_its_tabs_and_a_tab_without_one_has_none() {
+        let place = |repo: &str| Place { repo: repo.into(), worktree: None };
+        let tab = |tab_id, stale: Option<Place>| SessionTab { position: 0, tab_id, name: format!("t{tab_id}"), active: true, place: stale };
+        let mut tabs = BTreeMap::from([
+            ("a".to_string(), vec![tab(1, None), tab(2, Some(place("/old")))]),
+            ("unsaved".to_string(), vec![tab(1, Some(place("/old")))]),
+        ]);
+        let repos = |places: BTreeMap<u64, Place>| Repos { places, overrides: BTreeMap::new() };
+        let places: SavedRepos =
+            BTreeMap::from([("a".to_string(), repos(BTreeMap::from([(1, place("/r/a"))]))), ("gone".to_string(), Repos::default())]);
+        attach_places(&mut tabs, &places);
+        assert_eq!(tabs["a"][0].place, Some(place("/r/a")));
+        assert_eq!(tabs["a"][1].place, None, "a tab the daemon did not save has no place, not an old one");
+        assert_eq!(tabs["unsaved"][0].place, None);
     }
 
     #[test]
