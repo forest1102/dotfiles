@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use crate::core::domain::porcelain;
 use crate::core::domain::worktree::{self, Listed};
 use crate::core::error::{Error, Kind, Result};
 use crate::core::ports::git::{Git, Repo};
@@ -93,8 +94,8 @@ impl Git for RealGit {
         if !worktree.is_dir() {
             return Ok(Vec::new());
         }
-        let text = run(worktree, &["status", "--porcelain"])?;
-        Ok(text.lines().filter(|line| line.len() > 3).map(|line| line[3..].trim_matches('"').to_string()).collect())
+        // `-z` ではパスに引用符もエスケープも付かず、リネームは新しいパスと古いパスの 2 レコードになる
+        Ok(porcelain::parse_porcelain_z(&run(worktree, &["status", "--porcelain", "-z"])?))
     }
 
     fn ignored_count(&self, worktree: &Path) -> usize {
