@@ -7,6 +7,7 @@ use serde::Serialize;
 use super::{config, Ctx, Output};
 use crate::core::domain::account;
 use crate::core::domain::config::Source;
+use crate::core::domain::naming::leaf_name;
 use crate::core::error::Result;
 
 #[derive(Serialize)]
@@ -17,7 +18,7 @@ pub struct ProjectEntry {
 }
 
 fn base_name(path: &Path) -> String {
-    path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()
+    leaf_name(path).unwrap_or_default()
 }
 
 pub fn entries(ctx: &Ctx) -> Result<Vec<ProjectEntry>> {

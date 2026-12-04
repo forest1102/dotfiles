@@ -2,6 +2,8 @@ use std::path::{Path, PathBuf};
 
 use anodized::spec;
 
+use super::naming::program_name;
+
 /// Unix ソケットのパスの上限（終端の NUL を含めて macOS は 104 バイト）。
 const MAX_SOCKET_PATH: usize = 103;
 
@@ -45,15 +47,15 @@ pub fn nvim_socket(dir: &Path, worktree: &Path) -> Result<PathBuf, String> {
 #[spec(
     ensures: |out| !out || (
         // 見つけたなら、その Neovim の引数にソケットがある
-        pane_command.split_whitespace().next().is_some_and(|program| program.rsplit('/').next() == Some("nvim")) && pane_command.contains(socket)
+        program_name(pane_command) == "nvim" && pane_command.contains(socket)
     ),
 )]
 pub fn listens_on(pane_command: &str, socket: &str) -> bool {
     let command = pane_command.trim_start();
-    let Some((program, args)) = command.split_once(char::is_whitespace) else {
+    let Some((_, args)) = command.split_once(char::is_whitespace) else {
         return false;
     };
-    if socket.is_empty() || program.rsplit('/').next() != Some("nvim") {
+    if socket.is_empty() || program_name(command) != "nvim" {
         return false;
     }
     let args = format!(" {args}");
