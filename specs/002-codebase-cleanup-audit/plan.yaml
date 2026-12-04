@@ -1,0 +1,312 @@
+# Implementation Plan (YAML)
+# This is the source of truth. Markdown is auto-generated from this file.
+
+name: "codebase-cleanup-audit"
+summary: >
+  監査で見つけた不要コード・重複・バグを、ファイルの担当が重ならない 3 系統（WS-A: agentctl 系、WS-B: Zellij プラグイン系、
+  WS-C: Nix・Neovim・README 系）の別々のブランチと PR で直し、WS-A → WS-B → WS-C の順にマージする。
+  各系統の中では「バグの修正（回帰テストと同じコミット）→ 振る舞いを変えない削除 → 構造の変更」の順に進める。
+  要件の 4 か所は research の読み替えを前提にする。FR-7 のメインのルートは git-dir と common-dir の比較で求め、
+  --separate-git-dir の linked worktree ではエラーにする。C10 は監査の誤りとして設定を変えない。
+  C1 は git-dir と common-dir の比較も足す。A3 の項目は `ignored` にし、popup の表示は X5 として WS-B で直す。
+  新しい共通部品は 4 つに限る。nvw の lib のメインのルートの判定、`agentctl_types::worktree::place`、
+  kit の `Host<D: PluginDef>` と `PopupRole<Q: PopupQuery>`、Nix の `lib/rust-workspace-crate.nix` と `dotfiles.checks` である。
+  確かめていない前提（finalPackage を -u NORC で使えるか、サンドボックスでのプラグインのテストのビルド、anodized_panic での違反）は、
+  それを使うタスクの直前に確かめるタスクを置き、だめなときの代わりの手を決めておく。
+
+relatedFeatures: []
+
+technologies:
+  - "Rust (edition 2021, Cargo workspace, resolver 2)"
+  - "clap 4.5（derive、ValueEnum。agentctl-types の任意の feature）"
+  - "anodized 0.8（#[spec]、--cfg anodized_panic）"
+  - "proptest / proptest-state-machine"
+  - "zellij-tile 0.46（ZellijPlugin、register_plugin!、wasm32-wasip1）"
+  - "git 2.56（status --porcelain -z、rev-parse --git-dir / --git-common-dir / --show-toplevel）"
+  - "Nix flakes / nix-darwin / home-manager（programs.neovim.finalPackage、attrsOf の option）"
+  - "nixpkgs rustPlatform.buildRustPackage / pkgsCross.wasi32 / runCommand"
+  - "Neovim headless（--headless、-u NORC、remote#host#RegisterPlugin）"
+  - "Lua（snacks.nvim、which-key）"
+
+relatedLinks:
+  - title: "git-status の porcelain 形式（-z でのリネームの順序と引用符を付けない扱い）"
+    url: "https://git-scm.com/docs/git-status#_porcelain_format_version_1"
+  - title: "git-rev-parse（--git-dir、--git-common-dir、--show-toplevel、--path-format）"
+    url: "https://git-scm.com/docs/git-rev-parse"
+  - title: "git-worktree（list --porcelain と、メインの working tree を remove しない扱い）"
+    url: "https://git-scm.com/docs/git-worktree"
+  - title: "ECMA-48 Control Functions for Coded Character Sets（CSI の終端バイト）"
+    url: "https://ecma-international.org/publications-and-standards/standards/ecma-48/"
+  - title: "clap の ValueEnum の derive"
+    url: "https://docs.rs/clap/latest/clap/trait.ValueEnum.html"
+  - title: "Cargo の features と resolver 2 の feature の統合"
+    url: "https://doc.rust-lang.org/cargo/reference/features.html#feature-resolver-version-2"
+  - title: "zellij-tile の register_plugin! と ZellijPlugin"
+    url: "https://docs.rs/zellij-tile/0.46.0/zellij_tile/"
+  - title: "home-manager の programs.neovim（finalPackage）"
+    url: "https://nix-community.github.io/home-manager/options.xhtml#opt-programs.neovim.finalPackage"
+
+phases:
+  - id: "phase-1"
+    name: "WS-A: agentctl のバグの修正"
+    description: "L の項目を確かめたあと、A1-A7 と A14 のバグを、修正前に失敗する回帰テストと同じコミットで直す。A7 はメインのルートの判定を nvw の lib に 1 つだけ置き、agentctl と nvw の両方から呼ぶ形で直す。整理より先に行うのは、整理のコミットで既存のテストの期待値を変えないこと（NFR-1）を、直したあとの振る舞いに対して確かめるため。ブランチは main から切る（WS-A のブランチ）。"
+    parallel: false
+  - id: "phase-2"
+    name: "WS-A: 削除と構造の整理、PR"
+    description: "A8-A19 の整理と、系統をまたぐ項目の WS-A 側（X1 の型の用意、X2 の Call::Launch の削除、X4 の nvw の lib の整理）を行う。削除を先、構造の変更を後にする。最後に workspace 全体のテストと clippy を通し、WS-A の PR を出してマージする。WS-B の X1・X5 の取り込みと、WS-C の C7 はこのマージを待つ。"
+    parallel: false
+  - id: "phase-3"
+    name: "WS-B: プラグインのバグの修正と削除"
+    description: "WS-A と並行して、main から WS-B のブランチを切って進める。L の項目と、anodized_panic を付けたときの契約の違反を先に確かめ、B1、B11-B13 のバグを回帰テスト付きで直してから、B5-B8 の使われない定義を消す。anodized の違反を WS-B で確かめるのは、違反が出たときに直すファイル（kit と 2 つのプラグイン）が WS-B の担当だから。"
+    parallel: false
+  - id: "phase-4"
+    name: "WS-B: kit への抽出"
+    description: "B9 のテストの部品、B3 の PopupRole、B14 の Push の統一、B2 の汎用の Host を、この順に行う。Push を先に 1 つにしておくと、Host に移す Outgoing の実行が小さくなる。PopupRole を先に置くと、同じ内容の popup のテストを kit に 1 つだけ置ける。どのコミットでも既存のテストの期待値を変えない。B4、B15-B17 は別 feature に回す。"
+    parallel: false
+  - id: "phase-5"
+    name: "WS-B: WS-A の取り込み（X1、X5）と PR"
+    description: "WS-A のマージ後に main を取り込み、zellij-workspaces の worktree のパスを agentctl_types::worktree::place に乗り換え（X1）、agents の popup で StatusCheck.ignored の行を出す（X5）。X1 では zellij-workspaces の Cargo.toml とルートの Cargo.lock を WS-B の PR で変える（Agent Assignment の「WS-A のマージ後に行う」に当たる例外）。最後に検証して WS-B の PR を出す。"
+    parallel: false
+  - id: "phase-6"
+    name: "WS-C: 先に進められる部分（checks の土台、Lua のテスト、C1、Nix と Lua の整理、README）"
+    description: "WS-A、WS-B と並行して、main から WS-C のブランチを切って進める。まず finalPackage を -u NORC で使えるかを確かめ、checks を home-manager の `dotfiles.checks` に集めてから Lua のテストの check（C13）を足す。その上で C1 を回帰テスト付きで直す。続けて Nix と Lua の不要な定義の削除、Lua の重複の整理、workspaceCrate の lib への移動、nvw と nvim-git-changes のテストの checks への移動（C8）、rplugin の .vim の生成の共通化（C9）、README の修正を行う。C8 で doCheck を外すのは、2 つの crate のテストが checks で走るようになった同じコミットか後にする。"
+    parallel: false
+  - id: "phase-7"
+    name: "WS-C: WS-A と WS-B の取り込み（C7、X3）と PR"
+    description: "WS-A のマージ後に nvw を workspace のビルドに寄せて専用の lock を消し（C7、X4 の Nix 側）、WS-B のマージ後に checks の Rust のテストを `cargo test --workspace` に広げる（X3、B10）。広げる前に、サンドボックスの中でプラグインのテストをネイティブ向けにビルドできるかを確かめる。最後に nix flake check と darwin-rebuild build で確かめ、WS-C の PR を出す。"
+    parallel: false
+  - id: "phase-8"
+    name: "全体の受け入れ確認"
+    description: "3 つの PR がマージされた main で、成功条件をまとめて確かめ、spec のブランチの tasks.yaml の記録（ID の行き先、L の項目の結果、残した項目の理由）を仕上げる。"
+    parallel: false
+
+filesToCreate:
+  - "packages/agentctl-types/src/worktree.rs"
+  - "packages/agentctl/src/core/domain/porcelain.rs"
+  - "packages/zellij-plugin-kit/src/infrastructure/host.rs"
+  - "packages/zellij-plugin-kit/src/core/popup_role.rs"
+  - "packages/zellij-plugin-kit/tests/core/popup_role.rs"
+  - "lib/rust-workspace-crate.nix"
+  - "modules/home/checks.nix"
+
+filesToModify:
+  - "Cargo.lock"
+  - "packages/agentctl-types/Cargo.toml"
+  - "packages/agentctl-types/src/lib.rs"
+  - "packages/agentctl-types/src/call.rs"
+  - "packages/agentctl-types/src/contract.rs"
+  - "packages/agentctl/Cargo.toml"
+  - "packages/agentctl/src/core/domain.rs"
+  - "packages/agentctl/src/core/domain/groups.rs"
+  - "packages/agentctl/src/core/domain/pane_cwd.rs"
+  - "packages/agentctl/src/core/domain/worktree.rs"
+  - "packages/agentctl/src/core/domain/naming.rs"
+  - "packages/agentctl/src/core/domain/detect.rs"
+  - "packages/agentctl/src/core/domain/layout.rs"
+  - "packages/agentctl/src/core/domain/nvim.rs"
+  - "packages/agentctl/src/core/commands/group.rs"
+  - "packages/agentctl/src/core/commands/project.rs"
+  - "packages/agentctl/src/core/commands/projects.rs"
+  - "packages/agentctl/src/core/commands/remove.rs"
+  - "packages/agentctl/src/core/commands/status_check.rs"
+  - "packages/agentctl/src/core/commands/run_claude.rs"
+  - "packages/agentctl/src/core/commands/launch.rs"
+  - "packages/agentctl/src/core/commands/workspace.rs"
+  - "packages/agentctl/src/core/commands/open.rs"
+  - "packages/agentctl/src/core/ports/zellij.rs"
+  - "packages/agentctl/src/infrastructure.rs"
+  - "packages/agentctl/src/infrastructure/git.rs"
+  - "packages/agentctl/src/infrastructure/zellij.rs"
+  - "packages/agentctl/src/infrastructure/editor.rs"
+  - "packages/agentctl/src/presentation/cli.rs"
+  - "packages/agentctl/tests/common/fakes/git.rs"
+  - "packages/agentctl/tests/common/fakes/zellij.rs"
+  - "packages/agentctl/tests/common/real.rs"
+  - "packages/agentctl/tests/core/commands/group.rs"
+  - "packages/agentctl/tests/core/commands/project.rs"
+  - "packages/agentctl/tests/core/commands/remove.rs"
+  - "packages/agentctl/tests/core/commands/status_check.rs"
+  - "packages/agentctl/tests/core/commands/pane_cwd.rs"
+  - "packages/agentctl/tests/infrastructure/git.rs"
+  - "packages/agentctl/tests/infrastructure/zellij.rs"
+  - "packages/agentctl/tests/infrastructure/editor.rs"
+  - "packages/nvw/src/lib.rs"
+  - "packages/nvw/tests/lib.rs"
+  - "packages/nvw/tests/ensure_worktree.rs"
+  - "packages/nvw/Cargo.toml"
+  - "packages/zellij-plugin-kit/src/core.rs"
+  - "packages/zellij-plugin-kit/src/core/event.rs"
+  - "packages/zellij-plugin-kit/src/core/layout.rs"
+  - "packages/zellij-plugin-kit/src/infrastructure.rs"
+  - "packages/zellij-plugin-kit/src/presentation/palette.rs"
+  - "packages/zellij-plugin-kit/src/presentation/popup.rs"
+  - "packages/zellij-plugin-kit/src/presentation/text.rs"
+  - "packages/zellij-plugin-kit/src/testing.rs"
+  - "packages/zellij-plugin-kit/tests/core/main.rs"
+  - "packages/zellij-workspaces/Cargo.toml"
+  - "packages/zellij-workspaces/src/main.rs"
+  - "packages/zellij-workspaces/src/core.rs"
+  - "packages/zellij-workspaces/src/core/worktree.rs"
+  - "packages/zellij-workspaces/src/core/roles.rs"
+  - "packages/zellij-workspaces/src/core/roles/popup.rs"
+  - "packages/zellij-workspaces/src/infrastructure.rs"
+  - "packages/zellij-workspaces/src/presentation/roles.rs"
+  - "packages/zellij-workspaces/src/presentation/roles/popup.rs"
+  - "packages/zellij-workspaces/tests/core/common.rs"
+  - "packages/zellij-workspaces/tests/core/roles.rs"
+  - "packages/zellij-workspaces/tests/core/roles/popup.rs"
+  - "packages/agentctl-agents/src/main.rs"
+  - "packages/agentctl-agents/src/core/menu.rs"
+  - "packages/agentctl-agents/src/core/roles.rs"
+  - "packages/agentctl-agents/src/core/roles/view.rs"
+  - "packages/agentctl-agents/src/core/roles/popup.rs"
+  - "packages/agentctl-agents/src/infrastructure.rs"
+  - "packages/agentctl-agents/src/presentation/roles.rs"
+  - "packages/agentctl-agents/src/presentation/roles/popup.rs"
+  - "packages/agentctl-agents/tests/core/common.rs"
+  - "packages/agentctl-agents/tests/core/roles.rs"
+  - "packages/agentctl-agents/tests/core/roles/popup.rs"
+  - "packages/agentctl-agents/tests/core/roles/view.rs"
+  - "flake.nix"
+  - "modules/darwin/default.nix"
+  - "modules/home/default.nix"
+  - "modules/home/agent-launcher.nix"
+  - "modules/home/neovim.nix"
+  - "modules/home/ai-agents.nix"
+  - "modules/home/neovim/lua/dotfiles/git.lua"
+  - "modules/home/neovim/lua/dotfiles/worktree.lua"
+  - "modules/home/neovim/lua/dotfiles/snacks.lua"
+  - "modules/home/neovim/lua/dotfiles/links.lua"
+  - "modules/home/neovim/lua/dotfiles/which-key.lua"
+  - "modules/home/neovim/tests/worktree.lua"
+  - "README.md"
+
+openQuestions: []
+
+content: |
+  ## Status
+
+  - **Phase:** Planning
+  - **Updated:** 2026-12-04
+
+  ## Architecture Overview
+
+  ### 変更の置き場所
+
+  今のレイヤーと crate の境界を変えずに、重複を次の 4 つの受け皿に寄せる。
+
+  | 受け皿 | 置くもの | 使う側 | 根拠 |
+  | ------ | -------- | ------ | ---- |
+  | nvw の lib（`packages/nvw/src/lib.rs`） | メインのルートの判定 `main_root(toplevel, git_dir, common_dir)`、`run_init_script`、`add_worktree` の枝の確認 | agentctl の `infrastructure/git.rs`、nvw の `ensure_worktree` | agentctl は既に nvw の lib に依存している。依存も lock も増えない（FR-8） |
+  | agentctl-types | `worktree::place(template, repo, branch, home)`、`Split` の任意の clap ValueEnum | agentctl の `domain::worktree::path`、zellij-workspaces の `core::worktree::place`、agentctl の CLI | wasm でもビルドでき、CLI とプラグインの両方が既に（または X1 で）依存する。anodized は足さず、`#[spec]` は使う側の 2 つの関数に残す（NFR-4、NFR-6） |
+  | zellij-plugin-kit | `Host<D: PluginDef>`（`infrastructure/host.rs`）、`PopupRole<Q: PopupQuery>`（`core/popup_role.rs`）とその `Draw`、`testing` の部品 | 2 つのプラグインの `main.rs`、`core/roles.rs`、`tests/` | 既に `PopupState`、`Pushed`、`testing` feature がある。kit が自分の型に `ZellijPlugin` を実装するので orphan rule に当たらない |
+  | Nix の lib と option | `lib/rust-workspace-crate.nix`（`workspaceCrate`）、`modules/home/checks.nix`（`dotfiles.checks`）、neovim.nix の `mkRemotePlugin` | agent-launcher.nix、neovim.nix、flake.nix | `lib/rust-workspace-source.nix` と同じ「lib の Nix 関数を module が import する」形。checks は attrsOf の option なので module ごとに足せる |
+
+  ### レイヤーの向き
+
+  - agentctl に新しく置く純粋な関数（A1 の `parse_sessions`、A2 の `parse_porcelain_z`、A3 の切り捨て）は `core/domain` に置き、`#[spec]` を付ける。
+  - git や zellij の呼び出しは `infrastructure` に残す。presentation → core ← infrastructure の向きは変えない。
+  - 新しいファイルは `foo.rs` と `foo/` の形にする。kit の `infrastructure.rs` に `infrastructure/host.rs` を足す。`mod.rs` は作らない。
+
+  ### 系統とブランチ
+
+  | 系統 | ブランチ（main から切る） | 担当するファイル | 先に要るマージ |
+  | ---- | ------------------------- | ---------------- | -------------- |
+  | WS-A | `feat/002-ws-a-agentctl` | packages/agentctl/**、packages/agentctl-types/**、packages/nvw/src/**、ルートの Cargo.toml と Cargo.lock | なし |
+  | WS-B | `feat/002-ws-b-zellij-plugins` | packages/zellij-plugin-kit/**、packages/zellij-workspaces/**、packages/agentctl-agents/**（X1 のときだけ、ルートの Cargo.lock の 1 行） | X1、X5 は WS-A |
+  | WS-C | `feat/002-ws-c-nix-neovim` | flake.nix、lib/**、modules/**、README.md、packages/nvw/Cargo.toml と Cargo.lock | C7 は WS-A、X3 は WS-B |
+
+  - 3 つの系統は並行して進め、マージは WS-A → WS-B → WS-C の順にする。
+  - マージ待ちの項目（X1、X5、C7、X3）は、各系統の最後のフェーズにまとめる。前の系統のマージ後に main を取り込んでから行う。
+  - spec のドキュメント（`specs/`）はどの実装の PR にも入れない（NFR-10）。
+
+  ### 記録の書き場所（成功条件と NFR-10 の両立）
+
+  - 成功条件は、ID の行き先と L の項目の結果を tasks.yaml に記録することを求める。NFR-10 は、実装の PR に `specs/` を入れないことを求める。
+  - そのため、記録はこの spec のブランチ（`feat/codebase-cleanup-audit`）へのコミットで書き、実装のブランチでは書かない。
+  - 各系統の「L の項目の確認」のタスクは、結果を spec のブランチの tasks.yaml の該当タスクに書き足す。コミットの本文にも同じ結果を書く。
+
+  ## Key Design Decisions
+
+  research の決定をそのまま使う。ここでは plan の段階で足した判断と、要件からの読み替えだけを書く。
+
+  ### 1. 要件の読み替え（research の結論を前提にする）
+
+  - **FR-7（A7）**: メインのルートは `rev-parse --path-format=absolute --show-toplevel --git-dir --git-common-dir` から決める。git-dir と common-dir が同じなら show-toplevel、違って common-dir の名前が `.git` ならその親、それ以外は `git -C <common-dir> rev-parse --show-toplevel`、それも失敗したらエラーにする。--separate-git-dir の linked worktree の中ではエラーを返すことを成功条件にする。
+  - **FR-28（C10）**: 設定は変えない。C10 は「確かめ直して誤りだった」として記録する。C10 を直すタスクは作らない。
+  - **FR-23（C1）**: `/.worktree/` の検査を外し、git-dir と common-dir の比較でメインかどうかを判定する。`main_root == root` の検査も残す。
+  - **FR-3（A3）**: 項目は `ignored: usize`（`#[serde(default)]`）にする。「N ignored files」の行は agents の popup が `ignored` から作る（X5、WS-B）。
+
+  ### 2. バグの修正を 1 か所で直す順序（A7 と A8）
+
+  - A7 のバグは agentctl と nvw の 2 か所にある。2 か所を別々に直してから寄せると、同じ修正を 2 回書いて 1 回消すことになる。
+  - そのため、A7 の修正のコミットで nvw の lib に `main_root` を置き、agentctl と nvw の両方をそれに乗り換える。これはバグの修正のコミットとして扱い、回帰テストを同じコミットに入れる。
+  - `run_init_script` と `add_worktree` の枝の確認の重複（A8）は、そのあとの構造の変更のコミットで寄せる。
+  - nvw の Cargo.toml と Cargo.lock には触らない。nvw の専用の lock は、WS-C が C7 で消すまで残る。
+
+  ### 3. 時間切れ（A6）と重複（A9）を分ける
+
+  - A6 の修正では、`RealZellij` と `RealEditor` に上限の値（既定は今の 5 秒）を持たせ、止まりうる 5 つの呼び出しを既存の `run_with_timeout` に通す。テストでは上限を 100ms にする（NFR-9）。
+  - A9 の整理（素通しのラッパーを 1 段にする、`--cwd=` を組む処理を 1 つにする）は、A6 のあとの構造の変更のコミットで行う。`--session=`、`--cwd=`、`--` の付け方と OsString の扱いは変えない。
+
+  ### 4. 削除の前に参照が無いことを確かめる
+
+  - 削除のタスク（A12、A13、B5-B8、C2、C3、C6、C12、C17 の `inputs@`）は、消す前に `rg` で参照が無いことを確かめ、その結果をコミットの本文に書く。
+  - A13 では、WS-B の担当のファイルに `Call::Launch` の参照が無いことも確かめる。参照があれば、WS-A では消さずに止めて相談する。
+
+  ### 5. kit への抽出の順序（B9 → B3 → B14 → B2）
+
+  - B9 のテストの部品を先に kit に移すと、そのあとの抽出で両プラグインのテストを同じ部品で確かめられる。
+  - B3 の `PopupRole<Q>` を B2 より先に置く。B2 の `PluginDef::build` が popup のモードで返す役割を、両プラグインで同じ `PopupRole<Q>` にそろえてから Host を寄せる方が、Host に残る違いが少ない。同じ内容の popup のテストは B3 のあとに kit へ 1 つだけ移す。
+  - B14 で workspaces の `Push*` の 3 variant を agents と同じ `Outgoing::Push { to, name, json }` にしておくと、B2 で `PluginDef::run(out) -> Vec<Event>` に移す処理が 2 つのプラグインで同じ形になる。
+  - B2 では `register_plugin!(Host<Workspaces>)` が通ることを、最初に wasm32-wasip1 のビルドで確かめる。
+
+  ### 6. checks を 1 つの option に集めてから広げる
+
+  - 最初に `dotfiles.checks`（attrsOf package）を `modules/home/checks.nix` に置き、今の `agentctlTests` をそこに移す。flake.nix はこの option だけを読む。この時点では checks の中身は変えない。
+  - 次に Lua の check（C13）を neovim.nix から足す。
+  - C8 で nvw と nvim-git-changes の `doCheck` を外す前に、Rust の check の `cargo test` に `-p nvw -p nvim-git-changes` を足す。これは WS-B のマージを待たずにできるので、テストが走らない期間を作らない。
+  - WS-B のマージ後に、`-p` の並びを `--workspace` に置き換える（X3）。そのとき kit と 2 つのプラグインの `#[spec]` の検査も有効になる。
+
+  ### 7. Lua のテストの check の作り方
+
+  - `config.programs.neovim.finalPackage` の nvim を `--headless -u NORC` で起動し、`modules/home/neovim` をリポジトリと同じ形に置いた作業ディレクトリで `tests/*.lua` を 1 本ずつ走らせる。
+  - `nativeBuildInputs` に git を入れ、一時的な `HOME` と `GIT_CONFIG_GLOBAL=/dev/null` を使う。
+  - finalPackage で packpath にプラグインが載らないときは、neovim.nix で home-manager と同じ plugins の一覧を共有する `pkgs.neovim.override` の派生物を作って使う。どちらにするかは phase-6 の最初の確認タスクで決める。
+  - C9 で共通にした rplugin の登録が壊れていないことは、同じ check で `exists('*NvwEnsure')`、`exists('*NvimGitChangesList')`、`exists('*NvimGitChangesHead')` を確かめる。
+
+  ### 8. 持ち主の判断が要る項目は変えない（FR-32）
+
+  - `agentctl launch` の CLI、herdr の設定、`:Nvw` と `:WorktreeCreate`、`<leader>c` と `<leader>Cf`、ホスト名の別名の仕組み、worktree の既定の場所は変えない。
+  - 残す理由は tasks.yaml の「残す項目」の表に書く。
+
+  ## Implementation Strategy
+
+  - **WS-A を最初に終える。** WS-B の X1・X5 と WS-C の C7 が WS-A のマージを待つので、WS-A は他の系統より先に PR を出せるように、バグの修正を先に片づけ、構造の変更は小さく保つ。
+  - **WS-B と WS-C はマージ待ちの部分を最後に回す。** マージを待たない作業（WS-B の phase-3、phase-4、WS-C の phase-6）を先に進め、WS-A と WS-B のマージ後に取り込みのフェーズに入る。
+  - **各系統の中の順序。**
+    1. L の項目と、まだ確かめていない前提を確かめる。
+    2. バグを、修正前に失敗するテストと同じコミットで直す。コミットの本文に、修正前に失敗したことを書く（FR-31）。
+    3. 振る舞いを変えない削除をする。消す前に `rg` で参照が無いことを確かめる。
+    4. 構造の変更をする。既存のテストの期待値を変えずに通すことで確かめる（NFR-1）。対象を押さえるテストが足りなければ、先に今の振る舞いを固定するテストを足す。
+    5. `cargo test --workspace`、`cargo clippy --workspace`、`find packages -name mod.rs` を通し、PR を出す。
+  - **どのコミットでも `cargo test --workspace` が通る状態を保つ（NFR-2）。** 1 つのコミットには「バグの修正」「削除」「構造の変更」のどれか 1 つだけを入れる。
+  - **Nix の確認は時間がかかるので、WS-C は Nix を変えるタスクごとに `nix flake check --impure` を走らせ、darwin-rebuild build は PR の前にまとめて走らせる。** Rust の変更を含む WS-A と WS-B の PR の前にも、wasm のビルドを確かめるために darwin-rebuild build を走らせる（NFR-5）。
+
+  ## Risk Mitigation
+
+  | Risk | Mitigation |
+  | ---- | ---------- |
+  | WS-A のマージが遅れ、WS-B と WS-C の取り込みのフェーズが止まる | マージ待ちの項目（X1、X5、C7、X3）を各系統の最後のフェーズに集め、それ以外を先に終える。WS-A は phase-1 と phase-2 だけで閉じ、他の系統のファイルに触らない |
+  | `--cfg anodized_panic` を付けると、kit と 2 つのプラグインの既存のテストが契約の違反で落ちる | WS-B の最初に手元で `RUSTFLAGS="--cfg anodized_panic" cargo test --workspace` を走らせる。違反は契約の誤りかコードのバグかを確かめ、バグなら回帰テスト付きで WS-B の中で直す。X3 はこの結果を前提にする |
+  | Nix のサンドボックスの中で、zellij-tile を含むプラグインのテストをネイティブ向けにビルドできない | X3 の前に、作業用のコミットで checks を `--workspace` に広げて `nix flake check --impure` を試す。足りない nativeBuildInputs があれば足す。直せないときは、プラグインを `--exclude` した形で X3 を入れ、残りを記録して別 feature に回す |
+  | `programs.neovim.finalPackage` を `-u NORC` で起動しても、プラグインが packpath に載らない | phase-6 の最初に確かめる。載らなければ、home-manager と同じ plugins の一覧を共有する `pkgs.neovim.override` の派生物で check を走らせる |
+  | WS-A の X5 の型の変更だけがマージされ、WS-B のマージまで popup から ignored の行が消える | 本番に入るのは darwin-rebuild のときだけなので、3 つの PR をすべてマージしてから反映する。WS-B の PR の本文にこのことを書く |
+  | A7 の修正で、--separate-git-dir の linked worktree の中では agentctl と nvw がエラーを返すようになる | 誤ったパスに worktree を作るより安全な振る舞いとして、research の Open Questions の 2 で決めた。エラー文にメインのルートを求められない理由を含め、コミットの本文と PR に書く |
+  | A7 の修正で、ふつうのリポジトリでの git の呼び出しが増え、`agentctl list` のポーリングが遅くなる | ふつうのリポジトリとメインの worktree の中では git を 1 回しか呼ばないことを、偽の git（`tests/common/fakes/git.rs`）の呼び出しの記録で確かめる |
+  | 削除や構造の変更で、外から見える振る舞いが変わる（NFR-1） | 既存のテストの期待値を変えずに通す。CLI のヘルプと引数（A12、A17、X2）は `tests/presentation/cli.rs`、pipe の名前と中身（B14）は両プラグインのテストで確かめる。足りなければ先に今の振る舞いを固定するテストを足す |
+  | B2 の汎用の Host で、`register_plugin!` が型引数付きの型を受けない、または wasm のビルドで問題が出る | B2 の最初に `register_plugin!(Host<Workspaces>)` だけを書いて wasm32-wasip1 向けにビルドする。通らなければ、各プラグインに `type Plugin = Host<Workspaces>;` の別名を置いて渡す |
+  | WS-B の X1 で、ルートの Cargo.lock を WS-A 以外が変える | Agent Assignment の「WS-A のマージ後に行う」に当たる例外として、WS-B の PR の本文に書く。変わるのは zellij-workspaces の dependencies の 1 行だけであることを `git diff Cargo.lock` で確かめる |
+  | C8 で doCheck を外したあと、nvw と nvim-git-changes のテストがどこでも走らない期間ができる | doCheck を外すのは、checks の `cargo test` に `-p nvw -p nvim-git-changes` を足した同じコミットか後にする |
+  | 消した名前が、テストやドキュメントの中に残る | 各系統の PR の前と全体の受け入れ確認で、`rg` で `Effect::Log`、`Call::Launch`、`session_default`、`OVERLAY`、`vim-solarized8`、`eslint_d`、`toggle_changed_files_explorer`、`shared-memory.md` を探す |
+  | 記録を tasks.yaml に書く要件と、実装の PR に `specs/` を入れない要件がぶつかる | 記録は spec のブランチへのコミットで書き、実装のブランチでは書かない |

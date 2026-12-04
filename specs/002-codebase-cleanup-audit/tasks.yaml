@@ -1,0 +1,1487 @@
+# Task Breakdown (YAML)
+# This is the source of truth. Markdown is auto-generated from this file.
+
+name: "codebase-cleanup-audit"
+summary: >
+  8 フェーズに 58 タスク。WS-A（agentctl 系）が 23、WS-B（Zellij プラグイン系）が 16、WS-C（Nix・Neovim・README 系）が 18、
+  全体の受け入れ確認が 1。3 系統は別々のブランチで並行して進め、WS-A → WS-B → WS-C の順にマージする。
+  バグの修正は修正前に失敗するテストと同じコミットに入れ、削除と構造の変更は既存のテストの期待値を変えずに通す。
+
+relatedFeatures: []
+
+technologies:
+  - "Rust (Cargo workspace)"
+  - "anodized / proptest / proptest-state-machine"
+  - "zellij-tile 0.46"
+  - "Nix flakes / nix-darwin / home-manager"
+  - "Neovim headless / Lua"
+
+relatedLinks:
+  - title: "git-status の porcelain 形式（-z）"
+    url: "https://git-scm.com/docs/git-status#_porcelain_format_version_1"
+  - title: "git-rev-parse（--git-dir、--git-common-dir、--show-toplevel）"
+    url: "https://git-scm.com/docs/git-rev-parse"
+  - title: "ECMA-48（CSI の終端バイト）"
+    url: "https://ecma-international.org/publications-and-standards/standards/ecma-48/"
+  - title: "zellij-tile の register_plugin! と ZellijPlugin"
+    url: "https://docs.rs/zellij-tile/0.46.0/zellij_tile/"
+  - title: "home-manager の programs.neovim（finalPackage）"
+    url: "https://nix-community.github.io/home-manager/options.xhtml#opt-programs.neovim.finalPackage"
+
+tasks:
+  # ---------------------------------------------------------------------------
+  # phase-1: WS-A のバグの修正（ブランチ feat/002-ws-a-agentctl を main から切る）
+  # ---------------------------------------------------------------------------
+  - id: "task-1"
+    phaseId: "phase-1"
+    title: "WS-A の確度 L の項目を確かめて記録する"
+    description: |
+      WS-A の L の項目 4 件を、コードを読んで確かめる（FR-30）。
+      - `domain/nvim.rs` のソケットのパスの組み立てが、空白を含むパスを扱えない。
+      - `main.rs` の `wants_json` が、`--` より後ろの `--json` にも一致する。
+      - HOME が無いと `pane-cwd` が終了コード 1 になり、ヘルプの「Always exits 0」と食い違う。
+      - `Error::process` が `Kind::Io` を作り、名前と中身が一致しない。
+      各項目を「直す（task-10 で直す小さなバグ）」「誤りだった」「別 feature に回す」のどれかに決め、
+      結果を spec のブランチ（feat/codebase-cleanup-audit）の tasks.yaml の「確度 L の項目」の表に書く。実装のブランチには書かない（NFR-10）。
+    state: "Todo"
+    complexity: "Low"
+    dependencies: []
+    acceptanceCriteria:
+      - "4 件のそれぞれに、確かめた結果と根拠（関数名と、再現した入力または読んだコードの箇所）が記録されている"
+      - "直すと決めた項目は、修正の量が小さいことを理由とともに書いている。大きいものは別 feature に回している"
+      - "記録は spec のブランチへのコミットで行い、WS-A のブランチには specs/ の変更が無い"
+    tdd: null
+    estimatedEffort: "1h"
+
+  - id: "task-2"
+    phaseId: "phase-1"
+    title: "A1: zellij list-sessions の行を行末の印から読む"
+    description: |
+      `domain::groups::parse_sessions` を、行末の `(current)` か `(EXITED ...)` の括弧をはがし、残りの最後の ` [Created ` より左を名前にする形に直す（FR-1）。
+      名前に `EXITED`、`(current)`、` [`、空白が入っていても、名前と状態を正しく返す。validate_name は変えない。
+    state: "Todo"
+    complexity: "Medium"
+    dependencies: []
+    acceptanceCriteria:
+      - "名前に `EXITED` を含む動いているセッションを、exited と判定しない"
+      - "名前に `(current)` や ` [` を含むセッションの名前を、行の先頭から ` [Created ` の直前まで正しく返す"
+      - "validate_name を通る任意の名前と 3 つの状態（current、exited、どちらでもない）から組んだ行を、読み戻すと同じ名前と状態になることを proptest で確かめている"
+      - "`parse_sessions` に `#[spec]` が付き、`--cfg anodized_panic` のテストで検査されている"
+      - "`group remove` は、名前に `EXITED` を含む動いているセッションの確認を飛ばさない（NFR-8）"
+    tdd:
+      red:
+        - "`groups.rs` のテストに、`foo-EXITED [Created 3h ago]` を exited でないと読むテストと、`a [b [Created 1h ago] (current)` の名前を `a [b` と読むテストを足し、今のコードで失敗することを確かめる"
+        - "validate_name を通る名前の Strategy と 3 つの状態から行を組み、読み戻す proptest を足し、失敗することを確かめる"
+      green:
+        - "行末から `(current)` と `(EXITED ...)` をはがし、残りを `rsplit_once(\" [Created \")` で分ける純粋な関数に書き換える"
+      refactor:
+        - "`#[spec]` の ensures に「名前は行の先頭からの部分文字列」を書く"
+        - "コミットの本文に、修正前に失敗したテストの名前を書く"
+    estimatedEffort: "3h"
+
+  - id: "task-3"
+    phaseId: "phase-1"
+    title: "A2: worktree の変更ファイルを git status --porcelain -z で読む"
+    description: |
+      `RealGit::changed_files` を `git status --porcelain -z`（v1）に変え、解析を domain の純粋な関数 `parse_porcelain_z(text) -> Vec<String>` に置く（FR-2）。
+      リネームとコピーは新しいパスだけを返し、後ろの古いパスの項目は数えない。untracked のディレクトリは今と同じく 1 件（`dd/`）にまとめる。
+    state: "Todo"
+    complexity: "Medium"
+    dependencies: []
+    acceptanceCriteria:
+      - "リネームしたファイルを、新しいパス 1 件として返す（` -> ` を含まない）"
+      - "空白を含むパスと日本語のパスを、引用符やエスケープなしにそのまま返す"
+      - "本物の git を使う `tests/infrastructure/git.rs` で、リネーム、空白、日本語の 3 つの場合を確かめている"
+      - "`parse_porcelain_z` に `#[spec]` が付き、proptest で「件数はレコードの数と同じ」「どのパスも NUL を含まない」を確かめている"
+      - "新しいファイルは `core/domain/porcelain.rs` で、`core/domain.rs` から宣言している（mod.rs を作らない）"
+    tdd:
+      red:
+        - "`tests/infrastructure/git.rs` に、`a b.txt` を `c d.txt` にリネームしたリポジトリと、日本語のファイル名の untracked のファイルを作り、`changed_files` の結果を確かめるテストを足し、今のコードで失敗することを確かめる"
+        - "`parse_porcelain_z` の単体テストと proptest を書く（関数が無いのでコンパイルで失敗する）"
+      green:
+        - "`parse_porcelain_z` を書き、`changed_files` を `-z` で呼んでこの関数に渡す"
+      refactor:
+        - "今の `line[3..]` の解析を消す"
+        - "コミットの本文に、修正前に失敗したテストを書く"
+    estimatedEffort: "3h"
+
+  - id: "task-4"
+    phaseId: "phase-1"
+    title: "A3: status_check の files にパスだけを入れ、ignored の件数を別の項目にする"
+    description: |
+      `StatusCheck` に `#[serde(default)] pub ignored: usize` を足し、`files` には変更されたパスだけを入れる（FR-3 の読み替え、research の決定 8）。
+      「N ignored files」の行を作るのは WS-B の popup（X5、task-37）で、WS-A では作らない。
+    state: "Todo"
+    complexity: "Low"
+    dependencies: []
+    acceptanceCriteria:
+      - "`files` に「N ignored files」の文字列が入らない"
+      - ".gitignore されたファイルの数が `ignored` に入る"
+      - "`dirty=false` のとき、`files` は空になる"
+      - "`ignored` の無い古い JSON を、`ignored=0` として読める"
+      - "既存の status_check のテストの期待値を変えたのは、この修正の対象（files の最後の文字列）だけである"
+    tdd:
+      red:
+        - "`tests/core/commands/status_check.rs` に、変更が無く ignored のファイルが 2 つある worktree で `files` が空、`ignored` が 2 になるテストを足し、今のコードで失敗することを確かめる"
+        - "`ignored` の無い JSON を読むテストを足す"
+      green:
+        - "`StatusCheck` に `ignored` を足し、`files` への文字列の追加を消す"
+      refactor:
+        - "コミットの本文に、修正前に失敗したテストと、popup の表示は WS-B の X5 で直すことを書く"
+    estimatedEffort: "1.5h"
+
+  - id: "task-5"
+    phaseId: "phase-1"
+    title: "A4: group remove --force は config を読めなくても消せるようにする"
+    description: "`commands::group` の remove で、`--force` の判定より前にある `config::load()?` を、`--force` が無いときだけ呼ぶようにする（FR-4）。"
+    state: "Todo"
+    complexity: "Low"
+    dependencies: []
+    acceptanceCriteria:
+      - "config が壊れていても、`group remove --force` がグループを消せる"
+      - "`--force` が無いときは、今と同じく config を読んでから、動いているエージェントを確かめる（NFR-8）"
+    tdd:
+      red:
+        - "`tests/core/commands/group.rs` に、偽のファイルで壊れた config を置き、`--force` 付きの remove が成功するテストを足し、今のコードで失敗することを確かめる"
+        - "`--force` が無いときに壊れた config でエラーになるテストもあることを確かめる（無ければ足す）"
+      green:
+        - "`config::load()` を `--force` が無い枝に移す"
+      refactor:
+        - "コミットの本文に、修正前に失敗したテストを書く"
+    estimatedEffort: "1h"
+
+  - id: "task-6"
+    phaseId: "phase-1"
+    title: "A5: project の --config-dir を展開して絶対パスで保存する"
+    description: "`agentctl project` が `--config-dir` を保存するとき、先頭の `~` をホームに展開し、相対パスはコマンドを実行したディレクトリを基準に絶対パスにする（FR-5）。展開は保存のときに 1 回だけ行う。"
+    state: "Todo"
+    complexity: "Low"
+    dependencies: []
+    acceptanceCriteria:
+      - "`--config-dir ~/x` を `<HOME>/x` として保存する"
+      - "`--config-dir rel` を `<cwd>/rel` として保存する"
+      - "絶対パスはそのまま保存する"
+    tdd:
+      red:
+        - "`tests/core/commands/project.rs` に、`~/x` と `rel` を渡したときに保存される値を確かめるテストを足し、今のコードで失敗することを確かめる"
+      green:
+        - "保存する前に、既存の `~` の展開の関数と cwd を使って絶対パスにする"
+      refactor:
+        - "コミットの本文に、修正前に失敗したテストを書く"
+    estimatedEffort: "1h"
+
+  - id: "task-7"
+    phaseId: "phase-1"
+    title: "A6: zellij と nvim の呼び出しすべてに時間切れを付ける"
+    description: |
+      `RealZellij` と `RealEditor` に上限の値（`Duration`）を持たせ、`new(bin)` は今の 5 秒を入れる（FR-6、research の決定 3）。
+      `new_tab`、`create_session`、`switch_session`、`delete_session`、`RealEditor::eval`（`nvim --remote-expr`）を、既存の `process::run_with_timeout` に通す。
+      打ち切ったときは、呼んだコマンドの名前を含むエラーを返す。
+    state: "Todo"
+    complexity: "Medium"
+    dependencies: []
+    acceptanceCriteria:
+      - "5 つの呼び出しのそれぞれが、上限より長く止まる偽のコマンドに対して、上限で打ち切ってコマンドの名前を含むエラーを返す"
+      - "時間切れのテストは上限を 100ms にして、1 本あたり 1 秒以内に終わる（NFR-9）"
+      - "`RealPorts::from_env` が使う上限は今の 5 秒のまま"
+      - "`--session=`、`--cwd=`、`--` の付け方は変わらない"
+    tdd:
+      red:
+        - "`tests/infrastructure/zellij.rs` と `tests/infrastructure/editor.rs` に、`tests/common/world.rs` の script で 10 秒眠る偽の zellij と nvim を作り、上限 100ms で 5 つの呼び出しがエラーを返すテストを足し、今のコードで止まって失敗する（テストの時間切れになる）ことを確かめる"
+      green:
+        - "上限の値を構造体に足し、5 つの呼び出しを `run_with_timeout` に通す"
+      refactor:
+        - "既存の時間切れのテスト（5 秒かかっているもの）も上限を短く渡す形にし、期待値は変えない"
+        - "コミットの本文に、修正前に失敗したテストを書く"
+    estimatedEffort: "3h"
+
+  - id: "task-8"
+    phaseId: "phase-1"
+    title: "A7: メインの worktree のルートを git-dir と common-dir の比較で求め、nvw の lib に 1 つだけ置く"
+    description: |
+      nvw の lib に `main_root(toplevel, git_dir, common_dir)` の判定を置き、agentctl の `infrastructure/git.rs` と nvw の `ensure_worktree` の両方から呼ぶ（FR-7 の読み替え、research の決定 4）。
+      git-dir と common-dir が同じなら show-toplevel、違って common-dir の名前が `.git` ならその親、それ以外は `git -C <common-dir> rev-parse --show-toplevel`、それも失敗したらエラー。
+      nvw の Cargo.toml と Cargo.lock には触らない（WS-C の担当）。
+    state: "Todo"
+    complexity: "High"
+    dependencies: []
+    acceptanceCriteria:
+      - "submodule の中（メインと linked worktree の両方）で、submodule の working tree のルートを返す"
+      - "--separate-git-dir のリポジトリのメインの中で、正しいルートを返す"
+      - "--separate-git-dir のリポジトリの linked worktree の中では、誤ったパスを返さずにエラーを返す。agentctl は「git リポジトリの中ではない」と同じ種類のエラー、nvw は `could not determine main worktree`"
+      - "ふつうのリポジトリとメインの worktree の中では、git の呼び出しは今と同じ 1 回で、増えない"
+      - "agentctl の remove は、submodule の中でもメインの worktree を消さない（NFR-8）"
+      - "agentctl と nvw のメインのルートの判定は、nvw の lib の 1 つの関数だけにある"
+      - "nvw の Cargo.toml と packages/nvw/Cargo.lock は変わっていない"
+    tdd:
+      red:
+        - "`packages/nvw/tests/lib.rs` に、$TMPDIR に submodule と --separate-git-dir のリポジトリを作り、メインと linked worktree の中からルートを求めるテストを足し、今のコードで submodule の場合が `.git/modules` を返して失敗することを確かめる"
+        - "`packages/agentctl/tests/infrastructure/git.rs` にも同じ形のテストと、submodule のメインで remove が断るテストを足し、失敗することを確かめる"
+        - "偽の git の呼び出しの記録で、ふつうのリポジトリでは rev-parse を 1 回だけ呼ぶことを確かめるテストを足す"
+      green:
+        - "nvw の lib に `main_root` と、rev-parse の 3 つの値を読む関数を置き、agentctl と nvw の両方をそれに乗り換える"
+      refactor:
+        - "agentctl と nvw に残った git-common-dir の親を求める処理を消す"
+        - "コミットの本文に、修正前に失敗したテストと、--separate-git-dir の linked worktree ではエラーにする理由を書く"
+    estimatedEffort: "5h"
+
+  - id: "task-9"
+    phaseId: "phase-1"
+    title: "A14: pane-cwd の空文字の session_id の扱いを確かめて直す"
+    description: |
+      `domain::pane_cwd` が空文字の `session_id` を `session_id_of_hook` と違う意味で扱っているかを確かめる（FR-10）。
+      違っていれば、`session_id_of_hook` と同じく「無い」として扱うように直す。JSON を 1 回だけ解析する整理は task-16 で行う。
+    state: "Todo"
+    complexity: "Low"
+    dependencies: []
+    acceptanceCriteria:
+      - "空文字の `session_id` を含むフックの JSON に対して、pane-cwd が `session_id_of_hook` と同じく「session_id が無い」として振る舞う"
+      - "食い違いが無かった場合は、その結果を task-1 と同じ形で記録し、コードを変えない"
+    tdd:
+      red:
+        - "`tests/core/commands/pane_cwd.rs` に、`\"session_id\": \"\"` を含む JSON を渡すテストを足し、今のコードで失敗することを確かめる"
+      green:
+        - "空文字を None として扱う"
+      refactor:
+        - "コミットの本文に、修正前に失敗したテストを書く"
+    estimatedEffort: "1h"
+
+  - id: "task-10"
+    phaseId: "phase-1"
+    title: "WS-A の L の項目のうち、確かめられた小さなバグを直す"
+    description: "task-1 で「直す」と決めた項目だけを、1 件ずつ回帰テスト付きで直す（FR-30、FR-31）。直す項目が無ければ、このタスクは何もせずに閉じる。"
+    state: "Todo"
+    complexity: "Low"
+    dependencies:
+      - "task-1"
+    acceptanceCriteria:
+      - "直した項目ごとに、修正前に失敗するテストと修正が同じコミットにあり、本文に失敗したことを書いている"
+      - "CLI の引数とヘルプの出力は、直した項目の範囲の外では変わらない"
+    tdd:
+      red:
+        - "直す項目ごとに、症状を再現するテストを `tests/{core,infrastructure,presentation}` に足し、失敗することを確かめる"
+      green:
+        - "症状が消える最小の修正をする"
+      refactor:
+        - "spec のブランチの記録を「直した」に更新する"
+    estimatedEffort: "2h"
+
+  # ---------------------------------------------------------------------------
+  # phase-2: WS-A の削除と構造の整理、PR
+  # ---------------------------------------------------------------------------
+  - id: "task-11"
+    phaseId: "phase-2"
+    title: "A12、A19: 読まれない session_default を消し、pub を絞り、再エクスポートを消す"
+    description: |
+      `LayoutArgs.session_default` を消す（FR-11）。同じファイルの中でしか使わない pub（naming、groups、detect、layout、open）を非公開にし、
+      `core/ports/zellij.rs` の再エクスポートを消して import の経路を 1 つにする。
+    state: "Todo"
+    complexity: "Low"
+    dependencies: []
+    acceptanceCriteria:
+      - "消す前に `rg session_default packages/` の結果をコミットの本文に書いている"
+      - "`agentctl layout --help` の出力と、引数の受け付け方が変わらないことを `tests/presentation/cli.rs` で確かめている"
+      - "既存のテストの期待値を変えていない（NFR-1）"
+    tdd:
+      red:
+        - "`tests/presentation/cli.rs` に layout の引数とヘルプを固定するテストがあるか確かめ、無ければ今の出力で通るテストを先に足す"
+      green:
+        - "フィールドを消し、pub を絞り、再エクスポートを使っていた import を直接の経路に書き換える"
+      refactor:
+        - "`cargo clippy --workspace` で使われない import が残っていないことを確かめる"
+    estimatedEffort: "1h"
+
+  - id: "task-12"
+    phaseId: "phase-2"
+    title: "A13、X2: Call::Launch の variant を消し、agentctl launch の CLI は残す"
+    description: "`agentctl_types::Call::Launch` の variant、`argv` の枝、contract の Strategy とそのテストを消す（FR-12）。CLI の `launch` は clap の引数から `launch::Args` を作るので変えない。README は変えない。"
+    state: "Todo"
+    complexity: "Low"
+    dependencies: []
+    acceptanceCriteria:
+      - "消す前に `rg 'Call::Launch' packages/` を走らせ、WS-B の担当のファイル（zellij-plugin-kit、zellij-workspaces、agentctl-agents）に参照が無いことをコミットの本文に書いている。参照があれば消さずに止める"
+      - "`agentctl launch` の引数・出力・終了コードが変わらないことを、既存の launch のテストで確かめている"
+      - "ほかの variant の往復のテストが、期待値を変えずに通る"
+    tdd:
+      red:
+        - "`tests/core/commands/launch.rs` と `tests/presentation/cli.rs` が CLI の launch を押さえていることを確かめ、足りなければ今の振る舞いで通るテストを足す"
+      green:
+        - "variant、argv の枝、contract の Strategy、variant のテストを消す"
+      refactor:
+        - "`rg 'Call::Launch'` がコードから何も返さないことを確かめる"
+    estimatedEffort: "1h"
+
+  - id: "task-13"
+    phaseId: "phase-2"
+    title: "A18: launch の起こり得ない Err の処理を消す"
+    description: "`commands::launch` で、長さを先に検査したあとに処理している起こり得ない Err の枝を消す（FR-9）。"
+    state: "Todo"
+    complexity: "Low"
+    dependencies:
+      - "task-12"
+    acceptanceCriteria:
+      - "消した枝に到達する入力が無いことを、先の長さの検査を根拠にコミットの本文に書いている"
+      - "既存の launch のテストが期待値を変えずに通る"
+    tdd:
+      red:
+        - "長さの検査を超える入力と境界の入力で、今のエラーと成功を固定するテストがあることを確かめ、無ければ足す"
+      green:
+        - "Err の枝を、検査済みであることを型か `expect` の理由で示す形に置き換える"
+      refactor:
+        - "なし"
+    estimatedEffort: "30min"
+
+  - id: "task-14"
+    phaseId: "phase-2"
+    title: "A10: AGENTCTL_CLAUDE_BIN を 1 回だけ読む"
+    description: "`infrastructure.rs` で 2 回読んで 2 つの構造体に別々に持たせている `AGENTCTL_CLAUDE_BIN` を、`RealPorts::from_env` で 1 回だけ読み、同じ値を渡す（FR-9）。"
+    state: "Todo"
+    complexity: "Low"
+    dependencies: []
+    acceptanceCriteria:
+      - "`AGENTCTL_CLAUDE_BIN` を読むのは 1 か所だけ（`rg AGENTCTL_CLAUDE_BIN packages/agentctl/src` が 1 件）"
+      - "既存のテストが期待値を変えずに通る"
+    tdd:
+      red:
+        - "環境変数で claude のパスを差し替えるテスト（`tests/presentation`）が両方の構造体の経路を押さえているか確かめる"
+      green:
+        - "1 回読んだ値を 2 つの構造体に渡す"
+      refactor:
+        - "なし"
+    estimatedEffort: "30min"
+
+  - id: "task-15"
+    phaseId: "phase-2"
+    title: "A11: MAX_FILES と切り捨てを 1 か所にまとめる"
+    description: "`remove.rs` と `status_check.rs` の 2 つの `MAX_FILES = 10` と切り捨ての処理を、domain の 1 つの定数と関数にする（FR-9）。"
+    state: "Todo"
+    complexity: "Low"
+    dependencies:
+      - "task-4"
+    acceptanceCriteria:
+      - "`MAX_FILES` の定義が 1 つだけになっている"
+      - "remove と status_check の既存のテストが、期待値を変えずに通る"
+    tdd:
+      red:
+        - "11 件以上の変更があるときの remove と status_check の出力を固定するテストがあることを確かめ、無ければ足す"
+      green:
+        - "定数と切り捨ての関数を domain に置き、2 つのコマンドから呼ぶ"
+      refactor:
+        - "なし"
+    estimatedEffort: "30min"
+
+  - id: "task-16"
+    phaseId: "phase-2"
+    title: "A14: pane-cwd のフックの JSON を 1 回だけ解析する"
+    description: "`domain::pane_cwd` で 2 回行っている JSON の解析を 1 回にし、`session_id` の取り出しを `session_id_of_hook` にそろえる（FR-10 の整理の部分）。"
+    state: "Todo"
+    complexity: "Low"
+    dependencies:
+      - "task-9"
+    acceptanceCriteria:
+      - "フックの JSON の `serde_json::from_str` が 1 回だけになっている"
+      - "pane-cwd の既存のテストと task-9 のテストが、期待値を変えずに通る"
+    tdd:
+      red:
+        - "task-9 までのテストが、JSON の各項目（cwd、session_id）を押さえていることを確かめる"
+      green:
+        - "1 回解析した値を渡す形にする"
+      refactor:
+        - "なし"
+    estimatedEffort: "1h"
+
+  - id: "task-17"
+    phaseId: "phase-2"
+    title: "A16: file_name を文字列にする処理と先頭の語の basename を取る処理を 1 つずつにする"
+    description: "projects、workspace、domain::worktree、launch、detect、nvim にある `file_name` の lossy な変換と、先頭の語の basename を取る処理を、それぞれ domain の 1 つの関数にする（FR-9）。"
+    state: "Todo"
+    complexity: "Low"
+    dependencies: []
+    acceptanceCriteria:
+      - "`file_name()` を lossy に文字列にする処理の定義が 1 つだけになっている"
+      - "先頭の語の basename を取る処理の定義が 1 つだけになっている"
+      - "既存のテストが期待値を変えずに通る"
+    tdd:
+      red:
+        - "新しい 2 つの関数の単体テスト（UTF-8 でないパス、末尾が `/` のパス、空の文字列）を書く"
+      green:
+        - "関数を domain に置き、6 か所から呼ぶ"
+      refactor:
+        - "なし"
+    estimatedEffort: "1h"
+
+  - id: "task-18"
+    phaseId: "phase-2"
+    title: "A15: resolve、record_path、config::load を 1 つのコマンドの中で 1 回だけ呼ぶ"
+    description: "`run_claude.rs` と `project.rs` で重ねて呼んでいる `resolve`、`record_path`、`config::load` を、コマンドの最初に 1 回だけ呼んで結果を渡す形にする（FR-9）。"
+    state: "Todo"
+    complexity: "Medium"
+    dependencies:
+      - "task-6"
+    acceptanceCriteria:
+      - "run_claude と project の中で、3 つの関数がそれぞれ 1 回だけ呼ばれる"
+      - "既存の run_claude と project のテストが、期待値を変えずに通る"
+      - "途中で config が変わる前提の振る舞いが無いことを、コミットの本文に書いている"
+    tdd:
+      red:
+        - "偽のファイル（`tests/common/fakes/files.rs`）の読み込みの回数を記録し、config の読み込みが 1 回であることを確かめるテストを足し、今のコードで失敗することを確かめる（回数の検査は構造の変更の確認のためのテストで、振る舞いの期待値ではない）"
+      green:
+        - "1 回呼んだ結果を引数で渡す"
+      refactor:
+        - "なし"
+    estimatedEffort: "2h"
+
+  - id: "task-19"
+    phaseId: "phase-2"
+    title: "A9: zellij のラッパーを 1 段にし、時間切れと --cwd= を組む処理を 1 つにする"
+    description: "`infrastructure/zellij.rs` の素通しのラッパーを 1 段にし、task-7 で入れた時間切れの呼び出しと、3 か所にある `--cwd=` を組む処理を、それぞれ 1 つの関数にする（FR-9）。`--cwd=` は OsString のまま組む。"
+    state: "Todo"
+    complexity: "Medium"
+    dependencies:
+      - "task-7"
+      - "task-11"
+    acceptanceCriteria:
+      - "`--cwd=` を組む処理の定義が 1 つだけになっている"
+      - "時間切れ付きでコマンドを走らせる処理の定義が 1 つだけになっている"
+      - "UTF-8 でないパスを `--cwd=` に渡しても崩れないことをテストで確かめている"
+      - "`tests/infrastructure/zellij.rs` と contract のテストが、期待値を変えずに通る"
+    tdd:
+      red:
+        - "偽の zellij に渡った argv を記録し、`--session=`、`--cwd=`、`--` の付け方を固定するテストがあることを確かめ、無ければ今の振る舞いで通るテストを足す"
+      green:
+        - "ラッパーをまとめ、2 つの関数に寄せる"
+      refactor:
+        - "使われなくなった関数を消す"
+    estimatedEffort: "3h"
+
+  - id: "task-20"
+    phaseId: "phase-2"
+    title: "A8、X4: run_init_script と add_worktree の枝の確認を nvw の lib に 1 つだけ置く"
+    description: "agentctl の `infrastructure/git.rs` にある `run_init_script` と、`add_worktree` の枝の確認を消し、nvw の lib の同じ処理を公開して呼ぶ（FR-8）。nvw の Cargo.toml と Cargo.lock には触らない。"
+    state: "Todo"
+    complexity: "Medium"
+    dependencies:
+      - "task-8"
+    acceptanceCriteria:
+      - "`run_init_script` と枝の確認の定義が、nvw の lib の 1 か所だけにある"
+      - "agentctl の `tests/infrastructure/git.rs` と nvw の `tests/ensure_worktree.rs`、`tests/init_stdout.rs` が、期待値を変えずに通る"
+      - "nvw の Cargo.toml と packages/nvw/Cargo.lock は変わっていない"
+    tdd:
+      red:
+        - "init.sh の実行（成功、失敗、無い）と、既にある枝・無い枝での worktree add を、agentctl 側で押さえるテストがあることを確かめ、無ければ今の振る舞いで通るテストを足す"
+      green:
+        - "nvw の lib の関数を pub にし、agentctl から呼ぶ"
+      refactor:
+        - "agentctl に残った写しを消す"
+    estimatedEffort: "3h"
+
+  - id: "task-21"
+    phaseId: "phase-2"
+    title: "A17: agentctl-types に任意の clap feature を足し、Direction を消す"
+    description: "agentctl-types に `clap = { version = \"4.5.50\", features = [\"derive\"], optional = true }` と `clap = [\"dep:clap\"]` を足し、`Split` に `#[cfg_attr(feature = \"clap\", derive(clap::ValueEnum))]` を付ける（FR-13）。agentctl だけがこの feature を有効にし、`Direction` を消す。"
+    state: "Todo"
+    complexity: "Low"
+    dependencies: []
+    acceptanceCriteria:
+      - "`--help` の possible values と引数の値（right、down）が変わらないことを `tests/presentation/cli.rs` で確かめている"
+      - "Cargo.lock に新しい外部の crate が増えていない"
+      - "agentctl-types の既定の feature に clap が入っていない（NFR-5）"
+      - "`cargo build -p agentctl-types --target wasm32-wasip1`（target が無ければ WS-A の PR の前の darwin-rebuild build）が通る"
+    tdd:
+      red:
+        - "`tests/presentation/cli.rs` に、分割の向きの引数のヘルプと値を固定するテストがあることを確かめ、無ければ今の出力で通るテストを足す"
+      green:
+        - "feature を足して Split に ValueEnum を付け、agentctl で Direction を Split に置き換える"
+      refactor:
+        - "`From<Direction> for Split` などの変換を消す"
+    estimatedEffort: "1h"
+
+  - id: "task-22"
+    phaseId: "phase-2"
+    title: "X1: worktree のパスの規則を agentctl_types::worktree::place に置き、agentctl を乗り換える"
+    description: |
+      `agentctl_types::worktree::place(template, repo, branch, home) -> PathBuf` を、serde 以外に依存しない純粋な関数として置く（FR-14、research の決定 5）。
+      agentctl の `domain::worktree::path` は今の `#[spec]` を付けたまま、中身をこの関数の呼び出しにする。既定のディレクトリ（`{repo}/.claude/worktrees/{name}`）は agentctl に残す。
+    state: "Todo"
+    complexity: "Medium"
+    dependencies:
+      - "task-17"
+    acceptanceCriteria:
+      - "`packages/agentctl-types/src/worktree.rs` に規則が 1 つだけあり、`lib.rs` から公開している"
+      - "agentctl-types の依存は増えていない（anodized を足していない）"
+      - "agentctl の `domain::worktree::path` の `#[spec]` と既存のテストが、期待値を変えずに通る"
+      - "agentctl の既定の置き場所は `{repo}/.claude/worktrees/{name}` のまま"
+    tdd:
+      red:
+        - "`place` の単体テストを agentctl-types に書く（`{repo}`、`{repoName}`、`{branch}`、`{name}` の置き換え、`/` を `-` にした名前、先頭の `~`、相対パスをメインのルートにつなぐ場合）。関数が無いのでコンパイルで失敗する"
+      green:
+        - "agentctl の今の実装を agentctl-types に移し、agentctl から呼ぶ"
+      refactor:
+        - "`~` の展開を `strip_prefix(\"~\")` と `expand_home` のどちらか 1 つにそろえ、結果が変わらないことを既存のテストで確かめる"
+    estimatedEffort: "2h"
+
+  - id: "task-23"
+    phaseId: "phase-2"
+    title: "WS-A を検証して PR を出す"
+    description: "WS-A のブランチで全体の確認をし、PR を出してマージする。WS-B の phase-5 と WS-C の task-55 はこのマージを待つ。"
+    state: "Todo"
+    complexity: "Low"
+    dependencies:
+      - "task-2"
+      - "task-3"
+      - "task-4"
+      - "task-5"
+      - "task-6"
+      - "task-7"
+      - "task-8"
+      - "task-9"
+      - "task-10"
+      - "task-11"
+      - "task-12"
+      - "task-13"
+      - "task-14"
+      - "task-15"
+      - "task-16"
+      - "task-18"
+      - "task-19"
+      - "task-20"
+      - "task-21"
+      - "task-22"
+    acceptanceCriteria:
+      - "`cargo test --workspace`、`RUSTFLAGS=\"--cfg anodized_panic\" cargo test -p agentctl -p agentctl-types -p nvw`、`cargo clippy --workspace` が通る"
+      - "`find packages -name mod.rs` の結果が `packages/agentctl/tests/common/mod.rs` だけである"
+      - "`nix flake check --impure` と `darwin-rebuild build` が通る（agentctl-types の wasm のビルドを含む）"
+      - "`rg 'Call::Launch|session_default' packages/` がコードから何も返さない"
+      - "差分が WS-A の担当のファイルだけで、`specs/` を含まない"
+      - "PR の本文に、A7 で --separate-git-dir の linked worktree ではエラーにすること、A3 の `files` の変更と X5 の WS-B での取り込みを書いている"
+    tdd: null
+    estimatedEffort: "1.5h"
+
+  # ---------------------------------------------------------------------------
+  # phase-3: WS-B のバグの修正と削除（ブランチ feat/002-ws-b-zellij-plugins を main から切る）
+  # ---------------------------------------------------------------------------
+  - id: "task-24"
+    phaseId: "phase-3"
+    title: "WS-B の確度 L の項目を確かめて記録する"
+    description: |
+      WS-B の L の項目 7 件を確かめる（FR-30）。
+      - `FocusLease::release` が、プラグイン独自の効果によるフォーカスの移動を見ない。
+      - Focus を 2 回受けると lease が上書きされる。
+      - popup のボタンの当たり判定が `popup_size()` を基準にしている。
+      - `draw_input` の幅を 1 文字ずつ足している。
+      - daemon の `cwds`、`cwd_attempts`、`auto_names` と、agents の `highlighted` が増え続ける。
+      - 知らない `mode` の既定、`/cache/order` の書き込み方、状態の優先順が、2 つのプラグインでそろっていない。
+      - 内部でしか使わない pub が kit にある（`execute`、`plan`、`buttons_width` など）。workspaces の `Layout.now` を読む所が無い。
+      結果を spec のブランチの tasks.yaml に書く。B2 の Host に関わる項目（知らない mode の既定）は、B2 で振る舞いを変えないことを優先し、そろえるなら別 feature に回す。
+    state: "Todo"
+    complexity: "Low"
+    dependencies: []
+    acceptanceCriteria:
+      - "7 件のそれぞれに、確かめた結果と根拠が記録されている"
+      - "直すと決めた項目は task-30 に回し、大きいものは別 feature に回している"
+    tdd: null
+    estimatedEffort: "1.5h"
+
+  - id: "task-25"
+    phaseId: "phase-3"
+    title: "anodized_panic を付けて workspace 全体のテストを走らせ、契約の違反を確かめる"
+    description: |
+      X3 で checks を `--workspace` に広げると、kit と 2 つのプラグインの `#[spec]` が初めて検査される（research の要確認）。
+      手元で `RUSTFLAGS="--cfg anodized_panic" cargo test --workspace` を走らせ、違反が出たら契約の誤りかコードのバグかを確かめる。
+      anodized を使うのは agentctl、kit、zellij-workspaces、agentctl-agents だけで、違反を直すファイルは WS-B の担当になる。
+    state: "Todo"
+    complexity: "Low"
+    dependencies: []
+    acceptanceCriteria:
+      - "実行した結果（通った、または違反の一覧）を spec のブランチの tasks.yaml に記録している"
+      - "違反があれば、1 件ずつ「契約の誤り」か「コードのバグ」かを決め、task-30 に回している"
+    tdd: null
+    estimatedEffort: "1h"
+
+  - id: "task-26"
+    phaseId: "phase-3"
+    title: "B1: agents の view は一覧が変わらないポーリングで再描画を求めない"
+    description: "`agentctl-agents` の view の `cmd_done` の最初にある無条件の `self.dirty = true` を外し、一覧かエラーの表示が変わったときだけ dirty を立てる（FR-15）。focus や remove などのほかの Cmd の結果は、今と同じく dirty を立てる。"
+    state: "Todo"
+    complexity: "Low"
+    dependencies: []
+    acceptanceCriteria:
+      - "同じ一覧を 2 回受けたとき、2 回目のあとの `take_dirty()` が false になる"
+      - "一覧が変わったとき、エラーの表示が変わったときは、`take_dirty()` が true になる"
+      - "ほかの Cmd の結果のあとは、今と同じく `take_dirty()` が true になる"
+    tdd:
+      red:
+        - "`tests/core/roles/view.rs` に、同じ一覧の `CmdDone` を 2 回渡し、2 回目のあとに再描画を求めないテストを足し、今のコードで失敗することを確かめる"
+      green:
+        - "無条件の dirty を外し、一覧の枝は `listed()` の判定に任せ、エラーの枝は表示が変わったときだけ dirty を立てる"
+      refactor:
+        - "コミットの本文に、修正前に失敗したテストを書く"
+    estimatedEffort: "1h"
+
+  - id: "task-27"
+    phaseId: "phase-3"
+    title: "B11: ピッカーの Enter を、前の focus が終わるまで受け付けない"
+    description: "agents の view のピッカーで Enter を押したとき、前に走らせた `agentctl workspace --focus` の結果を受けるまで、新しく走らせない（FR-16）。実行中の印は focus の CmdDone を受けたときに外す。"
+    state: "Todo"
+    complexity: "Medium"
+    dependencies: []
+    acceptanceCriteria:
+      - "Enter を 2 回続けて押しても、focus の Effect は 1 つだけ出る"
+      - "focus の結果（成功と失敗の両方）を受けたあとは、また Enter で focus を走らせられる"
+      - "proptest-state-machine の view の状態機械（`tests/core/roles/view/machine.rs`）に、この性質を足している"
+    tdd:
+      red:
+        - "`tests/core/roles/view.rs` に、ピッカーで Enter を 2 回押して focus の Effect が 2 つ出るのを 1 つと期待するテストを足し、今のコードで失敗することを確かめる"
+      green:
+        - "view に実行中の印を足し、Enter で立て、focus の CmdDone で外す"
+      refactor:
+        - "状態機械のテストに「実行中のあいだは focus を出さない」の検査を足す"
+        - "コミットの本文に、修正前に失敗したテストを書く"
+    estimatedEffort: "2h"
+
+  - id: "task-28"
+    phaseId: "phase-3"
+    title: "B12: ピッカーが開いているあいだ、マウスで裏の一覧の選択を動かさない"
+    description: "agents の view の `on_mouse` で、ピッカーが開いているときはスクロールとクリックを裏の一覧に渡さない（FR-17）。"
+    state: "Todo"
+    complexity: "Low"
+    dependencies:
+      - "task-27"
+    acceptanceCriteria:
+      - "ピッカーが開いているあいだのスクロールとクリックで、裏の一覧の選択が変わらない"
+      - "ピッカーが閉じているときのマウスの振る舞いは変わらない"
+    tdd:
+      red:
+        - "`tests/core/roles/view.rs` に、ピッカーを開いてスクロールし、裏の一覧の選択が変わらないことを確かめるテストを足し、今のコードで失敗することを確かめる"
+      green:
+        - "`on_mouse` の先頭で、ピッカーが開いているかを見る"
+      refactor:
+        - "コミットの本文に、修正前に失敗したテストを書く"
+    estimatedEffort: "1h"
+
+  - id: "task-29"
+    phaseId: "phase-3"
+    title: "B13: strip_ansi は CSI を 0x40-0x7E の終端バイトで終える"
+    description: "kit の `presentation/text.rs` の `strip_ansi` で、ESC [ のあと、0x20-0x3F を読み飛ばし、0x40-0x7E の終端バイトで CSI を終える（FR-18）。今の `#[spec]`（出力に ESC を含まない）は残す。"
+    state: "Todo"
+    complexity: "Low"
+    dependencies: []
+    acceptanceCriteria:
+      - "`ESC [ 2 ~` と `ESC [ 1 @` の後ろの文字が消えない"
+      - "proptest で「ESC [ 数字 終端バイト を挟んだ文字列から消えるのは CSI だけ」を確かめている"
+      - "既存の strip_ansi のテストが期待値を変えずに通る"
+    tdd:
+      red:
+        - "kit のテストに、`a\\x1b[2~b` が `ab` になるテストと、任意の終端バイトでの proptest を足し、今のコードで失敗することを確かめる"
+      green:
+        - "終端の判定を `(0x40..=0x7E).contains(&b)` にする"
+      refactor:
+        - "コミットの本文に、修正前に失敗したテストを書く"
+    estimatedEffort: "1.5h"
+
+  - id: "task-30"
+    phaseId: "phase-3"
+    title: "WS-B の L の項目と anodized の違反のうち、確かめられた小さなバグを直す"
+    description: "task-24 と task-25 で「直す」と決めた項目だけを、1 件ずつ回帰テスト付きで直す（FR-30、FR-31）。契約の誤りだったものは、契約を直す（構造の変更と同じく、既存のテストの期待値は変えない）。直す項目が無ければ何もせずに閉じる。"
+    state: "Todo"
+    complexity: "Low"
+    dependencies:
+      - "task-24"
+      - "task-25"
+    acceptanceCriteria:
+      - "直した項目ごとに、修正前に失敗するテストと修正が同じコミットにある"
+      - "`RUSTFLAGS=\"--cfg anodized_panic\" cargo test --workspace` が通る"
+    tdd:
+      red:
+        - "直す項目ごとに、症状を再現するテストを足し、失敗することを確かめる"
+      green:
+        - "最小の修正をする"
+      refactor:
+        - "spec のブランチの記録を「直した」に更新する"
+    estimatedEffort: "2h"
+
+  - id: "task-31"
+    phaseId: "phase-3"
+    title: "B5-B8: kit とプラグインの使われない定義を消す"
+    description: |
+      次を消す（FR-19）。消す前に `rg` で参照を確かめる。
+      - B5: 作られない `Effect::Log` と、ホストの 3 か所の処理。
+      - B6: `PaneRef` の読まれない `exited`、`title`、`terminal_command`。
+      - B7: 使われない `OVERLAY`。テストでしか使わない `contrast` はテスト側に移す。
+      - B8: zellij-workspaces の popup のモードの `RunCommandResult` の購読。
+    state: "Todo"
+    complexity: "Low"
+    dependencies: []
+    acceptanceCriteria:
+      - "`rg 'Effect::Log|OVERLAY' packages/` がコードから何も返さない"
+      - "消す前の `rg` の結果を、各コミットの本文に書いている"
+      - "既存のテストの期待値を変えていない（NFR-1）"
+    tdd:
+      red:
+        - "B8 の購読の一覧を固定するテストが workspaces の `infrastructure.rs` の単体テストにあるか確かめ、あれば popup の行だけを直す（購読は外から見える振る舞いではないので、ここだけは期待値を変えてよいことをコミットの本文に書く）"
+      green:
+        - "B5-B8 を 1 つずつ別のコミットで消す"
+      refactor:
+        - "`cargo clippy --workspace` で使われない import が残っていないことを確かめる"
+    estimatedEffort: "1.5h"
+
+  # ---------------------------------------------------------------------------
+  # phase-4: WS-B の kit への抽出
+  # ---------------------------------------------------------------------------
+  - id: "task-32"
+    phaseId: "phase-4"
+    title: "B9: テストの部品を zellij_plugin_kit::testing に移す"
+    description: "2 つのプラグインのテストで重複している `assert_painted`、`press`、`result_of` を、kit の既存の `testing` モジュール（`testing` feature）に移す（FR-20）。"
+    state: "Todo"
+    complexity: "Low"
+    dependencies:
+      - "task-31"
+    acceptanceCriteria:
+      - "3 つの部品の定義が kit の `testing.rs` の 1 か所だけにある"
+      - "2 つのプラグインの `tests/core/common.rs` から写しが消え、kit の部品を使っている"
+      - "両プラグインのテストが、期待値を変えずに通る"
+      - "wasm のビルドで `testing` feature を有効にしていない"
+    tdd:
+      red:
+        - "移す 3 つの部品が両プラグインで同じ中身であることを差分で確かめる。違いがあれば、違いを引数にするか、片方に残す"
+      green:
+        - "kit に移し、両プラグインの import を書き換える"
+      refactor:
+        - "なし"
+    estimatedEffort: "2h"
+
+  - id: "task-33"
+    phaseId: "phase-4"
+    title: "B3: popup の役割を kit の PopupRole<Q: PopupQuery> にする"
+    description: |
+      kit の `core/popup_role.rs` に `PopupRole<Q: PopupQuery>` を置く（FR-21、research の決定 11）。`PopupQuery` は `query(target) -> Option<Effect>` と
+      `expanded(cmd, result) -> Option<Result<Vec<Choice>, String>>` を持ち、既定ではどちらも None を返す。`impl Draw for PopupRole<Q>` は kit の `presentation/popup.rs` に置く。
+      zellij-workspaces は既定のまま、agentctl-agents は StatusCheck を問い合わせて `removal_choices` を返す実装を渡す。両プラグインの core と presentation の popup.rs を消す。
+    state: "Todo"
+    complexity: "Medium"
+    dependencies:
+      - "task-32"
+    acceptanceCriteria:
+      - "popup の役割（Key と LeftClick の処理、dirty、effects）と描画の定義が、kit の 1 か所だけにある"
+      - "両プラグインの `core/roles/popup.rs` と `presentation/roles/popup.rs` が消えている"
+      - "両プラグインの popup のテストが、期待値を変えずに通る"
+      - "kit の新しいファイルは `core/popup_role.rs` で、`core.rs` から宣言している（mod.rs を作らない）"
+    tdd:
+      red:
+        - "両プラグインの popup のテストが、Key、LeftClick、agents の CmdDone（StatusCheck）の各枝を押さえていることを確かめ、足りなければ今の振る舞いで通るテストを先に足す"
+      green:
+        - "agents の popup の実装を元に `PopupRole<Q>` を kit に書き、両プラグインの `core/roles.rs` と `presentation/roles.rs` から使う"
+      refactor:
+        - "使われなくなった import と型の別名を消す"
+    estimatedEffort: "4h"
+
+  - id: "task-34"
+    phaseId: "phase-4"
+    title: "B9: 同じ内容の popup のテストを kit に 1 つだけ置く"
+    description: "両プラグインの `tests/core/roles/popup.rs` で中身が同じテストを、kit の `tests/core/popup_role.rs` に移す（FR-20）。プラグイン固有のテスト（agents の StatusCheck の問い合わせなど）はプラグインに残す。"
+    state: "Todo"
+    complexity: "Low"
+    dependencies:
+      - "task-32"
+      - "task-33"
+    acceptanceCriteria:
+      - "同じ内容の popup のテストが kit の 1 か所だけにある"
+      - "移したテストの期待値を変えていない"
+      - "テストの本数の合計は、重複を除いた数と一致する（移す前と後の本数をコミットの本文に書いている）"
+    tdd:
+      red:
+        - "両プラグインの popup のテストを並べ、中身が同じものと違うものを分ける"
+      green:
+        - "同じものを kit に移し、`tests/core/main.rs` から宣言する。プラグインからは消す"
+      refactor:
+        - "なし"
+    estimatedEffort: "1.5h"
+
+  - id: "task-35"
+    phaseId: "phase-4"
+    title: "B14: zellij-workspaces の Push の 3 variant を汎用の Push にする"
+    description: "workspaces の `Outgoing::{PushRepos, PushFolds, PushSessions}` を、agents と同じ `Outgoing::Push { to: Vec<u32>, name: &'static str, json: String }` にし、送信のループを 1 つにする（FR-21）。宛先の計算は kit の `Pushed` のまま。"
+    state: "Todo"
+    complexity: "Low"
+    dependencies:
+      - "task-31"
+    acceptanceCriteria:
+      - "pipe の名前（`pipes::REPOS`、`pipes::FOLDS`、`pipes::SESSIONS`）と中身が変わらないことを、daemon と view のテストで確かめている"
+      - "送信のループの定義が 1 つだけになっている"
+    tdd:
+      red:
+        - "daemon のテストが、3 つの pipe の名前と JSON の中身を押さえていることを確かめ、足りなければ今の振る舞いで通るテストを足す"
+      green:
+        - "3 つの variant を 1 つにし、作る側で name を渡す"
+      refactor:
+        - "なし"
+    estimatedEffort: "2h"
+
+  - id: "task-36"
+    phaseId: "phase-4"
+    title: "B2: 2 つのプラグインのホストを kit の Host<D: PluginDef> にする"
+    description: |
+      kit の `infrastructure/host.rs` に `trait PluginDef` と `Host<D: PluginDef>` を置き、`impl<D: PluginDef> ZellijPlugin for Host<D>` を kit で書く（FR-21、research の決定 10）。
+      `PluginDef` は、関連型 `Mode` と `from_config`、`build`、`subscriptions`、`is_popup`、`inert`（既定 false）、`on_load`（既定は空）、関連定数 `JSON_ERROR`、
+      `translate_own`、`translate_pipe_own`、関連関数 `run(out) -> Vec<Event>` を持つ。`PERMISSIONS`、`dispatch`、`render`、`popup_denied` の確認、`Pane` trait は kit に 1 つだけ置く。
+      各プラグインの `main.rs` は `register_plugin!(Host<Workspaces>)` のように型を渡す。
+    state: "Todo"
+    complexity: "High"
+    dependencies:
+      - "task-33"
+      - "task-35"
+    acceptanceCriteria:
+      - "`PERMISSIONS`、`Pane`、`dispatch`、`load`、`update`、`pipe`、`render` の定義が kit の 1 か所だけにある"
+      - "agents の知らない mode（Inert）は、今と同じく権限も購読も求めない"
+      - "workspaces の load は、今と同じく SavedFolds を dispatch する"
+      - "両プラグインの `tests/` と `infrastructure.rs` の単体テストが、期待値を変えずに通る"
+      - "`darwin-rebuild build` で 2 つの wasm がビルドできる"
+      - "kit の `infrastructure.rs` は残し、`infrastructure/host.rs` を足している（mod.rs を作らない）"
+    tdd:
+      red:
+        - "最初に `register_plugin!(Host<Workspaces>)` だけを書いた状態で wasm32-wasip1 向けのビルドを試し、型引数付きの型を受けることを確かめる。受けなければ `type Plugin = Host<Workspaces>;` の別名を渡す"
+        - "両プラグインの `infrastructure.rs` の単体テストが、権限、購読、Inert、SavedFolds、popup_denied を押さえていることを確かめ、足りなければ今の振る舞いで通るテストを先に足す"
+      green:
+        - "workspaces のホストを元に `Host<D>` を kit に書き、表の 6 つの違いを `PluginDef` で受ける。workspaces、agents の順に乗り換える"
+      refactor:
+        - "workspaces の `run` を `&mut self` のメソッドから関連関数にそろえる"
+        - "使われなくなった `Plugin` の構造体と `ZellijPlugin` の実装を両プラグインから消す"
+    estimatedEffort: "8h"
+
+  # ---------------------------------------------------------------------------
+  # phase-5: WS-B の取り込み（X1、X5）と PR（WS-A のマージ後）
+  # ---------------------------------------------------------------------------
+  - id: "task-37"
+    phaseId: "phase-5"
+    title: "X5: agents の popup で StatusCheck.ignored から「N ignored files」の行を出す"
+    description: "WS-A のマージ後に main を取り込み、agents の `menu.rs` の `removal_choices` で、`files` のあとに `ignored > 0` のときだけ「N ignored files」の行を足す。`dirty: N file(s)` の件数は `files` の数（パスだけ）にする（research の決定 8）。"
+    state: "Todo"
+    complexity: "Low"
+    dependencies:
+      - "task-23"
+      - "task-36"
+    acceptanceCriteria:
+      - "`ignored > 0` のとき、今と同じ文言の「N ignored files」の行が出る"
+      - "`dirty: N file(s)` の N に、ignored の行を数えない"
+      - "`ignored = 0` のときは行を出さない"
+    tdd:
+      red:
+        - "agents のテストに、files が 3 件で ignored が 2 の StatusCheck を渡し、件数が 3 で ignored の行が出ることを確かめるテストを足し、WS-A を取り込んだ直後のコードで失敗することを確かめる"
+      green:
+        - "`removal_choices` に ignored の行を足し、件数を files の数にする"
+      refactor:
+        - "コミットの本文に、修正前に失敗したテストを書く"
+    estimatedEffort: "1.5h"
+
+  - id: "task-38"
+    phaseId: "phase-5"
+    title: "X1: zellij-workspaces の worktree のパスを agentctl_types::worktree::place で組む"
+    description: |
+      zellij-workspaces の Cargo.toml に `agentctl-types = { path = "../agentctl-types" }` を足し、`core::worktree::place` は今の `#[spec]` を付けたまま、
+      中身を `agentctl_types::worktree::place` に今の既定（`~/.worktrees/{repoName}/{name}`）を渡す呼び出しにする（FR-22）。ルートの Cargo.lock の 1 行の変更を含む。
+    state: "Todo"
+    complexity: "Low"
+    dependencies:
+      - "task-23"
+      - "task-36"
+    acceptanceCriteria:
+      - "worktree のパスの規則の定義が agentctl-types の 1 か所だけにある"
+      - "zellij-workspaces の worktree のテストと `#[spec]` が、期待値を変えずに通る"
+      - "`git diff main -- Cargo.lock` の差分が、zellij-workspaces の dependencies の 1 行だけである"
+      - "zellij-workspaces の wasm に clap が入らない（`cargo tree -p zellij-workspaces --target wasm32-wasip1` に clap が無い）"
+      - "zellij-workspaces の worktree の削除の手順が、メインの worktree を対象にしないことをテストで確かめている（無ければ今の振る舞いで通るテストを足す。NFR-8）"
+    tdd:
+      red:
+        - "workspaces の `core::worktree` のテストが、既定と設定した template の両方を押さえていることを確かめる"
+      green:
+        - "依存を足し、`place` の中身を agentctl-types の呼び出しにする"
+      refactor:
+        - "workspaces に残った置き換えの写しを消す"
+    estimatedEffort: "1.5h"
+
+  - id: "task-39"
+    phaseId: "phase-5"
+    title: "WS-B を検証して PR を出す"
+    description: "WS-B のブランチで全体の確認をし、PR を出してマージする。WS-C の task-56（X3）はこのマージを待つ。"
+    state: "Todo"
+    complexity: "Low"
+    dependencies:
+      - "task-26"
+      - "task-27"
+      - "task-28"
+      - "task-29"
+      - "task-30"
+      - "task-34"
+      - "task-36"
+      - "task-37"
+      - "task-38"
+    acceptanceCriteria:
+      - "`cargo test --workspace`、`RUSTFLAGS=\"--cfg anodized_panic\" cargo test --workspace`、`cargo clippy --workspace` が通る"
+      - "`find packages -name mod.rs` の結果が `packages/agentctl/tests/common/mod.rs` だけである"
+      - "`darwin-rebuild build` で 2 つの wasm のプラグインがビルドできる"
+      - "`rg 'Effect::Log|OVERLAY' packages/` がコードから何も返さない"
+      - "差分が WS-B の担当のファイルと、X1 の Cargo.lock の 1 行だけで、`specs/` を含まない"
+      - "PR の本文に、B4 と B15-B17 は別 feature に回したこと、X1 で Cargo.lock を変えた理由を書いている"
+    tdd: null
+    estimatedEffort: "2h"
+
+  # ---------------------------------------------------------------------------
+  # phase-6: WS-C の先に進められる部分（ブランチ feat/002-ws-c-nix-neovim を main から切る）
+  # ---------------------------------------------------------------------------
+  - id: "task-40"
+    phaseId: "phase-6"
+    title: "WS-C の確度 L の項目を確かめて記録する"
+    description: |
+      WS-C の L の項目 5 件を確かめる（FR-30）。
+      - nvw の `wrapProgram --prefix PATH` で、素の `pkgs.neovim` が利用者の nvim より優先されていないか。
+      - `prisma-engines` を別に入れる必要があるか。
+      - bat、fzf、terraform をシェルで使っているか。
+      - `ui.lua` の `apply_transparency()` を先に呼ぶ必要があるか。
+      - `nvw/main.rs` の argv[0] による判定が要るか（直すなら packages/nvw/src は WS-A の担当なので、WS-A に回すか別 feature にする）。
+      結果を spec のブランチの tasks.yaml に書く。使っているかどうかがコードから分からないもの（bat、fzf など）は、消さずに持ち主の判断として記録する。
+    state: "Todo"
+    complexity: "Low"
+    dependencies: []
+    acceptanceCriteria:
+      - "5 件のそれぞれに、確かめた結果と根拠が記録されている"
+      - "直すと決めた項目は task-45 に回し、担当の外のファイルのものは担当の系統か別 feature に回している"
+    tdd: null
+    estimatedEffort: "1.5h"
+
+  - id: "task-41"
+    phaseId: "phase-6"
+    title: "finalPackage を -u NORC で起動したとき、プラグインが読み込まれるかを確かめる"
+    description: |
+      `config.programs.neovim.finalPackage` の nvim を `--headless -u NORC` で起動し、snacks.nvim と treesitter の markdown の parser、nvw と nvim-git-changes の rplugin が読み込まれるかを確かめる（research の要確認）。
+      `nix build` で finalPackage を作り、`nvim --headless -u NORC +'lua print(pcall(require, "snacks"))' +q` などで確かめる。
+      読み込まれなければ、home-manager と同じ plugins の一覧を共有する `pkgs.neovim.override` の派生物を使うと決める。
+    state: "Todo"
+    complexity: "Low"
+    dependencies: []
+    acceptanceCriteria:
+      - "finalPackage を使うか、override の派生物を使うかを決め、確かめたコマンドと結果を spec のブランチの tasks.yaml に記録している"
+    tdd: null
+    estimatedEffort: "1h"
+
+  - id: "task-42"
+    phaseId: "phase-6"
+    title: "checks を home-manager の dotfiles.checks に集める"
+    description: |
+      `modules/home/checks.nix` に `options.dotfiles.checks`（attrsOf package、既定は空）を置き、`modules/home/default.nix` から import する（research の決定 18）。
+      agent-launcher.nix の `agentctlTests` を `dotfiles.checks` に足し、flake.nix の `checks.${targetSystem}` は `homeConfiguration.config.dotfiles.checks` だけを読む。
+      checks の中身はこのタスクでは変えない。`agentLauncher.checks` の option は、ほかに読む所が無ければ消す。
+    state: "Todo"
+    complexity: "Medium"
+    dependencies: []
+    acceptanceCriteria:
+      - "`nix flake check --impure` で走る check の名前と中身が、変える前と同じ（`nix flake show --impure` の checks の一覧を変える前と後で比べている）"
+      - "flake.nix は `dotfiles.checks` だけを読んでいる"
+      - "`agentLauncher.checks` を読む所が残っていない"
+    tdd:
+      red:
+        - "変える前に `nix flake show --impure` の checks の一覧と、`nix eval` で各 check の drvPath を記録する"
+      green:
+        - "option を作り、agentctlTests を移し、flake.nix を書き換える"
+      refactor:
+        - "変えた後の一覧と drvPath が同じことを確かめる"
+    estimatedEffort: "2h"
+
+  - id: "task-43"
+    phaseId: "phase-6"
+    title: "C13: headless Neovim で Lua のテストを走らせる check を足す"
+    description: |
+      neovim.nix から `dotfiles.checks` に、`modules/home/neovim/tests/*.lua` を 1 本ずつ走らせる check を足す（FR-24、research の決定 18）。
+      task-41 で決めた nvim を `--headless -u NORC` で起動し、作業ディレクトリにリポジトリと同じ形（`modules/home/neovim/...`）でファイルを置く。
+      `nativeBuildInputs` に git を入れ、一時的な `HOME` と `GIT_CONFIG_GLOBAL=/dev/null` で走らせる。
+    state: "Todo"
+    complexity: "High"
+    dependencies:
+      - "task-41"
+      - "task-42"
+    acceptanceCriteria:
+      - "`nix flake check --impure` で、links.lua、symbols.lua、worktree.lua の 3 本が走って通る"
+      - "どれか 1 本で `cquit 1` になると check が失敗する（わざと失敗させたテストで確かめ、元に戻している）"
+      - "利用者の HOME と git の設定に触れない"
+      - "新しく `--impure` を要る入力を足していない（NFR-7）"
+    tdd:
+      red:
+        - "わざと失敗する 1 行を tests の 1 本に入れた状態で check を走らせ、check が失敗することを確かめる（確かめたあと元に戻す）"
+      green:
+        - "runCommand で作業ディレクトリを作り、テストを 1 本ずつ走らせる check を書く"
+      refactor:
+        - "テストのファイルの一覧を `builtins.readDir` で作り、テストを足したときに check を変えなくてよい形にする"
+    estimatedEffort: "5h"
+
+  - id: "task-44"
+    phaseId: "phase-6"
+    title: "C1: <leader>wd で ~/.worktrees の worktree を消せるようにする"
+    description: |
+      `worktree.lua` の削除の処理から `/.worktree/` を含むかの検査を外す（FR-23 の読み替え、research の決定 20）。
+      メインかどうかは `git rev-parse --absolute-git-dir` と `--git-common-dir` が同じかどうかで判定し、今の `main_root == root` の検査も残す。
+    state: "Todo"
+    complexity: "Medium"
+    dependencies:
+      - "task-43"
+    acceptanceCriteria:
+      - "`~/.worktrees/{repoName}/{name}` の形の linked worktree を、`<leader>wd` の処理で消せる"
+      - "ふつうのリポジトリと submodule のメインの worktree では、削除を断り、`tcd` で移動しない（NFR-8）"
+      - "回帰テストが `modules/home/neovim/tests/worktree.lua` にあり、task-43 の check で走る"
+    tdd:
+      red:
+        - "`tests/worktree.lua` に、一時的な HOME の下の `.worktrees/repo/feat` に linked worktree を作って削除の処理を呼ぶテストと、メインの worktree（ふつうと submodule）で断るテストを足し、今のコードで前者が失敗することを確かめる"
+      green:
+        - "パスの検査を外し、git-dir と common-dir の比較を足す"
+      refactor:
+        - "コミットの本文に、修正前に失敗したテストを書く"
+    estimatedEffort: "2h"
+
+  - id: "task-45"
+    phaseId: "phase-6"
+    title: "WS-C の L の項目のうち、確かめられた小さなバグを直す"
+    description: "task-40 で「直す」と決めた項目のうち、WS-C の担当のファイルのものだけを、回帰テスト付きで直す（FR-30、FR-31）。Lua のテストは task-43 の check で走る。直す項目が無ければ何もせずに閉じる。"
+    state: "Todo"
+    complexity: "Low"
+    dependencies:
+      - "task-40"
+      - "task-43"
+    acceptanceCriteria:
+      - "直した項目ごとに、修正前に失敗するテスト（Lua は `modules/home/neovim/tests/`、Nix は check の評価）と修正が同じコミットにある"
+    tdd:
+      red:
+        - "直す項目ごとに、症状を再現するテストを足し、失敗することを確かめる"
+      green:
+        - "最小の修正をする"
+      refactor:
+        - "spec のブランチの記録を「直した」に更新する"
+    estimatedEffort: "2h"
+
+  - id: "task-46"
+    phaseId: "phase-6"
+    title: "C2、C3、C6、C12、C17: 使われない設定と定義を消す"
+    description: |
+      次を消す（FR-25）。消す前に `rg` で参照が無いことを確かめる。
+      - C2: flake.nix の allowUnfree の `vim-solarized8`（`terraform` は残す）。
+      - C3: neovim.nix の `eslint_d`。
+      - C6: git.lua の `M.toggle_changed_files_explorer`。
+      - C12: ai-agents.nix の `shared-memory.md` の配置。
+      - C17: flake.nix の使われない `inputs@` の束縛（ホスト名の別名の仕組みは残す）。
+    state: "Todo"
+    complexity: "Low"
+    dependencies:
+      - "task-42"
+    acceptanceCriteria:
+      - "`rg 'vim-solarized8|eslint_d|toggle_changed_files_explorer|shared-memory.md'` がコードと設定から何も返さない"
+      - "消す前の `rg` の結果を、各コミットの本文に書いている"
+      - "`nix flake check --impure` と `darwin-rebuild build` が通る"
+      - "ホスト名の別名の仕組み（flake.nix と lib/outputs.nix）は変えていない"
+    tdd:
+      red:
+        - "消す前に `nix flake check --impure` が通る状態であることを確かめる"
+      green:
+        - "5 つを 1 つずつ別のコミットで消す"
+      refactor:
+        - "なし"
+    estimatedEffort: "1.5h"
+
+  - id: "task-47"
+    phaseId: "phase-6"
+    title: "C4、C14: get_git_root を 1 つにし、which-key の desc の二重登録をやめる"
+    description: "git.lua と worktree.lua の `get_git_root` を 1 つのモジュール（`dotfiles.util` か git.lua）に置いて両方から使い、`util.map` で付けた desc を which-key.lua でもう一度登録しない（FR-26）。キーマップとその説明の表示は変えない。"
+    state: "Todo"
+    complexity: "Low"
+    dependencies:
+      - "task-44"
+    acceptanceCriteria:
+      - "`get_git_root` の定義が 1 つだけになっている"
+      - "which-key の表示に出る説明が、変える前と同じ（headless の Neovim で `require('which-key')` の登録内容か `vim.api.nvim_get_keymap` の desc を比べている）"
+      - "task-43 の check が通る"
+    tdd:
+      red:
+        - "Lua のテストに、変える前のキーマップの desc の一覧を固定するテストを足し、今のコードで通ることを確かめる"
+      green:
+        - "関数を 1 つにし、which-key の二重登録を消す"
+      refactor:
+        - "なし"
+    estimatedEffort: "1.5h"
+
+  - id: "task-48"
+    phaseId: "phase-6"
+    title: "C5: Changed files の picker と explorer の操作を 1 つずつにする"
+    description: "git.lua、snacks.lua、links.lua に重複している Changed files の picker、explorer を閉じる処理、explorer にフォーカスするか開く処理を、それぞれ 1 つの関数にする（FR-26）。コマンドとキーマップは変えない。"
+    state: "Todo"
+    complexity: "Medium"
+    dependencies:
+      - "task-47"
+    acceptanceCriteria:
+      - "3 つの処理の定義がそれぞれ 1 つだけになっている"
+      - "Neovim のコマンドとキーマップの一覧が変わらない"
+      - "task-43 の check が通る"
+    tdd:
+      red:
+        - "Lua のテストに、3 つの処理を呼ぶキーマップとコマンドが存在し、同じ関数につながることを確かめるテストを足す（関数をまとめる前は失敗する）"
+      green:
+        - "関数を 1 つにし、呼ぶ側を書き換える"
+      refactor:
+        - "なし"
+    estimatedEffort: "2.5h"
+
+  - id: "task-49"
+    phaseId: "phase-6"
+    title: "C11: git と home-manager を 1 か所でだけ入れ、nvw の nativeBuildInputs から git を外す"
+    description: "darwin と home-manager の両方で入れている git と home-manager を 1 か所にし、nvw の `nativeBuildInputs` から git を外す（FR-28）。実行時の git は `wrapProgram --prefix PATH` で入るので変わらない。C10 の optimise の設定は変えない。"
+    state: "Todo"
+    complexity: "Low"
+    dependencies:
+      - "task-46"
+    acceptanceCriteria:
+      - "git と home-manager を入れているのが、それぞれ 1 か所だけである"
+      - "`darwin-rebuild build` が通り、`which git` と `home-manager` のコマンドが反映後も使える（build の結果の PATH で確かめる）"
+      - "`nix.optimise.automatic` と `auto-optimise-store` は変えていない"
+    tdd:
+      red:
+        - "変える前の home.packages と environment.systemPackages の git と home-manager の出どころを `nix eval` で記録する"
+      green:
+        - "片方を消し、nvw の nativeBuildInputs から git を外す"
+      refactor:
+        - "なし"
+    estimatedEffort: "1h"
+
+  - id: "task-50"
+    phaseId: "phase-6"
+    title: "workspaceCrate を lib/rust-workspace-crate.nix に移す"
+    description: "agent-launcher.nix の `workspaceCrate` を `lib/rust-workspace-crate.nix` に移し、agent-launcher.nix から import する（research の決定 16）。ビルドの中身は変えない。"
+    state: "Todo"
+    complexity: "Low"
+    dependencies:
+      - "task-42"
+    acceptanceCriteria:
+      - "agentctl、wasm のプラグイン、agentctlTests の drvPath が、変える前と同じ"
+      - "`lib/rust-workspace-crate.nix` は `lib/rust-workspace-source.nix` と同じく、lib を受ける Nix の関数である"
+    tdd:
+      red:
+        - "変える前に agentctl、2 つの wasm、agentctlTests の drvPath を `nix eval` で記録する"
+      green:
+        - "関数を移し、import に書き換える"
+      refactor:
+        - "変えた後の drvPath が同じことを確かめる"
+    estimatedEffort: "1h"
+
+  - id: "task-51"
+    phaseId: "phase-6"
+    title: "C8: nvw と nvim-git-changes のテストを checks で走らせ、パッケージのビルドではテストを走らせない"
+    description: |
+      Rust の check の `cargo test` に `-p nvw -p nvim-git-changes` を足してから、nvim-git-changes を `workspaceCrate "nvim-git-changes" // { doCheck = false; ... }` に書き換え、
+      nvw のパッケージのビルドも `doCheck = false` にする（FR-27、research の決定 6）。doCheck を外すのは、checks に足したのと同じコミットか後にする。nvw の単独ビルドをやめるのは task-55。
+    state: "Todo"
+    complexity: "Medium"
+    dependencies:
+      - "task-42"
+      - "task-50"
+    acceptanceCriteria:
+      - "`nix flake check --impure` のログに、nvw と nvim-git-changes のテストの `Running` の行が出る"
+      - "`darwin-rebuild build` のログに、nvw と nvim-git-changes の `cargo test` が出てこない"
+      - "nvim-git-changes の rplugin の実行ファイルと wrapProgram の PATH は、変える前と同じ"
+      - "どのコミットでも、nvw と nvim-git-changes のテストがどこかで走っている"
+    tdd:
+      red:
+        - "checks に 2 つの crate を足した状態で、nvim-git-changes のテストの 1 本をわざと失敗させ、`nix flake check --impure` が失敗することを確かめる（確かめたあと元に戻す）"
+      green:
+        - "checks に 2 つを足し、そのあと nvim-git-changes を workspaceCrate に書き換えて doCheck を外し、nvw も doCheck を外す"
+      refactor:
+        - "nvim-git-changes の preCheck（git の PATH）を消す。git は check の nativeCheckInputs で入る"
+    estimatedEffort: "2.5h"
+
+  - id: "task-52"
+    phaseId: "phase-6"
+    title: "C9: rplugin の .vim を作る部分を mkRemotePlugin にまとめる"
+    description: |
+      neovim.nix に `mkRemotePlugin { name, host, bin, functions }` を置き、`functions` の各要素（name と sync）から `remote#host#RegisterPlugin` の行を組む（research の決定 17）。
+      nvw と nvim-git-changes はこの関数に値を渡すだけにする。task-43 の check に、`exists('*NvwEnsure')`、`exists('*NvimGitChangesList')`、`exists('*NvimGitChangesHead')` を確かめるテストを足す。
+    state: "Todo"
+    complexity: "Medium"
+    dependencies:
+      - "task-43"
+      - "task-51"
+    acceptanceCriteria:
+      - "生成した 2 つの .vim の中身が、変える前と同じ（空白の違いを除く。`diff -w` で確かめている）"
+      - "headless の Neovim の check で、3 つの関数が登録されていることを確かめている"
+      - "`.vim` を作るヒアドキュメントが 1 つだけになっている"
+    tdd:
+      red:
+        - "3 つの関数の存在を確かめるテストを `modules/home/neovim/tests/` に足し、今の構成で通ることを確かめる（登録を消すと失敗することも一度確かめる）"
+        - "変える前の 2 つの .vim を `nix build` で作って保存する"
+      green:
+        - "mkRemotePlugin を書き、2 つの runCommand を置き換える"
+      refactor:
+        - "変えた後の .vim を保存したものと比べる"
+    estimatedEffort: "2.5h"
+
+  - id: "task-53"
+    phaseId: "phase-6"
+    title: "C15、C16、C18: README とコメントを今の設定に合わせる"
+    description: |
+      - C15: README の `home-manager switch` の手順に `-b backup` を付ける（darwin 側の `backupFileExtension = "backup"` と同じ拡張子）。
+      - C16: Mermaid の表示の節に、確かめた環境（herdr と Ghostty）を書く。Zellij の中で表示できるかは、確かめた場合だけ書く。
+      - C18: agent-launcher.nix の存在しない `.cargo/config.toml` に触れるコメントを消し、README の nix-darwin の URL の表記をそろえる。
+      herdr の設定は変えない（FR-32）。
+    state: "Todo"
+    complexity: "Low"
+    dependencies:
+      - "task-50"
+    acceptanceCriteria:
+      - "README の `home-manager switch` の手順に `-b backup` が付いている"
+      - "Mermaid の節に、確かめた環境が書かれている。確かめていない環境での動作を書いていない"
+      - "`rg 'cargo/config.toml' modules/` が何も返さない"
+      - "nix-darwin の URL の表記が README の中でそろっている"
+    tdd: null
+    estimatedEffort: "1.5h"
+
+  # ---------------------------------------------------------------------------
+  # phase-7: WS-C の取り込み（C7、X3）と PR（WS-A、WS-B のマージ後）
+  # ---------------------------------------------------------------------------
+  - id: "task-54"
+    phaseId: "phase-7"
+    title: "サンドボックスの中で workspace 全体のテストをビルドできるかを確かめる"
+    description: |
+      X3 の前に、作業用のコミット（PR に入れない）で Rust の check の `cargo test` を `--workspace` に変え、`nix flake check --impure` を走らせる（research の要確認）。
+      zellij-tile を含む 2 つのプラグインのテストを、サンドボックスの中でネイティブ（aarch64-darwin）向けにビルドできるかを確かめる。WS-B のマージを待たずに試してよい。
+      ビルドできなければ、足りない nativeBuildInputs を探す。直せないときは、プラグインを `--exclude` する形にすると決める。
+    state: "Todo"
+    complexity: "Medium"
+    dependencies:
+      - "task-51"
+    acceptanceCriteria:
+      - "ビルドできたか、できなければ原因と決めた代わりの手を、spec のブランチの tasks.yaml に記録している"
+      - "作業用のコミットを WS-C のブランチに残していない"
+    tdd: null
+    estimatedEffort: "2h"
+
+  - id: "task-55"
+    phaseId: "phase-7"
+    title: "C7、X4: nvw を workspace のビルドに寄せ、専用の Cargo.lock を消す"
+    description: |
+      WS-A のマージ後に main を取り込み、nvw のパッケージを `workspaceCrate "nvw" // { doCheck = false; ... }` でビルドする（FR-27、research の決定 16）。
+      `packages/nvw/Cargo.lock` を消し、nvw の Cargo.toml の `[lints.clippy]` の写しを `[lints] workspace = true` にする。postInstall の wrapProgram と nvw-rplugin は変えない。
+    state: "Todo"
+    complexity: "Medium"
+    dependencies:
+      - "task-23"
+      - "task-51"
+    acceptanceCriteria:
+      - "`packages/nvw/Cargo.lock` が無い"
+      - "nvw の Cargo.toml が `[lints] workspace = true` で、`cargo clippy --workspace` が通る"
+      - "`darwin-rebuild build` で nvw と nvw-rplugin が作られ、`nvw --help` が動く"
+      - "nvw の src は、ルートの Cargo.lock で解決されている（neovim.nix に nvw 専用の cargoLock が無い）"
+    tdd:
+      red:
+        - "task-52 の check（`exists('*NvwEnsure')`）と nvw のテストが checks で走っていることを確かめる"
+      green:
+        - "nvw を workspaceCrate に書き換え、専用の lock と lints の写しを消す"
+      refactor:
+        - "neovim.nix から nvw の単独の src（fileset）を消す"
+    estimatedEffort: "2.5h"
+
+  - id: "task-56"
+    phaseId: "phase-7"
+    title: "X3、B10: checks の Rust のテストを cargo test --workspace に広げる"
+    description: |
+      WS-B のマージ後に main を取り込み、Rust の check の `cargo test` の `-p` の並びを `--workspace` に置き換える（FR-27、research の決定 15）。
+      `--cfg anodized_panic`、`--target` を付けない自前の checkPhase、`PROPTEST_CASES=24`、`AGENTCTL_REQUIRE_PTY=1` はそのまま使う。
+      check の名前を中身に合わせて変えるなら（例: `rust-workspace`）、ほかに読む所が無いことを確かめる。
+    state: "Todo"
+    complexity: "High"
+    dependencies:
+      - "task-39"
+      - "task-54"
+      - "task-55"
+    acceptanceCriteria:
+      - "`nix flake check --impure` のログに、7 つの crate（agentctl、agentctl-types、nvw、nvim-git-changes、zellij-plugin-kit、zellij-workspaces、agentctl-agents）のテストの `Running` の行が出る"
+      - "kit と 2 つのプラグインのテストが `--cfg anodized_panic` で走っている"
+      - "task-54 でプラグインを `--exclude` すると決めた場合は、外した理由を記録し、別 feature に回している"
+    tdd:
+      red:
+        - "kit のテストの 1 本をわざと失敗させた状態で `nix flake check --impure` を走らせ、check が失敗することを確かめる（確かめたあと元に戻す）"
+      green:
+        - "`-p` の並びを `--workspace` に置き換える"
+      refactor:
+        - "agent-launcher.nix のコメント（agentctl-types を一緒に指定する理由など）を今の中身に合わせる"
+    estimatedEffort: "3h"
+
+  - id: "task-57"
+    phaseId: "phase-7"
+    title: "WS-C を検証して PR を出す"
+    description: "WS-C のブランチで全体の確認をし、PR を出してマージする。"
+    state: "Todo"
+    complexity: "Low"
+    dependencies:
+      - "task-44"
+      - "task-45"
+      - "task-46"
+      - "task-48"
+      - "task-49"
+      - "task-52"
+      - "task-53"
+      - "task-55"
+      - "task-56"
+    acceptanceCriteria:
+      - "`nix flake check --impure` が通り、7 つの crate の Rust のテストと `modules/home/neovim/tests/*.lua` が走っている"
+      - "`darwin-rebuild build` が wasm のプラグインのビルドを含めて通り、そのログに nvw と nvim-git-changes の `cargo test` が出てこない"
+      - "`rg 'vim-solarized8|eslint_d|toggle_changed_files_explorer|shared-memory.md'` がコードと設定から何も返さない"
+      - "差分が WS-C の担当のファイルだけで、`specs/` を含まない"
+      - "PR の本文に、C10 は監査の誤りとして変えなかったこと、herdr などの持ち主の判断が要る項目を変えなかったことを書いている"
+    tdd: null
+    estimatedEffort: "2h"
+
+  # ---------------------------------------------------------------------------
+  # phase-8: 全体の受け入れ確認
+  # ---------------------------------------------------------------------------
+  - id: "task-58"
+    phaseId: "phase-8"
+    title: "main で成功条件をまとめて確かめ、記録を仕上げる"
+    description: "3 つの PR がマージされた main で spec の成功条件を確かめ、spec のブランチの tasks.yaml の記録（ID の行き先、L の項目の結果、残した項目の理由）を仕上げる。"
+    state: "Todo"
+    complexity: "Low"
+    dependencies:
+      - "task-57"
+    acceptanceCriteria:
+      - "`cargo test --workspace` と `cargo clippy --workspace` が通る"
+      - "`find packages -name mod.rs` の結果が `packages/agentctl/tests/common/mod.rs` だけである"
+      - "`nix flake check --impure` と `darwin-rebuild build` が通る"
+      - "消した名前（`Effect::Log`、`Call::Launch`、`session_default`、`OVERLAY`、`vim-solarized8`、`eslint_d`、`toggle_changed_files_explorer`、`shared-memory.md`）を `rg` で探しても、コードと設定から見つからない"
+      - "下の「ID の行き先」の表のすべての行が、直した・範囲から外した・誤りだった・残した、のどれかになっている"
+      - "確度 L の 16 件のすべてに結果が記録されている"
+      - "3 つの PR が WS-A → WS-B → WS-C の順にマージされ、どの PR にも `specs/` の変更が無い"
+    tdd: null
+    estimatedEffort: "1.5h"
+
+totalEstimate: "約 112h（WS-A 約 39.5h、WS-B 約 34h、WS-C 約 37h、全体の確認 1.5h。3 系統を並行すると、最も長い経路は約 50h）"
+
+openQuestions: []
+
+content: |
+  ## Status
+
+  - **Phase:** Planning
+  - **Updated:** 2026-12-04
+
+  ## Summary
+
+  3 つの系統を別々のブランチで並行して進め、WS-A → WS-B → WS-C の順にマージする。
+
+  - **WS-A（phase-1、phase-2）**: まず L の項目を確かめ、agentctl のバグ（A1-A7、A14）を回帰テスト付きで直す。A7 はメインのルートの判定を nvw の lib に 1 つだけ置く形で直す。
+    続けて使われない定義を消し（A12、A13、A18、A19）、重複を寄せ（A8-A11、A14-A17）、worktree のパスの規則を agentctl-types に置く（X1）。最後に PR を出す。
+  - **WS-B（phase-3〜phase-5）**: WS-A と並行して、L の項目と anodized の違反を確かめ、プラグインのバグ（B1、B11-B13）を直し、使われない定義（B5-B8）を消す。
+    続けてテストの部品、PopupRole、Push、Host の順に kit へ寄せる（B9、B3、B14、B2）。WS-A のマージ後に X5 と X1 を取り込み、PR を出す。
+  - **WS-C（phase-6、phase-7）**: 並行して、checks を `dotfiles.checks` に集め、Lua のテストの check を足してから C1 を直す。Nix と Lua の不要な定義を消し、重複を寄せ、
+    nvw と nvim-git-changes のテストを checks に移し、README を直す。WS-A のマージ後に nvw の専用の lock を消し（C7）、WS-B のマージ後に checks を `--workspace` に広げて（X3）、PR を出す。
+  - **phase-8**: main で成功条件をまとめて確かめ、記録を仕上げる。
+
+  ## 記録の書き方
+
+  - この表と「確度 L の項目」の表は、spec のブランチ（`feat/codebase-cleanup-audit`）へのコミットで更新する。実装のブランチと PR には `specs/` を入れない（NFR-10）。
+  - 各タスクを終えたら、`state` を `Done` にし、結果の列を埋める。
+
+  ## ID の行き先
+
+  | ID | 行き先 | タスク | 結果 |
+  | -- | ------ | ------ | ---- |
+  | A1 | 直す（バグ） | task-2 | |
+  | A2 | 直す（バグ） | task-3 | |
+  | A3 | 直す（バグ）。項目は `ignored`。表示は X5 | task-4 | |
+  | A4 | 直す（バグ） | task-5 | |
+  | A5 | 直す（バグ） | task-6 | |
+  | A6 | 直す（バグ） | task-7 | |
+  | A7 | 直す（バグ）。--separate-git-dir の linked worktree ではエラー | task-8 | |
+  | A8 | 寄せる（構造） | task-20 | |
+  | A9 | 寄せる（構造） | task-19 | |
+  | A10 | 寄せる（構造） | task-14 | |
+  | A11 | 寄せる（構造） | task-15 | |
+  | A12 | 消す | task-11 | |
+  | A13 | 消す（variant だけ。CLI は残す） | task-12 | |
+  | A14 | 直す（バグ）と寄せる（構造） | task-9、task-16 | |
+  | A15 | 寄せる（構造） | task-18 | |
+  | A16 | 寄せる（構造） | task-17 | |
+  | A17 | 寄せる（構造） | task-21 | |
+  | A18 | 消す | task-13 | |
+  | A19 | 消す（公開範囲） | task-11 | |
+  | B1 | 直す（バグ） | task-26 | |
+  | B2 | 寄せる（構造） | task-36 | |
+  | B3 | 寄せる（構造） | task-33 | |
+  | B4 | 別 feature（Product Questions の 1） | なし | 範囲外 |
+  | B5 | 消す | task-31 | |
+  | B6 | 消す | task-31 | |
+  | B7 | 消す | task-31 | |
+  | B8 | 消す | task-31 | |
+  | B9 | 寄せる（構造） | task-32、task-34 | |
+  | B10 | checks を広げる | task-51、task-56 | |
+  | B11 | 直す（バグ） | task-27 | |
+  | B12 | 直す（バグ） | task-28 | |
+  | B13 | 直す（バグ） | task-29 | |
+  | B14 | 寄せる（構造） | task-35 | |
+  | B15 | 別 feature（Product Questions の 1） | なし | 範囲外 |
+  | B16 | 別 feature（Product Questions の 1） | なし | 範囲外 |
+  | B17 | 別 feature（Product Questions の 1） | なし | 範囲外 |
+  | C1 | 直す（バグ）。git-dir と common-dir の比較を足す | task-44 | |
+  | C2 | 消す | task-46 | |
+  | C3 | 消す | task-46 | |
+  | C4 | 寄せる（構造） | task-47 | |
+  | C5 | 寄せる（構造） | task-48 | |
+  | C6 | 消す | task-46 | |
+  | C7 | ビルドを寄せる | task-55 | |
+  | C8 | テストを checks に移す | task-50、task-51 | |
+  | C9 | 寄せる（構造） | task-52 | |
+  | C10 | 監査の誤り。dd96b5a が意図して両方を有効にしている。設定は変えない | なし | 誤りだった |
+  | C11 | 寄せる | task-49 | |
+  | C12 | 消す | task-46 | |
+  | C13 | check を足す | task-43 | |
+  | C14 | 寄せる（構造） | task-47 | |
+  | C15 | ドキュメントを直す | task-53 | |
+  | C16 | ドキュメントを直す | task-53 | |
+  | C17 | `inputs@` だけ消す。別名の仕組みは残す | task-46 | |
+  | C18 | コメントとドキュメントを直す | task-53 | |
+  | X1 | 型の用意と乗り換え | task-22、task-38 | |
+  | X2 | `Call::Launch` を消す | task-12 | |
+  | X3 | checks を `--workspace` に広げる | task-56 | |
+  | X4 | nvw の lib の整理と単独ビルドの廃止 | task-8、task-20、task-55 | |
+  | X5 | popup で `ignored` の行を出す | task-37 | |
+
+  ## 確度 L の項目
+
+  | 系統 | 項目 | 確認のタスク | 結果（直した・誤りだった・別 feature に回した） |
+  | ---- | ---- | ------------ | ---------------------------------------------- |
+  | WS-A | `nvim.rs` のソケットのパスが空白を扱えない | task-1 | |
+  | WS-A | `wants_json` が `--` より後ろの `--json` にも一致する | task-1 | |
+  | WS-A | HOME が無いと `pane-cwd` が終了コード 1 になる | task-1 | |
+  | WS-A | `Error::process` が `Kind::Io` を作る | task-1 | |
+  | WS-B | `FocusLease::release` が独自の効果によるフォーカスの移動を見ない | task-24 | |
+  | WS-B | Focus を 2 回受けると lease が上書きされる | task-24 | |
+  | WS-B | popup のボタンの当たり判定が `popup_size()` 基準 | task-24 | |
+  | WS-B | `draw_input` の幅を 1 文字ずつ足している | task-24 | |
+  | WS-B | daemon の `cwds`、`cwd_attempts`、`auto_names` と agents の `highlighted` が増え続ける | task-24 | |
+  | WS-B | 知らない `mode` の既定、`/cache/order` の書き込み方、状態の優先順がそろっていない | task-24 | |
+  | WS-B | kit の内部でしか使わない pub、workspaces の `Layout.now` を読む所が無い | task-24 | |
+  | WS-C | nvw の `wrapProgram --prefix PATH` で素の `pkgs.neovim` が優先されていないか | task-40 | |
+  | WS-C | `prisma-engines` を別に入れる必要があるか | task-40 | |
+  | WS-C | bat、fzf、terraform をシェルで使っているか | task-40 | |
+  | WS-C | `ui.lua` の `apply_transparency()` を先に呼ぶ必要があるか | task-40 | |
+  | WS-C | `nvw/main.rs` の argv[0] による判定が要るか | task-40 | |
+
+  ## 着手前の確認（research の要確認）
+
+  | 確認 | タスク | だめなときの代わりの手 | 結果 |
+  | ---- | ------ | ---------------------- | ---- |
+  | `--cfg anodized_panic` で workspace 全体のテストが通るか | task-25 | 違反を契約の誤りかバグかに分け、WS-B で直す（task-30） | |
+  | finalPackage を `-u NORC` で起動してプラグインが読み込まれるか | task-41 | `pkgs.neovim.override` に同じ plugins を渡す派生物を使う | |
+  | サンドボックスの中でプラグインのテストをネイティブ向けにビルドできるか | task-54 | 足りない nativeBuildInputs を足す。直せなければプラグインを `--exclude` して記録する | |
+
+  ## 残す項目（FR-32）
+
+  | 項目 | 残す理由 |
+  | ---- | -------- |
+  | `agentctl launch` のサブコマンド | README で手動の手順として案内している。不要なのは `Call::Launch` の variant だけ |
+  | herdr の設定（default.nix、ghostty.nix、ui.lua、snacks.lua） | baf5499 で意図して残した可能性があり、使っているかはコードから分からない。Mermaid の表示も herdr と Ghostty を前提にしている |
+  | `:Nvw` と `:WorktreeCreate` | README に載っている入口。消すと外から見える振る舞いが変わる |
+  | `<leader>c` と `<leader>Cf` | README に載っている入口。消すと外から見える振る舞いが変わる |
+  | ホスト名の別名の仕組み（flake.nix、lib/outputs.nix） | 別のホスト名のマシンで使っているかは、このリポジトリだけでは分からない |
+  | worktree の既定の場所（agentctl は `{repo}/.claude/worktrees/{name}`、zellij-workspaces は `~/.worktrees/{repoName}/{name}`） | 既定を寄せるのは振る舞いの変更で、既にある worktree の扱いも決める必要がある。規則は X1 で 1 か所にしたので、寄せるときは 1 行で済む |
+  | `nix.optimise.automatic` と `auto-optimise-store`（C10） | dd96b5a が、Nix 2.34.9 では不具合が直っていることと、以前のパスの重複排除のために、意図して両方を有効にしている |
