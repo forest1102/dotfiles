@@ -105,6 +105,5 @@ pub enum Effect<C, O> {
     MenuFailed { origin: u32 },
     SetPopupSize { width: usize, height: usize },
     ClosePopup,
-    Log(String),
     Ext(O),
 }

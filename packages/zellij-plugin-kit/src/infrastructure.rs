@@ -174,7 +174,6 @@ pub enum Call {
     Pipe { destination: u32, name: String, payload: Option<String> },
     SetPopupSize { width: usize, height: usize },
     CloseSelf,
-    Log(String),
 }
 
 pub fn plan<C: Command, O>(effect: ev::Effect<C, O>) -> Result<Call, O> {
@@ -211,7 +210,6 @@ pub fn plan<C: Command, O>(effect: ev::Effect<C, O>) -> Result<Call, O> {
         E::MenuFailed { origin } => Call::Pipe { destination: origin, name: pipes::MENU_FAILED.into(), payload: None },
         E::SetPopupSize { width, height } => Call::SetPopupSize { width, height },
         E::ClosePopup => Call::CloseSelf,
-        E::Log(message) => Call::Log(message),
         E::Ext(out) => return Err(out),
     })
 }
@@ -242,7 +240,6 @@ pub fn execute(call: Call) {
         Call::Pipe { destination, name, payload } => send(destination, &name, payload),
         Call::SetPopupSize { width, height } => set_popup_size(width, height),
         Call::CloseSelf => close_self(),
-        Call::Log(message) => eprintln!("{message}"),
     }
 }
 
