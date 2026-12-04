@@ -5,7 +5,6 @@ pub type Rgb = (u8, u8, u8);
 
 pub const BASE: Rgb = (25, 23, 36);
 pub const SURFACE: Rgb = (31, 29, 46);
-pub const OVERLAY: Rgb = (38, 35, 58);
 pub const HIGHLIGHT_MED: Rgb = (64, 61, 82);
 pub const HIGHLIGHT_HIGH: Rgb = (82, 79, 103);
 pub const MUTED: Rgb = (110, 106, 134);
@@ -40,26 +39,26 @@ pub fn bg_or_default(color: Option<Rgb>) -> String {
     color.map_or_else(|| "\x1b[49m".to_string(), bg)
 }
 
-/// 2 色の対比（WCAG の相対輝度の比）。Ghostty の `minimum-contrast` は、これが小さい前景色と背景色の組を塗り替える。
-pub fn contrast(a: Rgb, b: Rgb) -> f64 {
-    fn luminance((r, g, b): Rgb) -> f64 {
-        let linear = |c: u8| {
-            let c = f64::from(c) / 255.0;
-            if c <= 0.03928 {
-                c / 12.92
-            } else {
-                ((c + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
-    }
-    let (la, lb) = (luminance(a), luminance(b));
-    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 2 色の対比（WCAG の相対輝度の比）。Ghostty の `minimum-contrast` は、これが小さい前景色と背景色の組を塗り替える。
+    fn contrast(a: Rgb, b: Rgb) -> f64 {
+        fn luminance((r, g, b): Rgb) -> f64 {
+            let linear = |c: u8| {
+                let c = f64::from(c) / 255.0;
+                if c <= 0.03928 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+        }
+        let (la, lb) = (luminance(a), luminance(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
 
     /// Ghostty の `minimum-contrast = 1.1` を下回る組は、端末に色を塗り替えられて見た目が崩れる。
     const MIN_CONTRAST: f64 = 1.1;
