@@ -380,7 +380,9 @@ impl View {
             }
             SidebarCmd::Focus => {
                 let (lease, effects) = FocusLease::acquire(&self.model.layout, &mut self.collapsed);
-                self.lease = Some(lease);
+                // 借りている最中にもう一度借りたときは、最初に借りる前のペインを覚えておく
+                // （今はサイドバーにフォーカスがあるので、新しく求めると戻り先の端末が無い）
+                self.lease.get_or_insert(lease);
                 effects
             }
             // グループと worktree は workspaces が作る

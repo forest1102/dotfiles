@@ -603,6 +603,28 @@ fn borrowing_the_focus_ends_with_escape_back_to_the_previous_pane_or_with_an_act
 }
 
 #[test]
+fn borrowing_the_focus_again_while_the_sidebar_has_it_still_gives_it_back_to_the_first_pane() {
+    let mut view = running();
+    screen(&mut view, 20, 32);
+    view.handle(Event::Sidebar(SidebarCmd::Focus));
+    // Zellij が、フォーカスがサイドバーに移ったことを知らせる
+    let mut own = plugin(9, URL);
+    (own.y, own.is_focused) = (1, true);
+    place(
+        &mut view,
+        "main",
+        9,
+        tabs(1),
+        panes(vec![
+            (0, vec![own, plugin(8, crate::common::WORKSPACES_URL), terminal(10, 32, 0, false)]),
+            (1, vec![terminal(7, 32, 0, false), terminal(8, 32, 5, false)]),
+        ]),
+    );
+    view.handle(Event::Sidebar(SidebarCmd::Focus));
+    assert_effects(view.handle(key(Key::Esc)), vec![Fx::SetSelectable(false), Fx::FocusPane { pane_id: 10 }]);
+}
+
+#[test]
 fn borrowing_the_focus_expands_a_collapsed_sidebar_and_escape_closes_the_picker_before_giving_the_focus_back() {
     let mut view = running();
     view.handle(Event::Sidebar(SidebarCmd::Collapse));

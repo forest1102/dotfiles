@@ -709,6 +709,20 @@ fn borrowing_the_focus_ends_with_escape_back_to_the_previous_pane_or_with_an_act
 }
 
 #[test]
+fn borrowing_the_focus_again_while_the_sidebar_has_it_still_gives_it_back_to_the_first_pane() {
+    let mut view = running(View::default(), 1);
+    screen(&mut view, 20, 32);
+    view.handle(Event::Sidebar(SidebarCmd::Focus));
+    // Zellij が、フォーカスがサイドバーに移ったことを知らせる
+    let mut own = plugin(9, URL);
+    (own.y, own.is_focused) = (1, true);
+    let alone = |id| vec![terminal(id, 32, 0, false)];
+    place(&mut view, "main", 9, tabs(1), panes(vec![(0, vec![own, terminal(10, 32, 0, false)]), (1, alone(11)), (2, alone(12))]));
+    view.handle(Event::Sidebar(SidebarCmd::Focus));
+    assert_effects(view.handle(key(Key::Esc)), vec![Fx::SetSelectable(false), Fx::FocusPane { pane_id: 10 }]);
+}
+
+#[test]
 fn a_tab_in_a_worktree_offers_a_new_tab_in_that_worktree() {
     let mut view = running(View::default(), 1);
     view.handle(places(&[(1, "/r/a", Some("/t/x")), (2, "/r/a", None)]));
