@@ -1,5 +1,4 @@
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 use crate::core::domain::porcelain;
 use crate::core::domain::worktree::{self, Listed};
@@ -13,22 +12,6 @@ impl From<nvw::NvwError> for Error {
 }
 
 pub struct RealGit;
-
-/// リポジトリの `.worktree/init.sh`（依存のインストールなど）。失敗しても worktree は残す。
-fn run_init_script(main_root: &Path, worktree: &Path, branch: &str, base: &str) {
-    let script = main_root.join(".worktree/init.sh");
-    if !script.is_file() {
-        return;
-    }
-    let mut command = Command::new("sh");
-    command.arg(&script).current_dir(worktree).stdin(Stdio::null()).stdout(Stdio::from(std::io::stderr()));
-    command.envs(nvw::init_environment(main_root, worktree, branch, base));
-    match command.status() {
-        Ok(status) if status.success() => {}
-        Ok(status) => eprintln!("agentctl: warning: .worktree/init.sh failed with {status}"),
-        Err(error) => eprintln!("agentctl: warning: failed to run .worktree/init.sh: {error}"),
-    }
-}
 
 fn run(cwd: &Path, args: &[&str]) -> Result<String> {
     Ok(nvw::git_output(cwd, args)?)
@@ -68,7 +51,7 @@ impl Git for RealGit {
     }
 
     fn branch_exists(&self, main_root: &Path, branch: &str) -> bool {
-        succeeds(main_root, &["show-ref", "--verify", "--quiet", &format!("refs/heads/{branch}")])
+        nvw::branch_exists(main_root, branch)
     }
 
     fn add_worktree(&self, main_root: &Path, path: &Path, branch: &str, base: &str) -> Result<()> {
@@ -87,7 +70,12 @@ impl Git for RealGit {
         if succeeds(main_root, &["rev-parse", "--abbrev-ref", &format!("{branch}@{{upstream}}")]) {
             run(main_root, &["branch", "--unset-upstream", branch])?;
         }
-        run_init_script(main_root, path, branch, base);
+        // 失敗しても worktree は残す
+        match nvw::run_init_script(main_root, path, branch, base) {
+            Ok(Some(status)) if !status.success() => eprintln!("agentctl: warning: .worktree/init.sh failed with {status}"),
+            Err(error) => eprintln!("agentctl: warning: failed to run .worktree/init.sh: {error}"),
+            Ok(_) => {}
+        }
         Ok(())
     }
 
