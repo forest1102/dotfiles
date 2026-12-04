@@ -429,3 +429,45 @@ fn deleting_a_session_that_does_not_answer_in_time_is_an_error_not_a_hang() {
 
     assert_gave_up(zellij.delete_session("g"), "delete-session", start);
 }
+
+#[test]
+fn switching_sessions_passes_the_directory_as_one_word_and_the_name_after_the_double_dash() {
+    let world = RealWorld::new();
+    let seen = world.root.join("seen");
+    let body = format!("for a in \"$@\"; do printf '%s\\n' \"$a\" >> '{}'; done", seen.display());
+    let zellij = RealZellij::new(world.script("zellij", &body));
+
+    zellij.switch_session("-odd", Some(&world.root)).unwrap();
+    zellij.switch_session("g", None).unwrap();
+
+    let args = std::fs::read_to_string(&seen).unwrap();
+    let args: Vec<&str> = args.lines().collect();
+    let cwd = format!("--cwd={}", world.root.display());
+    assert_eq!(args[..5], ["action", "switch-session", cwd.as_str(), "--", "-odd"]);
+    assert_eq!(args[5..], ["action", "switch-session", "--", "g"]);
+}
+
+/// 失敗と時間切れのエラーは、呼んだコマンドの名前と（指したなら）セッションを含む。
+#[test]
+fn a_failure_or_a_timeout_names_the_command_and_the_session() {
+    use agentctl_types::Split;
+    let world = RealWorld::new();
+    let failing = RealZellij::new(world.script("zellij", "echo boom >&2; exit 1"));
+    let message = |result: agentctl::core::error::Result<()>| result.unwrap_err().message;
+
+    assert_eq!(message(failing.list_panes("s").map(drop)), "zellij list-panes failed in s: boom");
+    assert_eq!(message(failing.new_pane(None, Split::Right, None)), "zellij new-pane failed: boom");
+    assert_eq!(message(failing.new_tab("t", &world.root, "layout { pane }\n", false).map(drop)), "zellij new-tab failed: boom");
+    assert_eq!(message(failing.pipe(Some("s"), "p", "x")), "zellij pipe failed in s: boom");
+    assert_eq!(message(failing.sessions().map(drop)), "zellij list-sessions failed: boom");
+    assert_eq!(message(failing.create_session("g", &world.root)), "zellij attach --create-background failed: boom");
+    assert_eq!(message(failing.switch_session("g", None)), "zellij action switch-session failed: boom");
+    assert_eq!(message(failing.delete_session("g")), "zellij delete-session failed: boom");
+
+    let stuck = stuck_zellij(&world);
+    assert_eq!(message(stuck.list_panes("s").map(drop)), "zellij list-panes timed out in s");
+    assert_eq!(message(stuck.new_tab("t", &world.root, "layout { pane }\n", false).map(drop)), "zellij new-tab timed out");
+    assert_eq!(message(stuck.pipe(None, "p", "x")), "zellij pipe timed out");
+    assert_eq!(message(stuck.sessions().map(drop)), "zellij list-sessions timed out");
+    assert_eq!(message(stuck.create_session("g", &world.root)), "zellij attach --create-background timed out");
+}
