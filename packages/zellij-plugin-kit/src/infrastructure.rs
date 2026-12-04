@@ -103,11 +103,8 @@ pub fn translate<C: DeserializeOwned, I>(event: &Event, stdout_reason: Option<St
                             is_focused: p.is_focused,
                             is_suppressed: p.is_suppressed,
                             is_floating: p.is_floating,
-                            exited: p.exited,
                             x: p.pane_x,
                             y: p.pane_y,
-                            title: p.title.clone(),
-                            terminal_command: p.terminal_command.clone(),
                             plugin_url: p.plugin_url.clone(),
                         })
                         .collect();

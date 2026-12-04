@@ -20,7 +20,7 @@ pub fn tabs(active: u64) -> Vec<TabRef> {
 }
 
 pub fn terminal(id: u32, x: usize, y: usize, focused: bool) -> PaneRef {
-    PaneRef { id, is_focused: focused, x, y, title: "zsh".into(), ..PaneRef::default() }
+    PaneRef { id, is_focused: focused, x, y, ..PaneRef::default() }
 }
 
 pub fn plugin(id: u32, url: &str) -> PaneRef {

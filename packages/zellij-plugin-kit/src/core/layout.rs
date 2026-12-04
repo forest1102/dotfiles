@@ -17,12 +17,9 @@ pub struct PaneRef {
     pub is_focused: bool,
     pub is_suppressed: bool,
     pub is_floating: bool,
-    pub exited: bool,
     /// レイアウト上の位置（左上が最小）。タブの「最初のペイン」を決めるのに使う。
     pub x: usize,
     pub y: usize,
-    pub title: String,
-    pub terminal_command: Option<String>,
     pub plugin_url: Option<String>,
 }
 
