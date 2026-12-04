@@ -2,6 +2,17 @@
 
 use anodized::spec;
 
+/// remove のエラーと status-check で見せる変更ファイルの最大の件数。
+const MAX_FILES: usize = 10;
+
+/// 変更ファイルのうち、見せる分（先頭から `MAX_FILES` 件まで）。
+#[spec(
+    ensures: |out| out.len() == files.len().min(MAX_FILES) && files.starts_with(out),
+)]
+pub fn shown_files(files: &[String]) -> &[String] {
+    &files[..files.len().min(MAX_FILES)]
+}
+
 /// 変更されたファイルのパス。1 レコードは `XY <path>`。リネームとコピー（X か Y が `R` か `C`）は、
 /// `XY <新しいパス>` のあとに古いパスだけのレコードが続くので、新しいパスだけを返し、古いパスは数えない。
 #[spec(
@@ -38,6 +49,15 @@ mod tests {
     #[test]
     fn a_copy_and_a_rename_in_the_worktree_also_skip_the_old_path() {
         assert_eq!(parse_porcelain_z("C  b.txt\0a.txt\0 R d.txt\0c.txt\0"), ["b.txt", "d.txt"]);
+    }
+
+    #[test]
+    fn at_most_ten_files_are_shown_from_the_start() {
+        let files: Vec<String> = (0..12).map(|n| n.to_string()).collect();
+
+        assert_eq!(shown_files(&files), &files[..10]);
+        assert_eq!(shown_files(&files[..3]), &files[..3]);
+        assert!(shown_files(&[]).is_empty());
     }
 
     #[test]

@@ -5,10 +5,9 @@ use serde::Serialize;
 use super::list::{live_sessions, panes_of};
 use super::{Ctx, Output};
 use crate::core::domain::pane::{panes_to_close, Closing};
+use crate::core::domain::porcelain::shown_files;
 use crate::core::error::{Error, Kind, Result};
 use crate::core::ports::git::Repo;
-
-const MAX_FILES: usize = 10;
 
 #[derive(Serialize)]
 struct RemoveOutput {
@@ -61,7 +60,7 @@ pub fn run(ctx: &Ctx, args: &Input) -> Result<Output> {
         if !files.is_empty() {
             let mut error =
                 Error::new(Kind::Dirty, format!("worktree has uncommitted changes ({} files); use --force to remove anyway", files.len()));
-            error.files = files.into_iter().take(MAX_FILES).collect();
+            error.files = shown_files(&files).to_vec();
             return Err(error);
         }
         if let (true, Some(branch)) = (args.delete_branch, &repo.branch) {
