@@ -71,3 +71,46 @@ impl<Q: PopupQuery> Role<Q::Cmd, Q::In, Q::Out> for PopupRole<Q> {
         &mut self.layout
     }
 }
+
+/// プラグインによらない振る舞い。プラグインの問い合わせ（`PopupQuery`）を使う振る舞いは、各プラグインのテストが見る。
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::event::Key;
+    use crate::testing::{left_click, menu, press_keys, result_of};
+
+    const FROM_PANE: u32 = 9;
+
+    /// 問い合わせの項目を持たない浮動メニュー。
+    struct NoQuery;
+
+    impl PopupQuery for NoQuery {
+        type Cmd = String;
+        type In = ();
+        type Out = ();
+    }
+
+    type Popup = PopupRole<NoQuery>;
+
+    #[test]
+    fn choosing_an_item_returns_it_to_the_view_and_closes_and_escape_closes_without_a_result() {
+        let spec = menu();
+        let mut popup = Popup::new(spec.clone(), FROM_PANE);
+        let effects = press_keys(&mut popup, &[Key::Enter]);
+        assert_eq!(result_of(&effects, FROM_PANE).item, "go");
+        assert_eq!(effects.last(), Some(&Effect::ClosePopup));
+
+        assert_eq!(press_keys(&mut Popup::new(spec.clone(), FROM_PANE), &[Key::Esc]), [Effect::ClosePopup]);
+        let mut clicked = Popup::new(spec, FROM_PANE);
+        assert_eq!(result_of(&clicked.handle(left_click(2, 0)), FROM_PANE).item, "go");
+    }
+
+    #[test]
+    fn the_popup_asks_to_be_drawn_when_it_opens_and_after_a_key_but_not_in_between() {
+        let mut popup = Popup::new(menu(), FROM_PANE);
+        assert!(popup.take_dirty(), "the first draw");
+        assert!(!popup.take_dirty(), "nothing changed since");
+        press_keys(&mut popup, &[Key::Down]);
+        assert!(popup.take_dirty(), "the selection moved");
+    }
+}

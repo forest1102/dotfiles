@@ -1,7 +1,7 @@
 use crate::common::{arrange, sessions, URL};
 use zellij_plugin_kit::core::event::{Event, Key};
 use zellij_plugin_kit::core::role::Role;
-use zellij_plugin_kit::testing::{choose, left_click, press_keys, result_of, right_click, screen};
+use zellij_plugin_kit::testing::{choose, press_keys, result_of, right_click, screen};
 use zellij_workspaces::core::roles::view::View;
 use zellij_workspaces::core::roles::Popup;
 use zellij_workspaces::core::Fx;
@@ -21,19 +21,6 @@ fn view() -> View {
     arrange(&mut view, 1);
     view.handle(sessions(&[], &[]));
     view
-}
-
-#[test]
-fn choosing_an_item_returns_it_to_the_view_and_closes_and_escape_closes_without_a_result() {
-    let (spec, _) = tab_menu(&mut view());
-    let mut popup = Popup::new(spec.clone(), FROM_PANE);
-    let effects = press_keys(&mut popup, &[Key::Enter]);
-    assert_eq!(result_of(&effects, FROM_PANE).item, "switch");
-    assert_eq!(effects.last(), Some(&Fx::ClosePopup));
-
-    assert_eq!(press_keys(&mut Popup::new(spec.clone(), FROM_PANE), &[Key::Esc]), [Fx::ClosePopup]);
-    let mut clicked = Popup::new(spec, FROM_PANE);
-    assert_eq!(result_of(&clicked.handle(left_click(2, 0)), FROM_PANE).item, "switch");
 }
 
 #[test]
@@ -110,14 +97,4 @@ fn the_rename_dialog_shows_the_action_the_name_and_three_buttons_that_save_clear
     let mut cancelled = Popup::new(spec, FROM_PANE);
     dialog(&mut cancelled);
     assert_eq!(clicked(&mut cancelled, "esc cancel"), [Fx::ClosePopup]);
-}
-
-#[test]
-fn the_popup_asks_to_be_drawn_when_it_opens_and_after_a_key_but_not_in_between() {
-    let (spec, _) = tab_menu(&mut view());
-    let mut popup = Popup::new(spec, FROM_PANE);
-    assert!(popup.take_dirty(), "the first draw");
-    assert!(!popup.take_dirty(), "nothing changed since");
-    press_keys(&mut popup, &[Key::Down]);
-    assert!(popup.take_dirty(), "the selection moved");
 }

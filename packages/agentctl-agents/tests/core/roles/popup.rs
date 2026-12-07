@@ -7,7 +7,7 @@ use agentctl_types::{AgentState, Call, StatusCheck};
 use zellij_plugin_kit::core::event::{Event, Key};
 use zellij_plugin_kit::core::popup::{Item, Kind, MenuSpec};
 use zellij_plugin_kit::core::role::Role;
-use zellij_plugin_kit::testing::{left_click, press_keys, result_of, right_click, screen};
+use zellij_plugin_kit::testing::{press_keys, result_of, right_click, screen};
 
 const FROM_PANE: u32 = 9;
 
@@ -24,19 +24,6 @@ fn status(check: &StatusCheck) -> Ev {
         cmd: Cmd::Agentctl(Call::StatusCheck { path: "/work/proj7".into() }),
         result: Ok(serde_json::to_string(check).unwrap()),
     }
-}
-
-#[test]
-fn choosing_a_plain_item_returns_it_to_the_view_and_closes_and_escape_closes_without_a_result() {
-    let (spec, _) = agent_menu(&mut running());
-    let mut popup = Popup::new(spec.clone(), FROM_PANE);
-    let effects = press_keys(&mut popup, &[Key::Enter]);
-    assert_eq!(result_of(&effects, FROM_PANE).item, "focus");
-    assert_eq!(effects.last(), Some(&Fx::ClosePopup));
-
-    assert_eq!(press_keys(&mut Popup::new(spec.clone(), FROM_PANE), &[Key::Esc]), [Fx::ClosePopup]);
-    let mut clicked = Popup::new(spec, FROM_PANE);
-    assert_eq!(result_of(&clicked.handle(left_click(2, 0)), FROM_PANE).item, "focus");
 }
 
 #[test]
@@ -142,14 +129,4 @@ fn the_answer_of_a_command_other_than_the_status_check_is_ignored_and_asks_for_n
     assert!(popup.handle(Event::CmdDone { cmd: Cmd::Agentctl(Call::List), result: Ok("[]".into()) }).is_empty());
     assert!(!popup.take_dirty(), "nothing changed");
     assert!(screen(&mut popup, 20, 40).shows("checking..."), "still waiting for the status check");
-}
-
-#[test]
-fn the_popup_asks_to_be_drawn_when_it_opens_and_after_a_key_but_not_in_between() {
-    let (spec, _) = agent_menu(&mut running());
-    let mut popup = Popup::new(spec, FROM_PANE);
-    assert!(popup.take_dirty(), "the first draw");
-    assert!(!popup.take_dirty(), "nothing changed since");
-    press_keys(&mut popup, &[Key::Down]);
-    assert!(popup.take_dirty(), "the selection moved");
 }
