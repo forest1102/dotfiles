@@ -8,6 +8,8 @@ pub trait Files {
     fn write(&self, path: &Path, text: &str) -> Result<()>;
     /// 実体のパス（シンボリックリンクをたどる）。無ければエラー。
     fn resolve(&self, path: &Path) -> Result<PathBuf>;
+    /// 今のディレクトリを基準にした絶対パス。無くてもよく、シンボリックリンクはたどらない。
+    fn absolute(&self, path: &Path) -> Result<PathBuf>;
     fn is_dir(&self, path: &Path) -> bool;
     fn exists(&self, path: &Path) -> bool;
     fn remove_file(&self, path: &Path);

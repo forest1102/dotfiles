@@ -30,6 +30,10 @@ impl Files for RealFiles {
         fs::canonicalize(path).map_err(|error| Error::io("resolve", path, error))
     }
 
+    fn absolute(&self, path: &Path) -> Result<PathBuf> {
+        std::path::absolute(path).map_err(|error| Error::io("resolve", path, error))
+    }
+
     fn is_dir(&self, path: &Path) -> bool {
         path.is_dir()
     }

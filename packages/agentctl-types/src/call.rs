@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 /// ペインを分ける向き。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
 pub enum Split {
     Right,
     Down,
@@ -43,11 +44,6 @@ pub enum Call {
         path: String,
         cwd: PathBuf,
     },
-    /// `cwd` の HEAD から、新しいブランチの worktree を作る。
-    Launch {
-        cwd: PathBuf,
-        branch: String,
-    },
     /// フォーカス中のペイン `pane_id`（端末にフォーカスが無ければ `None`）を分けて、Claude が今いる worktree で端末を開く。記録が無ければ `fallback_cwd`。
     NewPane {
         split: Split,
@@ -75,19 +71,6 @@ impl Call {
                 argv
             }
             Self::Open { path: target, cwd } => vec![s("agentctl"), s("open"), s("--path"), target.clone(), s("--cwd"), path(cwd)],
-            Self::Launch { cwd, branch } => {
-                vec![
-                    s("agentctl"),
-                    s("launch"),
-                    s("--cwd"),
-                    path(cwd),
-                    s("--target"),
-                    s("child"),
-                    s("--branch"),
-                    branch.clone(),
-                    s("--json"),
-                ]
-            }
             Self::NewPane { split, pane_id, session, fallback_cwd } => {
                 let mut argv = vec![s("agentctl"), s("new-pane"), s("--direction"), s(split.name())];
                 if let Some(pane_id) = pane_id {

@@ -81,6 +81,19 @@ fn the_end_of_another_session_does_not_remove_the_record() {
     assert_eq!(recorded(&world, "main", "3"), Some(("/w/a".into(), Some("outer".into()))));
 }
 
+/// 空の `session_id` は、hook の入力と同じく「無い」とみなす。持ち主の無い記録なので、どのセッションの終わりでも消える。
+#[test]
+fn a_record_with_an_empty_session_id_has_no_owner_and_is_removed_at_the_end_of_any_session() {
+    let world = pane_world();
+    record(&world, r#"{"session_id":"","cwd":"/w/a"}"#);
+    assert_eq!(recorded(&world, "main", "3"), Some(("/w/a".into(), None)));
+
+    world.write(&world.record_file("main", "3"), r#"{"cwd":"/w/a","session_id":""}"#);
+    forget_with(&world, &input_of("s", "/w/a"));
+
+    assert!(!world.exists(&world.record_file("main", "3")));
+}
+
 #[test]
 fn a_record_that_cannot_be_read_is_replaced_by_a_hook_and_removed_at_the_end_of_any_session() {
     let world = pane_world();

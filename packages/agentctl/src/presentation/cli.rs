@@ -75,16 +75,10 @@ pub enum Target {
     Child,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum Direction {
-    Right,
-    Down,
-}
-
 #[derive(Debug, Args)]
 pub struct NewPaneArgs {
     #[arg(long, value_enum)]
-    pub direction: Direction,
+    pub direction: Split,
     /// The terminal pane to split; its recorded directory is used (none: no record).
     #[arg(long)]
     pub pane: Option<u32>,
@@ -225,27 +219,22 @@ pub struct ProjectRemoveArgs {
     pub path: PathBuf,
 }
 
+/// 出せるレイアウトはセッションの既定の 1 つだけなので、`--default` は必須の指定として受け付けるだけで、値は読まない。
 #[derive(Debug, Args)]
-pub struct LayoutArgs {
-    /// The session's default layout (frame for every tab).
-    #[arg(long = "default", required = true)]
-    pub session_default: bool,
-}
+#[command(arg(
+    clap::Arg::new("default")
+        .long("default")
+        .required(true)
+        .action(clap::ArgAction::SetTrue)
+        .help("The session's default layout (frame for every tab)")
+))]
+pub struct LayoutArgs {}
 
 impl From<Target> for usecases::launch::Target {
     fn from(target: Target) -> Self {
         match target {
             Target::New => Self::New,
             Target::Child => Self::Child,
-        }
-    }
-}
-
-impl From<Direction> for Split {
-    fn from(direction: Direction) -> Self {
-        match direction {
-            Direction::Right => Self::Right,
-            Direction::Down => Self::Down,
         }
     }
 }
@@ -266,7 +255,7 @@ impl From<Command> for Request {
             Command::StatusCheck(a) => Request::StatusCheck(usecases::status_check::Input { path: a.path }),
             Command::Open(a) => Request::Open(usecases::open::Input { path: a.path, cwd: a.cwd }),
             Command::NewPane(a) => Request::NewPane(usecases::new_pane::Input {
-                split: a.direction.into(),
+                split: a.direction,
                 pane: a.pane,
                 session: a.session,
                 fallback_cwd: a.fallback_cwd,

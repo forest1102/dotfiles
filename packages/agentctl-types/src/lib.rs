@@ -1,4 +1,4 @@
-//! agentctl とサイドバーが共有する型。serde のみに依存し、wasm32-wasip1 でもビルドできる。
+//! agentctl とサイドバーが共有する型と規則。serde のみに依存し、wasm32-wasip1 でもビルドできる。
 
 use std::path::PathBuf;
 
@@ -45,9 +45,17 @@ pub struct Observation {
 #[serde(default)]
 pub struct StatusCheck {
     pub dirty: bool,
+    /// 変更されたファイルのパス（先頭の数件だけ）。
     pub files: Vec<String>,
+    /// .gitignore されたファイルの数。remove は worktree ごと消すため、件数だけ伝える。0 のときは出さない。
+    #[serde(skip_serializing_if = "is_zero")]
+    pub ignored: usize,
     /// ブランチが無い、または対象外のときは `None`。
     pub branch_merged: Option<bool>,
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -61,6 +69,8 @@ pub struct Project {
 
 mod call;
 pub use call::{Call, Split};
+
+pub mod worktree;
 
 #[cfg(feature = "contract")]
 pub mod contract;

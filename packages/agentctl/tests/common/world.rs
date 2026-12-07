@@ -36,6 +36,7 @@ impl World {
         let root = PathBuf::from("/world");
         let home = root.join("home");
         files.mkdir_p(&home).unwrap();
+        files.set_cwd(&root);
         Self {
             config_file: root.join("config.toml"),
             socket_dir: PathBuf::from("/run/agentctl"),

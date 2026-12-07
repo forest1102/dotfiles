@@ -12,6 +12,12 @@ fn read_table(ctx: &Ctx, path: &Path) -> Result<Table> {
 }
 
 pub fn load(ctx: &Ctx, main_root: Option<&Path>) -> Result<Config> {
+    let config = load_config_files(ctx, main_root)?;
+    Ok(with_user_projects(config, &read_user_projects(ctx)?))
+}
+
+/// 設定ファイル（と、リポジトリの `.agentctl.toml`）だけの設定。利用者が足したプロジェクト（`projects.toml`）は含まない。
+pub fn load_config_files(ctx: &Ctx, main_root: Option<&Path>) -> Result<Config> {
     let mut table = read_table(ctx, ctx.config_file)?;
     if let Some(root) = main_root {
         merge(&mut table, restrict_repo(read_table(ctx, &root.join(".agentctl.toml"))?));
@@ -21,9 +27,13 @@ pub fn load(ctx: &Ctx, main_root: Option<&Path>) -> Result<Config> {
         let expanded = expand_home(&project.path, ctx.home);
         project.path = ctx.files.resolve(&expanded).unwrap_or(expanded);
     }
-    // 利用者が足したプロジェクトは、Nix の設定のあとに並べる（同じパスなら Nix が先に当たる）
-    config.projects.extend(read_user_projects(ctx)?.projects.into_iter().map(|project| Project { source: Source::User, ..project }));
     Ok(config)
+}
+
+/// 利用者が足したプロジェクトを、Nix の設定のあとに並べる（同じパスなら Nix が先に当たる）。
+pub fn with_user_projects(mut config: Config, user: &UserProjects) -> Config {
+    config.projects.extend(user.projects.iter().cloned().map(|project| Project { source: Source::User, ..project }));
+    config
 }
 
 pub fn user_projects_file(ctx: &Ctx) -> PathBuf {

@@ -27,10 +27,10 @@ pub fn run(ctx: &Ctx, input: Input) -> Output {
     match input.action {
         // 同じペインで新しい Claude が起動したのなら、別のセッションの記録は上書きしてよい（入れ子の `claude` には、hooks が付かない）
         Action::Record => {
-            let stdin = ctx.stdin.read_all();
-            match pane_cwd::cwd_of_hook(&stdin) {
+            let hook = pane_cwd::HookInput::parse(&ctx.stdin.read_all());
+            match hook.cwd {
                 Some(cwd) => {
-                    let record = pane_cwd::Record { cwd, session_id: pane_cwd::session_id_of_hook(&stdin) };
+                    let record = pane_cwd::Record { cwd, session_id: hook.session_id };
                     if let Err(error) = ctx.files.write(&file, &record.to_text()) {
                         eprintln!("agentctl: warning: cannot record the directory: {error}");
                     }
@@ -50,7 +50,7 @@ pub fn run(ctx: &Ctx, input: Input) -> Output {
         }
         // 自分のセッションの記録だけ消す。読めない記録は、だれの終わりでも消す
         Action::Forget => {
-            let mine = pane_cwd::session_id_of_hook(&ctx.stdin.read_all());
+            let mine = pane_cwd::HookInput::parse(&ctx.stdin.read_all()).session_id;
             let theirs = ctx.files.read(&file).ok().flatten().and_then(|text| pane_cwd::Record::parse(&text));
             if theirs.is_none_or(|record| record.session_id.is_none() || record.session_id == mine) {
                 ctx.files.remove_file(&file);

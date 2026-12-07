@@ -3,7 +3,7 @@ use std::path::Path;
 use agentctl_types::Split;
 
 use crate::core::domain::groups::SessionInfo;
-pub use crate::core::domain::pane::PaneInfo;
+use crate::core::domain::pane::PaneInfo;
 use crate::core::error::Result;
 
 pub trait Zellij: Sync {

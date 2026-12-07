@@ -6,6 +6,7 @@ use serde::Serialize;
 use super::config;
 use super::list::observe;
 use super::{Ctx, Output};
+use crate::core::domain::config::Detect;
 use crate::core::domain::detect::may_be_claude;
 use crate::core::domain::groups::{summarize, validate_name, SessionInfo};
 use crate::core::error::{Error, Kind, Result};
@@ -74,8 +75,13 @@ pub fn remove(ctx: &Ctx, args: &RemoveInput) -> Result<Output> {
         .iter()
         .find(|session| session.name == args.name)
         .ok_or_else(|| Error::new(Kind::NotFound, format!("no group named {}", args.name)))?;
-    // 画面は読まず、`list-panes` だけで数える。分からないときは、あるものとして断る
-    let names = config::load(ctx, None)?.detect.commands;
+    // 画面は読まず、`list-panes` だけで数える。分からないときは、あるものとして断る。
+    // --force では確認を飛ばすので、設定が読めなくても既定の名前で数えて消す
+    let names = match config::load(ctx, None) {
+        Ok(config) => config.detect.commands,
+        Err(_) if args.force => Detect::default().commands,
+        Err(error) => return Err(error),
+    };
     // 終わったセッションには動いているものが無く、`list-panes` も失敗する
     let panes = if session.exited { Ok(Vec::new()) } else { ctx.zellij.list_panes(&args.name) };
     let running: Vec<String> = panes

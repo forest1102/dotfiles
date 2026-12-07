@@ -356,6 +356,18 @@ fn inside_zellij_it_makes_the_pane_come_back_as_a_plain_shell_in_the_directory()
     assert_eq!(world.zellij.resurrect_commands(), [resurrect(&world, "main", 3, &repo.path)]);
 }
 
+/// アカウントを決めるときと、再開先を宣言するときで、同じディレクトリを 2 回解決しない。
+#[test]
+fn inside_zellij_the_directory_is_resolved_once() {
+    let mut world = World::new();
+    let repo = world.repo("repo");
+    world.in_pane("main", "3");
+
+    started(&world, &repo.path, &["-p"]);
+
+    assert_eq!(world.files.resolves_of(&repo.path), 1);
+}
+
 #[test]
 fn the_directory_to_come_back_in_is_the_real_one_and_the_shell_is_the_configured_one() {
     let mut world = World::new();

@@ -1,7 +1,7 @@
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 
 use clap::Parser;
 use rmpv::Value;
@@ -72,8 +72,38 @@ pub fn sanitize_worktree_name(value: &str) -> String {
     }
 }
 
-pub fn main_root_from_git_common_dir(git_common_dir: &Path) -> Option<PathBuf> {
-    git_common_dir.parent().map(Path::to_path_buf)
+/// `git` に渡すと、今の worktree のルート、git dir、common dir の 3 行を絶対パスで返す引数。
+/// `main_root` に渡す 3 つの値をこの順で読む（後ろに引数を足しても、この 3 行は先頭に来る）。
+pub const REPO_PATHS_ARGS: [&str; 5] = [
+    "rev-parse",
+    "--path-format=absolute",
+    "--show-toplevel",
+    "--git-dir",
+    "--git-common-dir",
+];
+
+/// メインの worktree のルート。`toplevel`、`git_dir`、`common_dir` は `REPO_PATHS_ARGS` の 3 行。
+///
+/// - git dir と common dir が同じなら、メインの worktree の中にいるので `toplevel`。
+/// - 違っていて common dir の名前が `.git` なら、その親（ふつうのリポジトリの linked worktree）。
+///   ここまでは git を余計に起動しない。
+/// - それ以外は、common dir の `core.worktree` から求める（submodule は `.git/modules/<name>` に置かれる）。
+/// - それも無ければ、bare のリポジトリなら今と同じく common dir の親。--separate-git-dir のリポジトリは、
+///   メインの worktree の場所を git dir に残さず git 自身も知らないので、誤ったパスを返さずに `None`。
+pub fn main_root(toplevel: &Path, git_dir: &Path, common_dir: &Path) -> Option<PathBuf> {
+    if git_dir == common_dir {
+        return Some(toplevel.to_path_buf());
+    }
+    if common_dir.file_name() == Some(".git".as_ref()) {
+        return common_dir.parent().map(Path::to_path_buf);
+    }
+    if let Ok(root) = git_output(common_dir, ["rev-parse", "--show-toplevel"]) {
+        return Some(PathBuf::from(root));
+    }
+    let bare = git_output(common_dir, ["rev-parse", "--is-bare-repository"])
+        .is_ok_and(|bare| bare == "true");
+    bare.then(|| common_dir.parent().map(Path::to_path_buf))
+        .flatten()
 }
 
 pub fn worktree_path(main_root: &Path, branch: &str) -> PathBuf {
@@ -134,15 +164,16 @@ pub fn init_environment(
 }
 
 pub fn ensure_worktree(cwd: &Path, branch: &str, base: &str) -> Result<PathBuf, NvwError> {
-    if !git_status(cwd, ["rev-parse", "--show-toplevel"]) {
+    let Ok(paths) = git_output(cwd, REPO_PATHS_ARGS) else {
         return Err(NvwError::new("nvw: not inside a git repository"));
-    }
-
-    let git_common_dir = PathBuf::from(git_output(
-        cwd,
-        ["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )?);
-    let Some(main_root) = main_root_from_git_common_dir(&git_common_dir) else {
+    };
+    let mut lines = paths.lines().map(Path::new);
+    let (Some(toplevel), Some(git_dir), Some(git_common_dir)) =
+        (lines.next(), lines.next(), lines.next())
+    else {
+        return Err(NvwError::new("nvw: not inside a git repository"));
+    };
+    let Some(main_root) = main_root(toplevel, git_dir, git_common_dir) else {
         return Err(NvwError::new(format!(
             "nvw: could not determine main worktree from {}",
             git_common_dir.display()
@@ -151,7 +182,6 @@ pub fn ensure_worktree(cwd: &Path, branch: &str, base: &str) -> Result<PathBuf, 
 
     let worktree_dir = main_root.join(".worktree");
     let worktree_path = worktree_path(&main_root, branch);
-    let init_script = worktree_dir.join("init.sh");
 
     fs::create_dir_all(&worktree_dir).map_err(|error| {
         NvwError::new(format!(
@@ -162,7 +192,14 @@ pub fn ensure_worktree(cwd: &Path, branch: &str, base: &str) -> Result<PathBuf, 
 
     if !worktree_path.exists() {
         add_worktree(cwd, &worktree_path, branch, base)?;
-        run_init_script(&init_script, &main_root, &worktree_path, branch, base);
+        match run_init_script(&main_root, &worktree_path, branch, base) {
+            Ok(Some(status)) if !status.success() => eprintln!(
+                "nvw: warning: .worktree/init.sh failed with exit status {}",
+                status.code().unwrap_or(1)
+            ),
+            Err(error) => eprintln!("nvw: warning: failed to run .worktree/init.sh: {error}"),
+            Ok(_) => {}
+        }
     }
 
     Ok(worktree_path)
@@ -245,9 +282,15 @@ fn normalize_function_args(args: Vec<Value>) -> Vec<Value> {
     args
 }
 
-fn git_status<const N: usize>(cwd: &Path, args: [&str; N]) -> bool {
+/// `branch` のローカルの枝があるか（`worktree_add_args` の `branch_exists`）。agentctl と共有する。
+pub fn branch_exists(cwd: &Path, branch: &str) -> bool {
     Command::new("git")
-        .args(args)
+        .args([
+            "show-ref",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{branch}"),
+        ])
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -282,14 +325,9 @@ fn add_worktree(
     branch: &str,
     base: &str,
 ) -> Result<(), NvwError> {
-    let branch_ref = format!("refs/heads/{branch}");
-    let branch_exists = git_status(
-        cwd,
-        ["show-ref", "--verify", "--quiet", branch_ref.as_str()],
-    );
     let output = Command::new("git")
         .args(worktree_add_args(
-            branch_exists,
+            branch_exists(cwd, branch),
             worktree_path,
             branch,
             base,
@@ -308,37 +346,28 @@ fn add_worktree(
     }
 }
 
-fn run_init_script(
-    init_script: &Path,
+/// リポジトリの `.worktree/init.sh`（依存のインストールなど）を、新しい worktree で走らせる。agentctl と共有する。
+/// 標準入力は渡さない（rplugin の標準入力は RPC の通り道）。標準出力は、nvw は RPC の応答に、agentctl は JSON に使うので、
+/// スクリプトの出力は標準エラーへ回す。スクリプトが無ければ `Ok(None)`。失敗しても worktree は残すので、知らせ方は呼ぶ側が決める。
+pub fn run_init_script(
     main_root: &Path,
     worktree_path: &Path,
     branch: &str,
     base: &str,
-) {
+) -> std::io::Result<Option<ExitStatus>> {
+    let init_script = main_root.join(".worktree/init.sh");
     if !init_script.is_file() {
-        return;
+        return Ok(None);
     }
 
-    let mut command = Command::new("sh");
-    command.arg(init_script).current_dir(worktree_path);
-    // 標準出力は JSON / msgpack RPC の応答に使うため、スクリプトの出力は標準エラーへ回す
-    command.stdout(Stdio::from(std::io::stderr()));
-    for (key, value) in init_environment(main_root, worktree_path, branch, base) {
-        command.env(key, value);
-    }
-
-    match command.status() {
-        Ok(status) if status.success() => {}
-        Ok(status) => {
-            eprintln!(
-                "nvw: warning: .worktree/init.sh failed with exit status {}",
-                status.code().unwrap_or(1)
-            );
-        }
-        Err(error) => {
-            eprintln!("nvw: warning: failed to run .worktree/init.sh: {error}");
-        }
-    }
+    Command::new("sh")
+        .arg(init_script)
+        .current_dir(worktree_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(std::io::stderr()))
+        .envs(init_environment(main_root, worktree_path, branch, base))
+        .status()
+        .map(Some)
 }
 
 fn command_error(fallback: &str, stderr: &[u8]) -> NvwError {
