@@ -41,8 +41,8 @@ pub enum Incoming {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Outgoing {
     QueryCwd { pane_id: u32 },
-    PushRepos { to: Vec<u32>, json: String },
-    PushFolds { to: Vec<u32>, json: String },
+    /// `json` を、pipe の `name`（`pipes::REPOS`、`pipes::FOLDS`、`pipes::SESSIONS`）で `to` の各 view に配る。
+    Push { to: Vec<u32>, name: &'static str, json: String },
     /// 自分の操作で `name` の開き具合を変えたことを `/cache` の保存内容に反映する（`Default` は、開くも畳むも外す）。
     /// 読み直した内容にこの 1 件だけを足して書く（全体を書き戻さない）。読めない内容のときは書かない。
     SetFold { name: String, fold: model::Fold },
@@ -56,8 +56,6 @@ pub enum Outgoing {
     QuerySession,
     /// セッションの git の場所を、保存内容から忘れる（消えたセッションと、名前を変える前の名前）。
     ForgetPlaces { names: Vec<String> },
-    /// 走査で変わった一覧（`Incoming::Sessions` と同じ内容の JSON）を、他の view に配る。
-    PushSessions { to: Vec<u32>, json: String },
     /// `get_session_list()` でセッションを走査し直し、`Incoming::SessionScan` で返す。Zellij 0.46 は他のセッションを自分では走査しない。
     RefreshSessions,
     SwitchSessionWithLayout { name: String, cwd: Option<std::path::PathBuf>, layout: String },

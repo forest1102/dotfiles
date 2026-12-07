@@ -9,7 +9,7 @@ use zellij_plugin_kit::core::role::Role;
 use crate::core::cmd::{git_place, Cmd};
 use crate::core::model::{Model, Place, Repos, SavedRepos};
 use crate::core::roles::REFRESH_SECS;
-use crate::core::{Ev, Fx, Incoming, Outgoing};
+use crate::core::{pipes, Ev, Fx, Incoming, Outgoing};
 
 /// cwd の問い合わせを試す最大回数（最初の 1 回と、タイマーでの再試行）。
 const CWD_ATTEMPTS: u8 = 5;
@@ -132,7 +132,7 @@ impl Daemon {
         let json = serde_json::to_string(&pushed).unwrap_or_default();
         let to = self.pushed.plan(&json, self.model.layout.siblings(crate::core::WASM));
         if !to.is_empty() {
-            effects.push(Fx::Ext(Outgoing::PushRepos { to, json }));
+            effects.push(Fx::Ext(Outgoing::Push { to, name: pipes::REPOS, json }));
         }
         effects
     }

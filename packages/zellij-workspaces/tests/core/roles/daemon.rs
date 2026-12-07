@@ -9,7 +9,7 @@ use zellij_workspaces::core::cmd::Cmd;
 use zellij_workspaces::core::model::{Place, Repos};
 use zellij_workspaces::core::roles::daemon::Daemon;
 use zellij_workspaces::core::roles::REFRESH_SECS;
-use zellij_workspaces::core::{Fx, Incoming, Outgoing};
+use zellij_workspaces::core::{pipes, Fx, Incoming, Outgoing};
 
 const VIEW_URL: &str = "file:/x/zellij-workspaces.wasm";
 
@@ -51,12 +51,20 @@ fn cwd(pane_id: u32, dir: &str) -> Event<Cmd, Incoming> {
     Event::Ext(Incoming::Cwd { pane_id, cwd: dir.into() })
 }
 
+/// 配る pipe の名前は、他の view（別のバージョンの wasm のこともある）と合わせる約束なので変えない。
+#[test]
+fn the_names_of_the_pipes_shared_with_the_other_views_stay_the_same() {
+    assert_eq!(pipes::REPOS, "workspaces-repos");
+    assert_eq!(pipes::FOLDS, "workspaces-folds");
+    assert_eq!(pipes::SESSIONS, "workspaces-sessions");
+}
+
 /// view に配った内容（宛先と、配った全体）。
 fn pushed(effects: &[Fx]) -> Vec<(Vec<u32>, Repos)> {
     effects
         .iter()
         .filter_map(|effect| match effect {
-            Fx::Ext(Outgoing::PushRepos { to, json }) => Some((to.clone(), serde_json::from_str(json).unwrap())),
+            Fx::Ext(Outgoing::Push { to, name: pipes::REPOS, json }) => Some((to.clone(), serde_json::from_str(json).unwrap())),
             _ => None,
         })
         .collect()

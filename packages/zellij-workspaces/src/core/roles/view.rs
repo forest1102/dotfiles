@@ -16,7 +16,7 @@ use crate::core::model::{ensure_current, keep_live, validate_group_name, Fold, F
 use crate::core::roles::REFRESH_SECS;
 use crate::core::tree::{build, GroupLine, Row, TabLine};
 use crate::core::worktree::{self, Job};
-use crate::core::{Ev, Fx, Incoming, Outgoing};
+use crate::core::{pipes, Ev, Fx, Incoming, Outgoing};
 
 /// 追加の走査までの秒数。`NewTabIn`・kill・delete のあと、残した group の消失を確かめるときに使う。
 /// 他のセッションのメタデータは 1 秒ほどに 1 回しか書かれないので、すぐの走査では変化が見えないことがある。
@@ -1086,7 +1086,7 @@ impl View {
         let json = serde_json::to_string(&self.folds()).unwrap_or_default();
         let to = self.pushed.plan(&json, self.model.layout.siblings(crate::core::WASM));
         if !to.is_empty() {
-            effects.push(Fx::Ext(Outgoing::PushFolds { to, json }));
+            effects.push(Fx::Ext(Outgoing::Push { to, name: pipes::FOLDS, json }));
         }
         effects
     }
@@ -1110,7 +1110,7 @@ impl View {
             let _ = self.pushed.plan(&json, self.model.layout.siblings(crate::core::WASM));
         } else if theirs < mine && self.seq > 0 && self.model.layout.own_id.is_some_and(|own| own != folds.sender) {
             let json = serde_json::to_string(&self.folds()).unwrap_or_default();
-            effects.push(Fx::Ext(Outgoing::PushFolds { to: vec![folds.sender], json }));
+            effects.push(Fx::Ext(Outgoing::Push { to: vec![folds.sender], name: pipes::FOLDS, json }));
         }
         effects
     }
@@ -1190,7 +1190,7 @@ impl View {
         if let Some(json) = json {
             let to = self.model.layout.siblings(crate::core::WASM);
             if !to.is_empty() {
-                effects.push(Fx::Ext(Outgoing::PushSessions { to, json }));
+                effects.push(Fx::Ext(Outgoing::Push { to, name: pipes::SESSIONS, json }));
             }
         }
         effects

@@ -19,13 +19,13 @@ use zellij_workspaces::core::model::{Fold, Folds, Group, Place, Repos, SavedFold
 use zellij_workspaces::core::roles::view::View;
 use zellij_workspaces::core::roles::Popup;
 use zellij_workspaces::core::worktree::Job;
-use zellij_workspaces::core::{Ev, Fx, Incoming, Outgoing};
+use zellij_workspaces::core::{pipes, Ev, Fx, Incoming, Outgoing};
 
 /// 開き具合を配る・保存する効果を除いた、実際の操作。
 fn acts(effects: Vec<Fx>) -> Vec<Fx> {
     effects
         .into_iter()
-        .filter(|fx| !matches!(fx, Fx::Ext(Outgoing::PushFolds { .. } | Outgoing::SetFold { .. } | Outgoing::RefreshSessions)))
+        .filter(|fx| !matches!(fx, Fx::Ext(Outgoing::Push { name: pipes::FOLDS, .. } | Outgoing::SetFold { .. } | Outgoing::RefreshSessions)))
         .collect()
 }
 
@@ -1314,7 +1314,7 @@ fn pushed(effects: &[Fx]) -> Vec<(Vec<u32>, Folds)> {
     effects
         .iter()
         .filter_map(|fx| match fx {
-            Fx::Ext(Outgoing::PushFolds { to, json }) => Some((to.clone(), serde_json::from_str(json).expect("folds json"))),
+            Fx::Ext(Outgoing::Push { to, name: pipes::FOLDS, json }) => Some((to.clone(), serde_json::from_str(json).expect("folds json"))),
             _ => None,
         })
         .collect()
@@ -1989,14 +1989,14 @@ fn a_changed_scan_is_pushed_to_the_other_views_and_they_show_it_without_waiting_
     let pushes: Vec<(Vec<u32>, String)> = effects
         .iter()
         .filter_map(|fx| match fx {
-            Fx::Ext(Outgoing::PushSessions { to, json }) => Some((to.clone(), json.clone())),
+            Fx::Ext(Outgoing::Push { to, name: pipes::SESSIONS, json }) => Some((to.clone(), json.clone())),
             _ => None,
         })
         .collect();
     assert_eq!(pushes.len(), 1);
     assert_eq!(pushes[0].0, [8]);
     // 同じ一覧の走査は配らない
-    assert!(!a.handle(fresh()).iter().any(|fx| matches!(fx, Fx::Ext(Outgoing::PushSessions { .. }))));
+    assert!(!a.handle(fresh()).iter().any(|fx| matches!(fx, Fx::Ext(Outgoing::Push { name: pipes::SESSIONS, .. }))));
 
     // 受け取る側（走査の結果が戻ってくるのを待っていない view）は、`SessionUpdate` と同じに取り込む
     let (groups, tabs): (Vec<zellij_workspaces::core::model::Group>, std::collections::BTreeMap<String, Vec<zellij_workspaces::core::model::SessionTab>>) =
@@ -2032,7 +2032,7 @@ fn a_live_group_that_one_scan_misses_or_calls_exited_stays_as_it_was_and_nothing
         assert!(!view.take_dirty());
         assert!(effects.contains(&Fx::SetTimeout(1.5)), "a confirming scan is scheduled: {effects:?}");
         assert!(!forgot(&effects));
-        assert!(!effects.iter().any(|fx| matches!(fx, Fx::Ext(Outgoing::PushSessions { .. }))), "nothing is pushed to the others");
+        assert!(!effects.iter().any(|fx| matches!(fx, Fx::Ext(Outgoing::Push { name: pipes::SESSIONS, .. }))), "nothing is pushed to the others");
         // 予約した確かめの走査では、生きている
         view.handle(Event::Timer);
         let effects = view.handle(standard_sessions());
@@ -2104,7 +2104,7 @@ fn forgetting_a_name_is_shared_with_the_other_views_and_a_later_toggle_does_not_
     let listing = confirmed
         .iter()
         .find_map(|fx| match fx {
-            Fx::Ext(Outgoing::PushSessions { json, .. }) => Some(json.clone()),
+            Fx::Ext(Outgoing::Push { name: pipes::SESSIONS, json, .. }) => Some(json.clone()),
             _ => None,
         })
         .expect("the confirmed listing is pushed");
@@ -2178,7 +2178,7 @@ fn a_group_that_is_kept_while_its_removal_is_unconfirmed_keeps_its_fold_state() 
 }
 
 fn pushes_sessions(effects: &[Fx]) -> bool {
-    effects.iter().any(|fx| matches!(fx, Fx::Ext(Outgoing::PushSessions { .. })))
+    effects.iter().any(|fx| matches!(fx, Fx::Ext(Outgoing::Push { name: pipes::SESSIONS, .. })))
 }
 
 #[test]

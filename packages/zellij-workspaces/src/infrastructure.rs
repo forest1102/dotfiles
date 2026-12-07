@@ -260,15 +260,8 @@ impl Plugin {
                         follow_up.push(Ev::Ext(Incoming::Cwd { pane_id, cwd }));
                     }
                 }
-                Some(Outgoing::PushRepos { to, json }) => {
-                    for id in to {
-                        zellij_plugin_kit::infrastructure::send(id, pipes::REPOS, Some(json.clone()));
-                    }
-                }
-                Some(Outgoing::PushFolds { to, json }) => {
-                    for id in to {
-                        zellij_plugin_kit::infrastructure::send(id, pipes::FOLDS, Some(json.clone()));
-                    }
+                Some(Outgoing::Push { to, name, json }) => {
+                    to.into_iter().for_each(|id| zellij_plugin_kit::infrastructure::send(id, name, Some(json.clone())))
                 }
                 Some(Outgoing::SetFold { name, fold }) => set_fold_in_file(Path::new(CACHE_DIR), &name, fold, &writer_tag()),
                 Some(Outgoing::MarkVisited { name }) => mark_visited_in_file(Path::new(CACHE_DIR), &name, &writer_tag()),
@@ -280,11 +273,6 @@ impl Plugin {
                     follow_up.extend(current.map(|session| Ev::Ext(Incoming::CurrentSession(session.name))));
                 }
                 Some(Outgoing::ForgetPlaces { names }) => forget_places(Path::new(CACHE_DIR), &names, &writer_tag()),
-                Some(Outgoing::PushSessions { to, json }) => {
-                    for id in to {
-                        zellij_plugin_kit::infrastructure::send(id, pipes::SESSIONS, Some(json.clone()));
-                    }
-                }
                 // 他のセッションのタブには、そのセッションの daemon が保存した git の場所を付ける。view が忘れる名前を決められるよう、保存内容も渡す
                 Some(Outgoing::RefreshSessions) => {
                     let places = read_saved_places(Path::new(CACHE_DIR));
