@@ -4,9 +4,8 @@ use std::path::{Path, PathBuf};
 use zellij_plugin_kit::core::badges::{self, Badges};
 use zellij_plugin_kit::core::event::Event as Ev;
 use zellij_plugin_kit::core::popup::popup_config;
-use zellij_plugin_kit::core::role::Role;
-use zellij_plugin_kit::infrastructure::{apply, granted_once, popup_denied, translate, translate_pipe, unix_now_ms};
-use zellij_plugin_kit::presentation::Draw;
+use zellij_plugin_kit::infrastructure::host::{Pane, PluginDef};
+use zellij_plugin_kit::infrastructure::translate_pipe;
 use zellij_tile::prelude::*;
 
 use crate::core::cmd::Cmd;
@@ -14,21 +13,8 @@ use crate::core::model::{attach_places, sessions_from, Fold, Group, LiveSession,
 use crate::core::roles::{bar::Bar, daemon::Daemon, view::View, Mode, Popup};
 use crate::core::{pipes, Incoming, Outgoing};
 
-/// API を足すときは、Zellij の `zellij-server/src/plugins/zellij_exports.rs`（`required_permission`）の対応表で要る権限を確かめる。
-const PERMISSIONS: [PermissionType; 4] = [
-    PermissionType::ReadApplicationState,
-    PermissionType::ChangeApplicationState,
-    PermissionType::RunCommands,
-    // plugin id を指定した送信（浮動メニューの結果、daemon が配るリポジトリ）に要る
-    PermissionType::MessageAndLaunchOtherPlugins,
-];
-
-/// 役と、その描画。
-pub trait Pane: Role<Cmd, Incoming, Outgoing> + Draw {}
-impl<T: Role<Cmd, Incoming, Outgoing> + Draw> Pane for T {}
-
 /// 設定の `mode` から役を作る。浮動メニューは内容と呼び出し元が要る。
-pub fn build(mode: Mode, config: &BTreeMap<String, String>) -> Option<Box<dyn Pane>> {
+pub fn build(mode: Mode, config: &BTreeMap<String, String>) -> Option<Box<dyn Pane<Cmd, Incoming, Outgoing>>> {
     Some(match mode {
         Mode::View => Box::new(View::new(config)),
         Mode::Daemon => Box::<Daemon>::default(),
@@ -38,14 +24,6 @@ pub fn build(mode: Mode, config: &BTreeMap<String, String>) -> Option<Box<dyn Pa
             Box::new(Popup::new(spec, origin))
         }
     })
-}
-
-#[derive(Default)]
-pub struct Plugin {
-    role: Option<Box<dyn Pane>>,
-    mode: Option<Mode>,
-    origin: Option<u32>,
-    started: bool,
 }
 
 fn subscriptions(mode: Mode) -> Vec<EventType> {
@@ -86,6 +64,19 @@ const PLACES_FILE: &str = "places.json";
 /// 保存した開き具合を読む。ファイルがなくても、読めなくても `None`。
 fn read_saved_folds(dir: &Path) -> Option<SavedFolds> {
     serde_json::from_str(&std::fs::read_to_string(dir.join(FOLDS_FILE)).ok()?).ok()
+}
+
+/// 起動時に役へ渡すもの。view には、前の開き具合を番号 0 の初期値として渡す。セッション内で配られる新しい内容があれば、そちらが勝つ。
+/// Zellij はセッションに入るたびに plugin を起動し直す。view と daemon には前に分かった git の場所も渡し、問い直すあいだも同じ形で描く
+fn on_load_from(mode: Mode, dir: &Path) -> Vec<crate::core::Ev> {
+    let mut events = Vec::new();
+    if mode == Mode::View {
+        events.extend(read_saved_folds(dir).map(|saved| Ev::Ext(Incoming::SavedFolds(saved))));
+    }
+    if matches!(mode, Mode::View | Mode::Daemon) {
+        events.push(Ev::Ext(Incoming::SavedPlaces(read_saved_places(dir))));
+    }
+    events
 }
 
 /// 一時ファイルに書いてから改名して、読む側が書きかけを見ないようにする。失敗は無視する。
@@ -250,126 +241,106 @@ fn translate_pipe_own(name: &str, payload: Option<&str>) -> Option<crate::core::
     }
 }
 
-impl Plugin {
-    fn run(&mut self, effects: Vec<crate::core::Fx>) -> Vec<crate::core::Ev> {
-        let mut follow_up = Vec::new();
-        for effect in effects {
-            match apply(effect) {
-                Some(Outgoing::QueryCwd { pane_id }) => {
-                    if let Ok(cwd) = get_pane_cwd(PaneId::Terminal(pane_id)) {
-                        follow_up.push(Ev::Ext(Incoming::Cwd { pane_id, cwd }));
-                    }
-                }
-                Some(Outgoing::Push { to, name, json }) => {
-                    to.into_iter().for_each(|id| zellij_plugin_kit::infrastructure::send(id, name, Some(json.clone())))
-                }
-                Some(Outgoing::SetFold { name, fold }) => set_fold_in_file(Path::new(CACHE_DIR), &name, fold, &writer_tag()),
-                Some(Outgoing::MarkVisited { name }) => mark_visited_in_file(Path::new(CACHE_DIR), &name, &writer_tag()),
-                Some(Outgoing::ForgetFolds { names }) => forget_in_file(Path::new(CACHE_DIR), &names, &writer_tag()),
-                Some(Outgoing::SavePlaces { session, repos }) => save_places(Path::new(CACHE_DIR), &session, repos, &writer_tag()),
-                Some(Outgoing::QuerySession) => {
-                    let current =
-                        get_session_list().ok().and_then(|snapshot| snapshot.live_sessions.into_iter().find(|s| s.is_current_session));
-                    follow_up.extend(current.map(|session| Ev::Ext(Incoming::CurrentSession(session.name))));
-                }
-                Some(Outgoing::ForgetPlaces { names }) => forget_places(Path::new(CACHE_DIR), &names, &writer_tag()),
-                // 他のセッションのタブには、そのセッションの daemon が保存した git の場所を付ける。view が忘れる名前を決められるよう、保存内容も渡す
-                Some(Outgoing::RefreshSessions) => {
-                    let places = read_saved_places(Path::new(CACHE_DIR));
-                    follow_up.push(Ev::Ext(match get_session_list() {
-                        Ok(snapshot) => {
-                            let (groups, mut tabs) = sessions_of(&snapshot.live_sessions, &snapshot.resurrectable_sessions);
-                            attach_places(&mut tabs, &places);
-                            Incoming::SessionScan { groups, tabs }
-                        }
-                        Err(_) => Incoming::SessionScanFailed,
-                    }));
-                    follow_up.push(Ev::Ext(Incoming::SavedPlaces(places)));
-                }
-                Some(Outgoing::SwitchSessionWithLayout { name, cwd, layout }) => {
-                    switch_session_with_layout(Some(&name), LayoutInfo::File(layout, LayoutMetadata::default()), cwd);
-                }
-                // 答えられなかったペインは入れない（知らされた cwd があれば、view がそちらで判断する）
-                Some(Outgoing::QueryPaneCwds { root, pane_ids, force }) => {
-                    let cwds = pane_ids.into_iter().filter_map(|id| get_pane_cwd(PaneId::Terminal(id)).ok().map(|cwd| (id, cwd))).collect();
-                    follow_up.push(Ev::Ext(Incoming::PaneCwds { root, cwds, force }));
-                }
-                Some(Outgoing::ClosePanes { pane_ids }) => {
-                    for id in pane_ids {
-                        close_terminal_pane(id);
-                    }
-                }
-                None => {}
+/// kit が実行しない、このプラグインの効果を実行する。答えがあれば、役に渡すイベントで返す。
+fn run(out: Outgoing) -> Option<crate::core::Ev> {
+    match out {
+        Outgoing::QueryCwd { pane_id } => get_pane_cwd(PaneId::Terminal(pane_id)).ok().map(|cwd| Ev::Ext(Incoming::Cwd { pane_id, cwd })),
+        Outgoing::Push { to, name, json } => {
+            to.into_iter().for_each(|id| zellij_plugin_kit::infrastructure::send(id, name, Some(json.clone())));
+            None
+        }
+        Outgoing::SetFold { name, fold } => {
+            set_fold_in_file(Path::new(CACHE_DIR), &name, fold, &writer_tag());
+            None
+        }
+        Outgoing::MarkVisited { name } => {
+            mark_visited_in_file(Path::new(CACHE_DIR), &name, &writer_tag());
+            None
+        }
+        Outgoing::ForgetFolds { names } => {
+            forget_in_file(Path::new(CACHE_DIR), &names, &writer_tag());
+            None
+        }
+        Outgoing::SavePlaces { session, repos } => {
+            save_places(Path::new(CACHE_DIR), &session, repos, &writer_tag());
+            None
+        }
+        Outgoing::QuerySession => {
+            let current = get_session_list().ok().and_then(|snapshot| snapshot.live_sessions.into_iter().find(|s| s.is_current_session));
+            current.map(|session| Ev::Ext(Incoming::CurrentSession(session.name)))
+        }
+        Outgoing::ForgetPlaces { names } => {
+            forget_places(Path::new(CACHE_DIR), &names, &writer_tag());
+            None
+        }
+        // 他のセッションのタブには、そのセッションの daemon が保存した git の場所を付ける。
+        // 走査のたびに保存内容（`SavedPlaces`）も view に渡したいが、`run` が返せるイベントは 1 つなので、今は渡していない
+        Outgoing::RefreshSessions => Some(Ev::Ext(match get_session_list() {
+            Ok(snapshot) => {
+                let places = read_saved_places(Path::new(CACHE_DIR));
+                let (groups, mut tabs) = sessions_of(&snapshot.live_sessions, &snapshot.resurrectable_sessions);
+                attach_places(&mut tabs, &places);
+                Incoming::SessionScan { groups, tabs }
             }
+            Err(_) => Incoming::SessionScanFailed,
+        })),
+        Outgoing::SwitchSessionWithLayout { name, cwd, layout } => {
+            switch_session_with_layout(Some(&name), LayoutInfo::File(layout, LayoutMetadata::default()), cwd);
+            None
         }
-        follow_up
-    }
-
-    fn dispatch(&mut self, event: crate::core::Ev) -> bool {
-        let mut queue = vec![event];
-        let mut dirty = false;
-        while let Some(event) = queue.pop() {
-            let Some(mut role) = self.role.take() else { return dirty };
-            role.layout_mut().now = unix_now_ms() / 1000;
-            let effects = role.handle(event);
-            dirty |= role.take_dirty();
-            self.role = Some(role);
-            queue.extend(self.run(effects));
+        // 答えられなかったペインは入れない（知らされた cwd があれば、view がそちらで判断する）
+        Outgoing::QueryPaneCwds { root, pane_ids, force } => {
+            let cwds = pane_ids.into_iter().filter_map(|id| get_pane_cwd(PaneId::Terminal(id)).ok().map(|cwd| (id, cwd))).collect();
+            Some(Ev::Ext(Incoming::PaneCwds { root, cwds, force }))
         }
-        dirty
+        Outgoing::ClosePanes { pane_ids } => {
+            for id in pane_ids {
+                close_terminal_pane(id);
+            }
+            None
+        }
     }
 }
 
-impl ZellijPlugin for Plugin {
-    fn load(&mut self, configuration: BTreeMap<String, String>) {
-        let mode = Mode::from_config(configuration.get("mode").map(String::as_str));
-        self.mode = Some(mode);
-        self.origin = configuration.get("origin").and_then(|o| o.parse().ok());
-        self.role = build(mode, &configuration);
-        let Some(role) = &mut self.role else {
-            close_self();
-            return;
-        };
-        role.layout_mut().own_id = Some(get_plugin_ids().plugin_id);
-        // 前の開き具合を、番号 0 の初期値として渡す。セッション内で配られる新しい内容があれば、そちらが勝つ
-        if mode == Mode::View {
-            if let Some(saved) = read_saved_folds(Path::new(CACHE_DIR)) {
-                self.dispatch(Ev::Ext(Incoming::SavedFolds(saved)));
-            }
-        }
-        // Zellij はセッションに入るたびに plugin を起動し直す。前に分かった git の場所を初期値にして、問い直すあいだも同じ形で描く
-        if matches!(mode, Mode::View | Mode::Daemon) {
-            self.dispatch(Ev::Ext(Incoming::SavedPlaces(read_saved_places(Path::new(CACHE_DIR)))));
-        }
-        request_permission(&PERMISSIONS);
-        subscribe(&subscriptions(mode));
+/// zellij-workspaces のホストでの違い。ホストそのものは kit の `Host<Workspaces>`。
+pub struct Workspaces;
+
+impl PluginDef for Workspaces {
+    type Cmd = Cmd;
+    type In = Incoming;
+    type Out = Outgoing;
+    type Mode = Mode;
+
+    fn mode(value: Option<&str>) -> Mode {
+        Mode::from_config(value)
     }
 
-    fn update(&mut self, event: Event) -> bool {
-        if granted_once(&event, &mut self.started) {
-            self.dispatch(Ev::Granted);
-            return true;
-        }
-        if self.mode == Some(Mode::Popup) && popup_denied(&event, self.origin) {
-            return false;
-        }
-        match translate(&event, None).or_else(|| translate_own(&event)) {
-            Some(event) => self.dispatch(event),
-            None => false,
-        }
+    fn build(mode: Mode, config: &BTreeMap<String, String>) -> Option<Box<dyn Pane<Cmd, Incoming, Outgoing>>> {
+        build(mode, config)
     }
 
-    fn pipe(&mut self, message: PipeMessage) -> bool {
-        let event = translate_pipe_own(&message.name, message.payload.as_deref());
-        event.is_some_and(|event| self.dispatch(event))
+    fn subscriptions(mode: Mode) -> Vec<EventType> {
+        subscriptions(mode)
     }
 
-    fn render(&mut self, rows: usize, cols: usize) {
-        // クリックの当たり判定が描画と同じ行の並びを使えるよう、描く前に大きさを役に伝える
-        self.dispatch(crate::core::Ev::Resize { rows, cols });
-        if let Some(role) = &self.role {
-            print!("{}", role.draw(rows, cols).join("\n"));
-        }
+    fn is_popup(mode: Mode) -> bool {
+        mode == Mode::Popup
+    }
+
+    fn on_load(mode: Mode) -> Vec<crate::core::Ev> {
+        on_load_from(mode, Path::new(CACHE_DIR))
+    }
+
+    fn translate_own(event: &Event) -> Option<crate::core::Ev> {
+        translate_own(event)
+    }
+
+    fn translate_pipe_own(name: &str, payload: Option<&str>) -> Option<crate::core::Ev> {
+        translate_pipe_own(name, payload)
+    }
+
+    fn run(out: Outgoing) -> Option<crate::core::Ev> {
+        run(out)
     }
 }
 
@@ -383,6 +354,31 @@ mod tests {
     #[test]
     fn the_popup_listens_only_to_the_keys_and_the_mouse() {
         assert_eq!(subscriptions(Mode::Popup), [EventType::PermissionRequestResult, EventType::Key, EventType::Mouse]);
+    }
+
+    #[test]
+    fn every_mode_asks_for_the_permission_and_only_the_popup_closes_when_it_is_denied() {
+        let modes = [Mode::View, Mode::Daemon, Mode::Bar, Mode::Popup];
+        assert_eq!(modes.map(Workspaces::inert), [false; 4]);
+        assert_eq!(modes.map(Workspaces::is_popup), [false, false, false, true]);
+        assert!(Workspaces::JSON_ERROR.is_none(), "the failures are explained by stderr");
+    }
+
+    #[test]
+    fn only_the_view_starts_from_the_saved_folds_and_the_view_and_the_daemon_from_the_saved_places() {
+        let dir = tempfile::tempdir().unwrap();
+        let no_places = Ev::Ext(Incoming::SavedPlaces(SavedRepos::default()));
+        assert_eq!(on_load_from(Mode::View, dir.path()), [no_places.clone()], "no file yet");
+        let saved = SavedFolds { open: ["a".to_string()].into(), ..Default::default() };
+        write_saved_folds(dir.path(), &serde_json::to_string(&saved).unwrap(), "7");
+        assert_eq!(on_load_from(Mode::View, dir.path()), [Ev::Ext(Incoming::SavedFolds(saved)), no_places.clone()]);
+        assert_eq!(on_load_from(Mode::Daemon, dir.path()), [no_places]);
+        for mode in [Mode::Bar, Mode::Popup] {
+            assert!(on_load_from(mode, dir.path()).is_empty(), "{mode:?}");
+        }
+        let repos = Repos { places: BTreeMap::from([(1, Place { repo: "/r/a".into(), worktree: None })]), overrides: BTreeMap::new() };
+        save_places(dir.path(), "s", repos.clone(), "7");
+        assert_eq!(on_load_from(Mode::Daemon, dir.path()), [Ev::Ext(Incoming::SavedPlaces(BTreeMap::from([("s".to_string(), repos)])))]);
     }
 
     #[test]

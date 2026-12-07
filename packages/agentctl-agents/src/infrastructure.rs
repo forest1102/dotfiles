@@ -6,25 +6,15 @@ use std::path::Path;
 use agentctl_types::Split;
 use zellij_plugin_kit::core::event::Event as Ev;
 use zellij_plugin_kit::core::popup::popup_config;
-use zellij_plugin_kit::core::role::Role;
-use zellij_plugin_kit::infrastructure::{apply, granted_once, popup_denied, send, translate, translate_pipe, unix_now_ms};
-use zellij_plugin_kit::presentation::Draw;
+use zellij_plugin_kit::infrastructure::host::{Pane, PluginDef};
+use zellij_plugin_kit::infrastructure::{send, translate_pipe, StdoutReason};
 use zellij_tile::prelude::*;
 
 use crate::core::cmd::Cmd;
 use crate::core::model::Order;
 use crate::core::path::PATH_REGEX;
 use crate::core::roles::{view::View, Inert, Mode, Popup};
-use crate::core::{Fx, Incoming, Outgoing};
-
-/// API を足すときは、Zellij の `zellij-server/src/plugins/zellij_exports.rs`（`required_permission`）の対応表で要る権限を確かめる。
-const PERMISSIONS: [PermissionType; 4] = [
-    PermissionType::ReadApplicationState,
-    PermissionType::ChangeApplicationState,
-    PermissionType::RunCommands,
-    // plugin id を指定した送信（浮動メニューの結果、タブの印）に要る
-    PermissionType::MessageAndLaunchOtherPlugins,
-];
+use crate::core::{Incoming, Outgoing};
 
 /// 並べ方の保存先。`/data` はインスタンス（プラグイン ID とクライアント）ごとに別で、アンロードで消える。
 /// `/cache` はプラグインごとに 1 つで、全タブ・全セッションの view が共有し、アンロードでも消えない。
@@ -49,12 +39,8 @@ fn write_order(path: &Path, order: Order) -> io::Result<()> {
     fs::write(path, serde_json::to_string(&order).unwrap_or_default())
 }
 
-/// 役と、その描画。
-pub trait Pane: Role<Cmd, Incoming, Outgoing> + Draw {}
-impl<T: Role<Cmd, Incoming, Outgoing> + Draw> Pane for T {}
-
 /// 設定の `mode` から役を作る。浮動メニューは内容と呼び出し元が要る。
-pub fn build(mode: Mode, config: &BTreeMap<String, String>) -> Option<Box<dyn Pane>> {
+pub fn build(mode: Mode, config: &BTreeMap<String, String>) -> Option<Box<dyn Pane<Cmd, Incoming, Outgoing>>> {
     Some(match mode {
         Mode::View => Box::<View>::default(),
         Mode::Popup => {
@@ -63,14 +49,6 @@ pub fn build(mode: Mode, config: &BTreeMap<String, String>) -> Option<Box<dyn Pa
         }
         Mode::Inert => Box::<Inert>::default(),
     })
-}
-
-#[derive(Default)]
-pub struct Plugin {
-    role: Option<Box<dyn Pane>>,
-    mode: Option<Mode>,
-    origin: Option<u32>,
-    started: bool,
 }
 
 fn subscriptions(mode: Mode) -> Vec<EventType> {
@@ -119,23 +97,20 @@ fn translate_pipe_own(name: &str, payload: Option<&str>) -> Option<Ev<Cmd, Incom
     }
 }
 
-fn run(effects: Vec<Fx>) -> Vec<crate::core::Ev> {
-    let mut follow_up = Vec::new();
-    for effect in effects {
-        match apply(effect) {
-            Some(Outgoing::LoadOrder) => {
-                follow_up.push(Ev::Ext(Incoming::Order(read_order(Path::new(ORDER_FILE)))));
+/// kit が実行しない、このプラグインの効果を実行する。答えがあれば、役に渡すイベントで返す。
+fn run(out: Outgoing) -> Option<crate::core::Ev> {
+    match out {
+        Outgoing::LoadOrder => Some(Ev::Ext(Incoming::Order(read_order(Path::new(ORDER_FILE))))),
+        // 保存できなくても、並べ方はこのタブでは変わっている。理由はログに残す
+        Outgoing::SaveOrder(order) => {
+            if let Err(error) = write_order(Path::new(ORDER_FILE), order) {
+                eprintln!("agentctl-agents: cannot save the order: {error}");
             }
-            // 保存できなくても、並べ方はこのタブでは変わっている。理由はログに残す
-            Some(Outgoing::SaveOrder(order)) => {
-                if let Err(error) = write_order(Path::new(ORDER_FILE), order) {
-                    eprintln!("agentctl-agents: cannot save the order: {error}");
-                }
-            }
-            Some(Outgoing::QueryCwd { pane_id }) => {
-                follow_up.push(Ev::Ext(Incoming::Cwd { pane_id, cwd: get_pane_cwd(PaneId::Terminal(pane_id)).ok() }));
-            }
-            Some(Outgoing::SetHighlights { pane_id, cwd }) => set_pane_regex_highlights(
+            None
+        }
+        Outgoing::QueryCwd { pane_id } => Some(Ev::Ext(Incoming::Cwd { pane_id, cwd: get_pane_cwd(PaneId::Terminal(pane_id)).ok() })),
+        Outgoing::SetHighlights { pane_id, cwd } => {
+            set_pane_regex_highlights(
                 PaneId::Terminal(pane_id),
                 vec![RegexHighlight {
                     pattern: PATH_REGEX.to_string(),
@@ -148,73 +123,58 @@ fn run(effects: Vec<Fx>) -> Vec<crate::core::Ev> {
                     underline: true,
                     tooltip_text: Some("agentctl open".to_string()),
                 }],
-            ),
-            Some(Outgoing::Push { to, name, json }) => to.into_iter().for_each(|id| send(id, name, Some(json.clone()))),
-            None => {}
+            );
+            None
         }
-    }
-    follow_up
-}
-
-impl Plugin {
-    fn dispatch(&mut self, event: crate::core::Ev) -> bool {
-        let mut queue = vec![event];
-        let mut dirty = false;
-        while let Some(event) = queue.pop() {
-            let Some(role) = &mut self.role else { return dirty };
-            role.layout_mut().now = unix_now_ms() / 1000;
-            let effects = role.handle(event);
-            dirty |= role.take_dirty();
-            queue.extend(run(effects));
+        Outgoing::Push { to, name, json } => {
+            to.into_iter().for_each(|id| send(id, name, Some(json.clone())));
+            None
         }
-        dirty
     }
 }
 
-impl ZellijPlugin for Plugin {
-    fn load(&mut self, configuration: BTreeMap<String, String>) {
-        let mode = Mode::from_config(configuration.get("mode").map(String::as_str));
-        self.mode = Some(mode);
-        self.origin = configuration.get("origin").and_then(|o| o.parse().ok());
-        self.role = build(mode, &configuration);
-        let Some(role) = &mut self.role else {
-            close_self();
-            return;
-        };
-        // 知らない `mode` は、権限も求めず、何も購読しない
-        if mode == Mode::Inert {
-            return;
-        }
-        role.layout_mut().own_id = Some(get_plugin_ids().plugin_id);
-        request_permission(&PERMISSIONS);
-        subscribe(&subscriptions(mode));
+/// agentctl-agents のホストでの違い。ホストそのものは kit の `Host<Agents>`。
+pub struct Agents;
+
+impl PluginDef for Agents {
+    type Cmd = Cmd;
+    type In = Incoming;
+    type Out = Outgoing;
+    type Mode = Mode;
+
+    const JSON_ERROR: Option<StdoutReason> = Some(json_error);
+
+    fn mode(value: Option<&str>) -> Mode {
+        Mode::from_config(value)
     }
 
-    fn update(&mut self, event: Event) -> bool {
-        if granted_once(&event, &mut self.started) {
-            self.dispatch(Ev::Granted);
-            return true;
-        }
-        if self.mode == Some(Mode::Popup) && popup_denied(&event, self.origin) {
-            return false;
-        }
-        match translate(&event, Some(json_error)).or_else(|| translate_own(&event)) {
-            Some(event) => self.dispatch(event),
-            None => false,
-        }
+    fn build(mode: Mode, config: &BTreeMap<String, String>) -> Option<Box<dyn Pane<Cmd, Incoming, Outgoing>>> {
+        build(mode, config)
     }
 
-    fn pipe(&mut self, message: PipeMessage) -> bool {
-        let event = translate_pipe_own(&message.name, message.payload.as_deref());
-        event.is_some_and(|event| self.dispatch(event))
+    fn subscriptions(mode: Mode) -> Vec<EventType> {
+        subscriptions(mode)
     }
 
-    fn render(&mut self, rows: usize, cols: usize) {
-        // クリックの当たり判定が描画と同じ行の並びを使えるよう、描く前に大きさを役に伝える
-        self.dispatch(crate::core::Ev::Resize { rows, cols });
-        if let Some(role) = &self.role {
-            print!("{}", role.draw(rows, cols).join("\n"));
-        }
+    fn is_popup(mode: Mode) -> bool {
+        mode == Mode::Popup
+    }
+
+    /// 知らない `mode` は、権限も求めず、何も購読しない
+    fn inert(mode: Mode) -> bool {
+        mode == Mode::Inert
+    }
+
+    fn translate_own(event: &Event) -> Option<crate::core::Ev> {
+        translate_own(event)
+    }
+
+    fn translate_pipe_own(name: &str, payload: Option<&str>) -> Option<crate::core::Ev> {
+        translate_pipe_own(name, payload)
+    }
+
+    fn run(out: Outgoing) -> Option<crate::core::Ev> {
+        run(out)
     }
 }
 
@@ -223,6 +183,41 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
+
+    #[test]
+    fn the_view_listens_to_the_panes_the_popup_to_its_keys_and_an_unknown_mode_only_to_the_permission() {
+        assert_eq!(
+            subscriptions(Mode::View),
+            [
+                EventType::PermissionRequestResult,
+                EventType::TabUpdate,
+                EventType::PaneUpdate,
+                EventType::ModeUpdate,
+                EventType::Timer,
+                EventType::RunCommandResult,
+                EventType::HighlightClicked,
+                EventType::SessionUpdate,
+                EventType::Key,
+                EventType::Mouse,
+            ]
+        );
+        // 浮動メニューは、worktree を消す前の status-check の答えを受ける
+        assert_eq!(
+            subscriptions(Mode::Popup),
+            [EventType::PermissionRequestResult, EventType::RunCommandResult, EventType::Key, EventType::Mouse]
+        );
+        assert_eq!(subscriptions(Mode::Inert), [EventType::PermissionRequestResult]);
+    }
+
+    #[test]
+    fn only_an_unknown_mode_skips_the_permission_and_only_the_popup_closes_when_it_is_denied() {
+        assert_eq!([Mode::View, Mode::Popup, Mode::Inert].map(Agents::inert), [false, false, true]);
+        assert_eq!([Mode::View, Mode::Popup, Mode::Inert].map(Agents::is_popup), [false, true, false]);
+        assert_eq!(Agents::mode(Some("nonsense")), Mode::Inert);
+        assert!(Agents::on_load(Mode::View).is_empty(), "nothing is handed over before the permission");
+        let read = Agents::JSON_ERROR.expect("a failed agentctl explains itself on stdout");
+        assert_eq!(read(br#"{"error":{"kind":"refused","message":"m"}}"#).as_deref(), Some("refused: m"));
+    }
 
     #[test]
     fn a_json_error_on_stdout_is_the_reason() {
