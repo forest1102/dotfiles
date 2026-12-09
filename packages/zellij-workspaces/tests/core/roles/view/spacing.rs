@@ -10,7 +10,8 @@ use zellij_workspaces::core::model::{Place, Repos};
 use zellij_workspaces::core::{Ev, Fx, Incoming};
 use zellij_workspaces::presentation::roles::view::{REPO_ICON, TAB_ICON, WORKTREE_ICON};
 
-use crate::common::{running, screen};
+use crate::common::{agent, failed, running, screen, show, sidebar, tree_screen};
+use zellij_workspaces::core::agents::AgentState;
 
 fn click(line: usize, col: usize, at_ms: u64) -> Ev {
     Event::Mouse(Mouse::LeftClick { line, col, at_ms })
@@ -26,7 +27,8 @@ fn column_of(raw: &str, text: &str) -> usize {
 #[test]
 fn every_row_starts_after_the_padding_and_the_name_of_a_group_starts_where_the_clicks_count_it() {
     let mut view = running(View::default(), 1);
-    let shown = screen(&mut view, 20, 32);
+    // 余白があるのは木の行と一覧の Claude の行（区切りの線は、余白なしで左端から。Claude の行は下の別のテストで見る）
+    let shown = tree_screen(&mut view, 20, 32);
     // 矢印は余白の次の桁、名前はその `ARROW_COLS` 桁あと（クリックが名前として数え始める桁）
     let main = &shown.raw[shown.line_of("main")];
     assert_eq!(column_of(main, "\u{f078}"), PAD_COLS);
@@ -81,6 +83,7 @@ fn groups_are_told_apart_by_a_blank_row_that_cannot_be_selected_or_clicked() {
     assert!(view.handle(Event::Mouse(Mouse::RightClick { line: gap })).is_empty(), "and it has no menu");
 
     // キーボードの移動は、空行に止まらない
+    crate::common::focus_top(&mut view);
     let mut visited = Vec::new();
     for _ in 0..8 {
         view.handle(press('j'));
@@ -96,10 +99,33 @@ fn groups_are_told_apart_by_a_blank_row_that_cannot_be_selected_or_clicked() {
 }
 
 #[test]
+fn every_row_of_the_agent_list_starts_after_the_padding_in_the_raw_drawing_and_the_separator_does_not() {
+    // `common::screen` は先頭の余白を落とすので、余白は、落とさない kit の `screen` の描画で確かめる
+    let raw = |view: &mut View| zellij_plugin_kit::testing::screen(view, 20, 40);
+    let mut view = sidebar();
+    let shown = raw(&mut view);
+    assert_eq!(column_of(&shown.raw[shown.line_of("(no agents)")], "(no agents)"), PAD_COLS, "the empty list");
+
+    show(&mut view, &[agent("main", 2, 7, AgentState::Working), agent("other", 5, 1, AgentState::Idle)]);
+    let shown = raw(&mut view);
+    for (glyph, place) in [("●", "proj7"), ("○", "proj1")] {
+        let line = &shown.raw[shown.line_of(place)];
+        assert_eq!(column_of(line, glyph), PAD_COLS, "{place}: the state mark comes after the padding: {line:?}");
+        assert!(strip_ansi(line).starts_with(&" ".repeat(PAD_COLS)), "{place}: {line:?}");
+    }
+    let separator = shown.line_of("───");
+    assert_eq!(column_of(&shown.raw[separator], "─"), 0, "the line between the areas is not padded");
+
+    failed(&mut view, "exit 1: down");
+    let shown = raw(&mut view);
+    assert_eq!(column_of(&shown.raw[shown.line_of("exit 1: down")], "zellij list-panes"), PAD_COLS, "the hint row");
+}
+
+#[test]
 fn a_worktree_row_is_indented_one_step_under_its_repository_and_its_tabs_one_step_further() {
     let mut view = running(View::default(), 1);
     let places = [(1u64, Place { repo: "/r/a".into(), worktree: None }), (2, Place { repo: "/r/a".into(), worktree: Some("/t/x".into()) })];
-    view.handle(Event::Ext(Incoming::Repos(Repos { places: places.into_iter().collect(), overrides: Default::default() })));
+    view.handle(Event::Ext(Incoming::Repos(Repos { places: places.into_iter().collect() })));
     let shown = screen(&mut view, 20, 32);
     // 一段は 2 桁。リポジトリは今のグループの一段下、worktree はその次の段（メインのタブと同じ段）、worktree のタブはもう一段下
     let repo = column_of(&shown.raw[shown.line_of("  a")], REPO_ICON);

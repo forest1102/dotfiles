@@ -56,8 +56,8 @@ pub struct Layout {
     pub panes: BTreeMap<usize, Vec<PaneRef>>,
     pub panes_seen: bool,
     pub mru: Vec<u64>,
-    /// 現在時刻（UNIX 秒）。host がイベントごとに更新する。
-    pub now: u64,
+    /// 現在時刻（UNIX ミリ秒）。host がイベントごとに更新する。`Timer` がいつ鳴ったかを知るのに使う。
+    pub now_ms: u64,
 }
 
 impl Layout {

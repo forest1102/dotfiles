@@ -42,14 +42,12 @@ impl Draw for PopupState {
                     plain(format!(" {title}"), Style::Bold)
                 }
                 PopupRow::Title => plain(self.spec.title.clone(), Style::Bold),
-                PopupRow::Hint => plain(self.hint.clone().unwrap_or_default(), Style::Dim),
                 PopupRow::Note(i) if dialog => plain(format!(" {}", self.spec.notes[i]), Style::Dim),
                 PopupRow::Note(i) => plain(self.spec.notes[i].clone(), Style::Dim),
                 PopupRow::Item(i) => {
                     let segs = [Seg::new(format!(" {}", self.spec.items[i].label), Style::Plain)];
-                    paint(&segs, inner, (i == self.selected && !matches!(self.stage, Stage::Checking)).then_some(SELECTED))
+                    paint(&segs, inner, (i == self.selected).then_some(SELECTED))
                 }
-                PopupRow::Prompt => plain("checking...".into(), Style::Bold),
                 PopupRow::Blank => String::new(),
                 PopupRow::Input => self.draw_input(inner),
                 PopupRow::Buttons => self.draw_buttons(inner),
@@ -107,7 +105,7 @@ mod tests {
         let (width, height) = popup.spec.popup_size();
         let lines: Vec<String> = popup.draw(height, width).iter().map(|line| strip_ansi(line)).collect();
         assert!(lines[0].starts_with('╭') && lines[0].ends_with('╮') && lines[height - 1].starts_with('╰'));
-        assert!(lines[1].contains("Title") && lines[2].contains("a note") && lines[3].contains(" Go") && lines[6].contains("Check..."));
+        assert!(lines[1].contains("Title") && lines[2].contains("a note") && lines[3].contains(" Go") && lines[5].contains("Rename"));
         assert!(lines[1..height - 1].iter().all(|line| line.starts_with('│') && line.ends_with('│')));
     }
 
@@ -142,7 +140,7 @@ mod tests {
     }
 
     #[test]
-    fn exactly_the_selected_item_is_highlighted_and_only_while_choosing() {
+    fn exactly_the_selected_item_is_highlighted() {
         let highlighted = |popup: &PopupState| -> Vec<String> {
             popup.draw(10, 40).iter().filter(|line| line.contains(&palette::bg(SELECTED))).map(|line| strip_ansi(line)).collect()
         };
@@ -151,13 +149,6 @@ mod tests {
         assert!(highlighted(&popup)[0].contains("Go"));
         popup.key(Key::Down);
         assert!(highlighted(&popup)[0].contains("Kill it"), "the highlight follows the selection");
-        for _ in 0..2 {
-            popup.key(Key::Down);
-        }
-        popup.key(Key::Enter);
-        assert!(highlighted(&popup).is_empty(), "nothing is chosen while waiting for the answer");
-        popup.expanded(Err("boom".into()));
-        assert_eq!(highlighted(&popup).len(), 1, "the choice is back once the answer came");
         let input = MenuSpec { dialog: true, items: vec![Item::new("i", "Name", Kind::Input { prefill: "a".into() })], ..menu() };
         assert!(
             highlighted(&PopupState::new(input)).iter().all(|line| line.contains("↵ save")),
@@ -169,7 +160,7 @@ mod tests {
     fn a_height_of_zero_draws_everything_the_menu_has() {
         let popup = PopupState::new(menu());
         let (width, _) = popup.spec.popup_size();
-        assert_eq!(popup.draw(0, width).len(), 1 + 4 + 2);
+        assert_eq!(popup.draw(0, width).len(), 1 + 3 + 2);
     }
 
     #[test]
@@ -189,27 +180,6 @@ mod tests {
         assert!(lines[3].starts_with("│ feat-x▏"), "one column of margin, the text, then the cursor: {:?}", lines[3]);
         assert!(lines[5].contains("↵ save") && lines[5].contains("^c clear") && lines[5].contains("esc cancel"), "{:?}", lines[5]);
         assert!(raw[5].contains(&palette::bg(SELECTED)), "the save button has the selection highlight of the list menus");
-    }
-
-    #[test]
-    fn a_query_in_progress_shows_that_it_is_checking_then_the_new_choices_or_the_reason_it_failed() {
-        let mut popup = PopupState::new(menu());
-        for _ in 0..3 {
-            popup.key(Key::Down);
-        }
-        popup.key(Key::Enter);
-        assert!(screen(&popup).contains("checking..."));
-        popup.expanded(Ok(crate::core::popup::Expansion { notes: vec!["note".into()], items: vec![Item::new("a", "A", Kind::Run)] }));
-        let shown = screen(&popup);
-        assert!(shown.contains("note") && shown.contains(" A") && !shown.contains("Go"), "{shown}");
-
-        let mut failed = PopupState::new(menu());
-        for _ in 0..3 {
-            failed.key(Key::Down);
-        }
-        failed.key(Key::Enter);
-        failed.expanded(Err("boom".into()));
-        assert!(screen(&failed).contains("boom"));
     }
 
     fn dialog() -> PopupState {

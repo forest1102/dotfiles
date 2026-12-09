@@ -3,8 +3,5 @@
 #[path = "../common/mod.rs"]
 mod common;
 
-mod editor;
 mod files;
 mod git;
-mod process;
-mod zellij;

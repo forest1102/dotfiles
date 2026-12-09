@@ -7,6 +7,8 @@ use crate::core::event::{Effect, Event, Key, Mouse};
 use crate::core::layout::{PaneRef, TabRef};
 use crate::core::popup::{Item, Kind, MenuResult, MenuSpec, Out, PopupState};
 use crate::core::role::Role;
+use crate::infrastructure::host::PluginDef;
+use crate::infrastructure::{plan, translate, Call};
 use crate::presentation::palette::{self, Rgb};
 use crate::presentation::text::{display_width, strip_ansi};
 use crate::presentation::Draw;
@@ -158,7 +160,6 @@ pub fn menu() -> MenuSpec {
             Item::new("go", "Go", Kind::Run),
             Item::new("kill", "Kill it", Kind::Confirm),
             Item::new("rename", "Rename", Kind::Input { prefill: "old".into() }),
-            Item::new("check", "Check...", Kind::Query { token: "t".into() }),
         ],
     }
 }
@@ -208,4 +209,15 @@ pub fn choose(spec: &MenuSpec, label: &str, input: Option<&str>) -> Option<MenuR
         Out::Result(result) => Some(result),
         _ => None,
     })
+}
+
+/// `cmd` を走らせる依頼（`plan`）に、Zellij が `RunCommandResult(code, stdout, stderr)` を返したとして、kit の本物の `translate` に通した `CmdDone`。
+/// 失敗の理由の文字列は、実際にホストが作るもの（`failed (exit 124)`、`exit 1: <stderr の最初の行>`、`D::JSON_ERROR` が stdout から読む理由など）になる。
+pub fn command_result<D: PluginDef>(cmd: &D::Cmd, code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> Event<D::Cmd, D::In>
+where
+    D::Cmd: Clone,
+{
+    let Ok(Call::RunCommand { context, .. }) = plan::<D::Cmd, ()>(Effect::Run(cmd.clone())) else { panic!("a command is run") };
+    let result = zellij_tile::prelude::Event::RunCommandResult(code, stdout.to_vec(), stderr.to_vec(), context);
+    translate::<D::Cmd, D::In>(&result, D::JSON_ERROR).expect("a command result is translated")
 }

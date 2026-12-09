@@ -1,8 +1,6 @@
 [workspace]
 members = [
   "packages/agentctl",
-  "packages/agentctl-agents",
-  "packages/agentctl-types",
   "packages/nvw",
   "packages/nvim-git-changes",
   "packages/zellij-plugin-kit",

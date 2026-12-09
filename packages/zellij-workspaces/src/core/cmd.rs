@@ -7,36 +7,51 @@ use zellij_plugin_kit::core::event::Command;
 use crate::core::model::Place;
 use crate::core::worktree::Job;
 
+/// Claude の一覧の問い 1 つの時間切れ（秒）。固まったセッションが一覧を止めないよう、問いのプロセスを `timeout` で打ち切る。
+/// 前の `agentctl list` の `SESSION_TIMEOUT` と同じ値。
+pub const QUERY_TIMEOUT_SECS: u64 = 5;
+/// `timeout` が TERM のあと、まだ終わらない問いのプロセスを kill するまでの秒（`-k`）。TERM を無視する子も止める。
+pub const QUERY_KILL_SECS: u64 = 1;
+
+/// `argv` を `timeout -k <kill> <秒>` で包む。時間切れは終了コード 124（kill したときは 137）で返る。`timeout` は PATH から引く。
+fn with_timeout(argv: Vec<String>) -> Vec<String> {
+    ["timeout".to_string(), "-k".to_string(), QUERY_KILL_SECS.to_string(), QUERY_TIMEOUT_SECS.to_string()].into_iter().chain(argv).collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Cmd {
     KillSession { name: String },
-    DeleteSession { name: String },
     RenameTabIn { session: String, tab_id: u64, name: String },
     CloseTabIn { session: String, tab_id: u64 },
     NewTabIn { session: String },
     /// `cwd` の git の場所（メインのリポジトリと、linked worktree ならその worktree）を問う。答えは `git_place` で読む。
     GitRoot { cwd: PathBuf },
     /// worktree を作る手順。どれも `job` を持ち、結果で次の手順に進む（view は途中の状態を持たない）。
-    /// 1. 置き場所の `~` に要るホーム（`printenv HOME`）。一度分かれば、次からは飛ばす。
+    /// 1. 置き場所（`worktree::DEFAULT_PATH`）の `~` に要るホーム（`printenv HOME`）。一度分かれば、次からは飛ばす。
     Home { job: Job },
-    /// 2. 置き場所のテンプレート（`agentctl config --cwd <src> --json`）。失敗したら既定の置き場所にする。
-    WorktreeConfig { job: Job },
-    /// 3. ブランチがもうどこかの worktree にあるか（`git worktree list --porcelain`）。あれば、そこにタブを開いて終わる。
+    /// 2. ブランチがもうどこかの worktree にあるか（`git worktree list --porcelain`）。あれば、そこにタブを開いて終わる。
     WorktreeList { job: Job, path: PathBuf },
-    /// 4. ブランチがローカルか origin にあるか（`git for-each-ref`）。
+    /// 3. ブランチがローカルか origin にあるか（`git for-each-ref`）。
     BranchKnown { job: Job, path: PathBuf },
-    /// 5. worktree を作る。`existing` ならそのブランチを、でなければ新しいブランチを作って、取り出す。
+    /// 4. worktree を作る。`existing` ならそのブランチを、でなければ新しいブランチを作って、取り出す。
     WorktreeAdd { job: Job, path: PathBuf, existing: bool },
     /// linked worktree を消す（メインのリポジトリ `repo` で、`git worktree remove`）。`force` は、変更があっても消す。ブランチは残る。
     /// `close` は、消せたら閉じるペイン（消すと cwd を答えられなくなるので、消す前に求めておく）。argv には入らない。
     WorktreeRemove { repo: PathBuf, path: PathBuf, force: bool, close: Vec<u32> },
+    /// Claude の一覧の 1 段目。`session` の全ペインを問う（`zellij --session=S action list-panes --all --json`）。
+    /// `generation` は問い合わせの世代で、答えを今の問い合わせのものと突き合わせるのに使う（`core::survey`）。
+    ListPanes { session: String, generation: u64 },
+    /// Claude の一覧の 2 段目。Claude のペインの画面を問う（`zellij --session=S action dump-screen --pane-id terminal_N`）。
+    DumpScreen { session: String, pane_id: u32, generation: u64 },
+    /// 別のセッションのペインも閉じられるよう、CLI で閉じる（一覧のメニューの Close pane）。
+    ClosePane { session: String, pane_id: u32 },
 }
 
 impl Command for Cmd {
     #[spec(
         ensures: |ref argv| match self {
             // 位置引数になる名前は `--` の後ろに 1 つだけ置く
-            Cmd::KillSession { name } | Cmd::DeleteSession { name } => argv[argv.len() - 2..] == ["--".to_string(), name.clone()],
+            Cmd::KillSession { name } => argv[argv.len() - 2..] == ["--".to_string(), name.clone()],
             // セッションを選ぶ名前は 1 語にくっつける。`-` で始まっても、別のオプションとは取り違えない
             Cmd::CloseTabIn { session, .. } | Cmd::NewTabIn { session } => {
                 argv[1] == format!("--session={session}")
@@ -44,7 +59,15 @@ impl Command for Cmd {
             Cmd::RenameTabIn { session, name, .. } => {
                 argv[1] == format!("--session={session}") && argv[argv.len() - 2..] == ["--".to_string(), name.clone()]
             }
-            Cmd::GitRoot { .. } | Cmd::Home { .. } | Cmd::WorktreeConfig { .. } => true,
+            Cmd::GitRoot { .. } | Cmd::Home { .. } => true,
+            // セッション名は 1 語にくっつけ、`-` で始まってもオプションと取り違えない
+            Cmd::ClosePane { session, .. } => argv[0] == "zellij" && argv[1] == format!("--session={session}"),
+            // 一覧の問いは `timeout -k <kill> <秒>` で包み、そのあとに zellij
+            Cmd::ListPanes { session, .. } | Cmd::DumpScreen { session, .. } => {
+                argv[..4] == ["timeout".to_string(), "-k".to_string(), QUERY_KILL_SECS.to_string(), QUERY_TIMEOUT_SECS.to_string()]
+                    && argv[4] == "zellij"
+                    && argv[5] == format!("--session={session}")
+            }
             // 作る worktree のパスは `--` の後ろに置く（既にあるブランチは、その後ろの位置引数）
             Cmd::WorktreeAdd { job, path, existing: true } => {
                 argv[argv.len() - 3..] == ["--".to_string(), path.display().to_string(), job.branch.clone()]
@@ -74,8 +97,14 @@ impl Command for Cmd {
         }
         match self {
             // 位置引数の名前は `--` の後ろに置く
+            Cmd::ListPanes { session, .. } => with_timeout([in_session(session, "list-panes"), vec![s("--all"), s("--json")]].concat()),
+            Cmd::DumpScreen { session, pane_id, .. } => {
+                with_timeout([in_session(session, "dump-screen"), vec![s("--pane-id"), format!("terminal_{pane_id}")]].concat())
+            }
+            Cmd::ClosePane { session, pane_id } => {
+                [in_session(session, "close-pane"), vec![s("--pane-id"), format!("terminal_{pane_id}")]].concat()
+            }
             Cmd::KillSession { name } => vec![s("zellij"), s("kill-session"), s("--"), name.clone()],
-            Cmd::DeleteSession { name } => vec![s("zellij"), s("delete-session"), s("--"), name.clone()],
             Cmd::RenameTabIn { session, tab_id, name } => {
                 [in_session(session, "rename-tab"), vec![s("--tab-id"), tab_id.to_string(), s("--"), name.clone()]].concat()
             }
@@ -95,7 +124,6 @@ impl Command for Cmd {
                 ]
             }
             Cmd::Home { .. } => vec![s("printenv"), s("HOME")],
-            Cmd::WorktreeConfig { job } => vec![s("agentctl"), s("config"), s("--cwd"), job.src.display().to_string(), s("--json")],
             Cmd::WorktreeList { job, .. } => [git_in(&job.src), vec![s("worktree"), s("list"), s("--porcelain")]].concat(),
             Cmd::BranchKnown { job, .. } => {
                 let branch = &job.branch;
@@ -162,6 +190,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_pane_is_closed_in_its_own_session_even_when_the_name_starts_with_a_dash() {
+        let close = Cmd::ClosePane { session: "-odd".into(), pane_id: 4 };
+        assert_eq!(close.argv().join(" "), "zellij --session=-odd action close-pane --pane-id terminal_4");
+    }
+
+    #[test]
+    fn the_two_queries_of_the_agent_list_ask_zellij_in_the_session_they_name_under_a_timeout() {
+        let panes = Cmd::ListPanes { session: "-odd".into(), generation: 3 };
+        assert_eq!(panes.argv().join(" "), "timeout -k 1 5 zellij --session=-odd action list-panes --all --json");
+        let screen = Cmd::DumpScreen { session: "w".into(), pane_id: 7, generation: 3 };
+        assert_eq!(screen.argv().join(" "), "timeout -k 1 5 zellij --session=w action dump-screen --pane-id terminal_7");
+    }
+
+    #[test]
     fn a_name_that_looks_like_an_option_is_never_read_as_one() {
         for name in ["-x", "--force", "-", "a b", "--session=x", "日本語", ""] {
             let name = name.to_string();
@@ -171,12 +213,12 @@ mod tests {
             // 名前は、セッションを選ぶなら `--session=<名前>` の 1 語、位置引数なら `--` の後ろ
             assert_eq!(argv(Cmd::CloseTabIn { session: name.clone(), tab_id: 3 })[1], selecting);
             assert_eq!(argv(Cmd::NewTabIn { session: name.clone() })[1], selecting);
+            assert_eq!(argv(Cmd::ListPanes { session: name.clone(), generation: 1 })[5], selecting);
+            assert_eq!(argv(Cmd::DumpScreen { session: name.clone(), pane_id: 1, generation: 1 })[5], selecting);
             let rename = argv(Cmd::RenameTabIn { session: name.clone(), tab_id: 3, name: name.clone() });
             assert_eq!((&rename[1], &rename[rename.len() - 2..]), (&selecting, &after_separator[..]));
-            for cmd in [Cmd::KillSession { name: name.clone() }, Cmd::DeleteSession { name: name.clone() }] {
-                let argv = cmd.argv();
-                assert_eq!(argv[argv.len() - 2..], after_separator);
-            }
+            let kill = Cmd::KillSession { name: name.clone() }.argv();
+            assert_eq!(kill[kill.len() - 2..], after_separator);
             // worktree の手順: パスは `--` の後ろ。ブランチは `--` の後ろか、`-b` の値（`-` 始まりは `validate_branch` が断る）か、`refs/…` の 1 語の中
             let job = Job { src: "/w/src".into(), repo: "/w/repo".into(), branch: name.clone() };
             let path = PathBuf::from(format!("/t/{name}"));
@@ -265,7 +307,6 @@ mod tests {
         let path = PathBuf::from("/h/.worktrees/repo/feat-x");
         let line = |cmd: Cmd| cmd.argv().join(" ");
         assert_eq!(line(Cmd::Home { job: job.clone() }), "printenv HOME");
-        assert_eq!(line(Cmd::WorktreeConfig { job: job.clone() }), "agentctl config --cwd /w/src --json");
         assert_eq!(line(Cmd::WorktreeList { job: job.clone(), path: path.clone() }), "env LC_ALL=C git -C /w/src worktree list --porcelain");
         assert_eq!(
             line(Cmd::BranchKnown { job: job.clone(), path: path.clone() }),

@@ -10,9 +10,7 @@ use agentctl::core::ports::files::Files;
 struct State {
     dirs: BTreeSet<PathBuf>,
     files: BTreeMap<PathBuf, String>,
-    private: BTreeSet<PathBuf>,
     symlinks: BTreeMap<PathBuf, PathBuf>,
-    foreign: BTreeSet<PathBuf>,
     /// 今のディレクトリ（`absolute` の基準）。既定は `/`。
     cwd: Option<PathBuf>,
     /// パスごとの `read` と `resolve` の回数（同じものを何度も読んでいないかを確かめる）。
@@ -53,18 +51,8 @@ impl FakeFiles {
         state.files.retain(|file, _| !file.starts_with(path));
     }
 
-    pub fn files_under(&self, dir: &Path) -> Vec<(PathBuf, String)> {
-        let state = self.0.borrow();
-        state.files.iter().filter_map(|(file, text)| Some((file.strip_prefix(dir).ok()?.to_path_buf(), text.clone()))).collect()
-    }
-
     pub fn symlink(&self, link: &Path, target: &Path) {
         self.0.borrow_mut().symlinks.insert(link.to_path_buf(), target.to_path_buf());
-    }
-
-    pub fn owned_by_someone_else(&self, dir: &Path) {
-        self.mkdir_p(dir).unwrap();
-        self.0.borrow_mut().foreign.insert(dir.to_path_buf());
     }
 
     fn followed(&self, path: &Path) -> PathBuf {
@@ -91,10 +79,6 @@ impl FakeFiles {
 
     pub fn set_cwd(&self, dir: &Path) {
         self.0.borrow_mut().cwd = Some(dir.to_path_buf());
-    }
-
-    pub fn is_private(&self, dir: &Path) -> bool {
-        self.0.borrow().private.contains(dir)
     }
 
     pub fn reads_of(&self, path: &Path) -> usize {
@@ -148,28 +132,10 @@ impl Files for FakeFiles {
         let path = self.followed(path);
         path == Path::new("/") || self.0.borrow().dirs.contains(&path)
     }
-
-    fn exists(&self, path: &Path) -> bool {
-        self.is_dir(path) || self.0.borrow().files.contains_key(&self.followed(path))
-    }
-
-    fn remove_file(&self, path: &Path) {
-        self.0.borrow_mut().files.remove(path);
-    }
-
-    fn private_dir(&self, dir: &Path, _like: &Path) -> Result<()> {
-        if self.0.borrow().foreign.contains(dir) {
-            return Err(Error::invalid(format!("{} is not owned by you; refusing to use it", dir.display())));
-        }
-        self.mkdir_p(dir)?;
-        self.0.borrow_mut().private.insert(dir.to_path_buf());
-        Ok(())
-    }
 }
 
 impl FakeFiles {
-    pub fn has_children(&self, dir: &Path) -> bool {
-        let state = self.0.borrow();
-        state.files.keys().any(|file| file.starts_with(dir)) || state.dirs.iter().any(|other| other != dir && other.starts_with(dir))
+    pub fn exists(&self, path: &Path) -> bool {
+        self.is_dir(path) || self.0.borrow().files.contains_key(&self.followed(path))
     }
 }

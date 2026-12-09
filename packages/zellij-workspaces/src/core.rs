@@ -1,8 +1,12 @@
+pub mod agents;
 pub mod badges;
 pub mod cmd;
+pub mod detect;
 pub mod keys;
 pub mod model;
+pub mod pane;
 pub mod roles;
+pub mod survey;
 pub mod tree;
 pub mod worktree;
 
@@ -17,17 +21,20 @@ pub enum Incoming {
     /// daemon が求めた、タブごとの git の場所と、知らされた cwd（`workspaces-repos`）。
     Repos(model::Repos),
     Cwd { pane_id: u32, cwd: std::path::PathBuf },
-    /// 外から知らされたペインの cwd（`workspaces-cwd`）。`None` は取り消し。daemon と view の両方に届く。
-    CwdOverride { pane_id: u32, cwd: Option<std::path::PathBuf> },
     Folds(model::Folds),
     /// `/cache` に保存してあった開き具合。起動時に 1 回だけ届く。
     SavedFolds(model::SavedFolds),
-    /// `/cache` に保存してある、セッションごとの git の場所と知らされた cwd。daemon と view の起動時と、view の走査のたびに届く。
+    /// `/cache` に保存してあった、サイドバーの開閉。view の起動時に 1 回だけ届く。
+    SavedSidebar(model::SavedSidebar),
+    /// 同じセッションの別のタブの view が決めた、サイドバーの開閉（`workspaces-sidebar`）。反転ではなく、決めた後の値。
+    Sidebar(model::SavedSidebar),
+    /// `/cache` に保存してある、セッションごとの git の場所。daemon と view の起動時と、view の走査のたびに届く。
     SavedPlaces(model::SavedRepos),
     /// 走査で分かった今のセッションの名前。daemon は画面なしの plugin で、`ModeUpdate` はモードが変わるまで届かないため、これで知る。
     CurrentSession(String),
     /// Zellij の `SessionUpdate`。サーバーが持つ一覧（他の view の走査で更新される）で、古いことがある。
-    Sessions { groups: Vec<model::Group>, tabs: std::collections::BTreeMap<String, Vec<model::SessionTab>> },
+    /// `clients` は今のセッションに繋がっているクライアントの数（今のセッションが一覧にないときは `None`）。0 は、誰も見ていない背景のセッション。
+    Sessions { groups: Vec<model::Group>, tabs: std::collections::BTreeMap<String, Vec<model::SessionTab>>, clients: Option<usize> },
     /// 他の view が走査して、変わった一覧（`workspaces-sessions`）。送り手が確かめた一覧なので、group の消失も受け入れる。
     SessionPush { groups: Vec<model::Group>, tabs: std::collections::BTreeMap<String, Vec<model::SessionTab>> },
     /// `RefreshSessions` で走査した、いまのグループの並びと他のセッションのタブ。これが最初に届くまで、木は描かない。
@@ -41,16 +48,16 @@ pub enum Incoming {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Outgoing {
     QueryCwd { pane_id: u32 },
-    /// `json` を、pipe の `name`（`pipes::REPOS`、`pipes::FOLDS`、`pipes::SESSIONS`）で `to` の各 view に配る。
+    /// `json` を、pipe の `name`（`pipes::REPOS`、`pipes::FOLDS`、`pipes::SESSIONS`、`pipes::SIDEBAR`、タブの印とバーの文字の `workspaces-badges`）で `to` の各ペインに配る。
     Push { to: Vec<u32>, name: &'static str, json: String },
-    /// 自分の操作で `name` の開き具合を変えたことを `/cache` の保存内容に反映する（`Default` は、開くも畳むも外す）。
+    /// 自分の操作で `name` の開き具合を変えたことを `/cache` の保存内容に反映する。
     /// 読み直した内容にこの 1 件だけを足して書く（全体を書き戻さない）。読めない内容のときは書かない。
     SetFold { name: String, fold: model::Fold },
-    /// `name` を、今のグループだったことのあるものとして、保存内容に足す（読み直して足す。読めなければ書かない）。
-    MarkVisited { name: String },
+    /// サイドバーの開閉を `/cache/sidebar.json` に書く（丸ごと。1 つの値なので、読み直さない）。
+    SaveSidebar { collapsed: bool },
     /// 消えたセッションの名前を、保存内容から忘れる（読み直して外す。読めなければ書かない）。
     ForgetFolds { names: Vec<String> },
-    /// `session` のタブごとの git の場所と知らされた cwd を、`/cache` の保存内容に書く（読み直して、そのセッションの分だけを置き換える）。
+    /// `session` のタブごとの git の場所を、`/cache` の保存内容に書く（読み直して、そのセッションの分だけを置き換える）。
     SavePlaces { session: String, repos: model::Repos },
     /// 今のセッションの名前を、セッションの走査で求める。分かれば `Incoming::CurrentSession` で返す。
     QuerySession,
@@ -74,8 +81,8 @@ pub mod pipes {
     pub const FOLDS: &str = "workspaces-folds";
     /// 走査で変わったグループの一覧。タブが前に出たときに、背景の view が古い木を見せないよう、走査した view が配る。
     pub const SESSIONS: &str = "workspaces-sessions";
-    /// 外のプログラムが、ペインの cwd を知らせる。本文は `{"pane": <id>, "cwd": "<絶対パス>"}`、取り消しは `"cwd": null`。
-    pub const CWD: &str = "workspaces-cwd";
+    /// サイドバーの開閉。keybind を受けたアクティブなタブの view が決めて、同じセッションの全 view に配る。本文は `{"collapsed": <bool>}`。
+    pub const SIDEBAR: &str = "workspaces-sidebar";
 }
 
 pub const WASM: &str = "zellij-workspaces.wasm";

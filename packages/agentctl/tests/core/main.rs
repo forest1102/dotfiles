@@ -5,4 +5,3 @@ mod common;
 
 mod commands;
 mod ports;
-mod state_machine;

@@ -57,6 +57,7 @@ fn the_names_of_the_pipes_shared_with_the_other_views_stay_the_same() {
     assert_eq!(pipes::REPOS, "workspaces-repos");
     assert_eq!(pipes::FOLDS, "workspaces-folds");
     assert_eq!(pipes::SESSIONS, "workspaces-sessions");
+    assert_eq!(pipes::SIDEBAR, "workspaces-sidebar");
 }
 
 /// view に配った内容（宛先と、配った全体）。
@@ -73,11 +74,6 @@ fn pushed(effects: &[Fx]) -> Vec<(Vec<u32>, Repos)> {
 /// view に配った、タブごとの git の場所。
 fn pushed_repos(effects: &[Fx]) -> Vec<(Vec<u32>, BTreeMap<u64, Place>)> {
     pushed(effects).into_iter().map(|(to, repos)| (to, repos.places)).collect()
-}
-
-/// view に配った、知らされた cwd。
-fn pushed_overrides(effects: &[Fx]) -> Vec<(Vec<u32>, BTreeMap<u32, PathBuf>)> {
-    pushed(effects).into_iter().map(|(to, repos)| (to, repos.overrides)).collect()
 }
 
 #[test]
@@ -214,10 +210,6 @@ fn asked_git_roots(effects: &[Fx]) -> Vec<PathBuf> {
         .collect()
 }
 
-fn told(pane_id: u32, cwd: Option<&str>) -> Event<Cmd, Incoming> {
-    Event::Ext(Incoming::CwdOverride { pane_id, cwd: cwd.map(PathBuf::from) })
-}
-
 #[test]
 fn each_tab_gets_the_main_repository_of_its_first_pane_and_the_view_is_told_once_per_change() {
     let mut daemon = Daemon::default();
@@ -260,89 +252,28 @@ fn a_directory_that_is_not_a_repository_has_no_repo_and_a_new_view_pane_gets_the
 }
 
 #[test]
-fn a_told_cwd_wins_over_the_process_cwd_until_it_is_withdrawn() {
+fn the_place_of_a_tab_follows_the_process_cwd_of_its_first_pane_and_only_that() {
     let mut daemon = Daemon::default();
     let mut layout = terminals(&[&[(10, 0, 0)]]);
     layout.get_mut(&0).unwrap().push(plugin(8, VIEW_URL));
     place(&mut daemon, "main", 1, named(&["Tab #1"]), layout);
     assert_eq!(renames(&daemon.handle(cwd(10, "/r/a"))), [(1, "a".to_string())]);
-    let told_main = daemon.handle(git_root_done("/r/a", Ok(&in_main("/r/a"))));
-    assert_eq!(pushed_repos(&told_main), [(vec![8], [(1, main_place("/r/a"))].into())]);
+    let in_main_checkout = daemon.handle(git_root_done("/r/a", Ok(&in_main("/r/a"))));
+    assert_eq!(pushed_repos(&in_main_checkout), [(vec![8], [(1, main_place("/r/a"))].into())]);
     daemon.handle(Event::Tabs(named(&["a"])));
 
-    // 知らされた cwd の場所を git に問い合わせる。タブ名は、そこが linked worktree と分かってから、worktree の名前にする
-    let effects = daemon.handle(told(10, Some("/t/feat")));
-    assert!(renames(&effects).is_empty(), "the place is not known yet");
-    assert_eq!(asked_git_roots(&effects), [PathBuf::from("/t/feat")]);
-    assert!(asked_cwds(&effects).is_empty());
-    let told_linked = daemon.handle(git_root_done("/t/feat", Ok(&in_linked("/r/a", "/t/feat"))));
-    assert_eq!(renames(&told_linked), [(1, "feat".to_string())]);
-    assert_eq!(pushed_repos(&told_linked), [(vec![8], [(1, linked_place("/r/a", "/t/feat"))].into())]);
+    // 別の worktree へ移ったら、その cwd の場所を git に問う。タブ名は、cwd の名前になる
+    let moved = daemon.handle(cwd(10, "/t/feat"));
+    assert_eq!(asked_git_roots(&moved), [PathBuf::from("/t/feat")]);
+    assert_eq!(renames(&moved), [(1, "feat".to_string())]);
+    let linked = daemon.handle(git_root_done("/t/feat", Ok(&in_linked("/r/a", "/t/feat"))));
+    assert_eq!(pushed_repos(&linked), [(vec![8], [(1, linked_place("/r/a", "/t/feat"))].into())]);
     daemon.handle(Event::Tabs(named(&["feat"])));
 
-    // 取り消されたら、プロセスの cwd に戻る。プロセスの cwd の場所は覚えているので、聞き直さない
-    let withdrawn = daemon.handle(told(10, None));
-    assert_eq!(renames(&withdrawn), [(1, "a".to_string())]);
-    assert!(asked_git_roots(&withdrawn).is_empty());
-    assert_eq!(pushed_repos(&withdrawn), [(vec![8], [(1, main_place("/r/a"))].into())]);
-    daemon.handle(Event::Tabs(named(&["a"])));
-
-    // どのタブも使わなくなった場所は忘れたので、もう一度知らされたら問い直す
-    let again = daemon.handle(told(10, Some("/t/feat")));
-    assert_eq!(asked_git_roots(&again), [PathBuf::from("/t/feat")]);
-    daemon.handle(git_root_done("/t/feat", Ok(&in_linked("/r/a", "/t/feat"))));
-    daemon.handle(Event::Tabs(named(&["feat"])));
-
-    // プロセスの cwd が変わっても、知らされた cwd のほうを使う
-    let moved = daemon.handle(cwd(10, "/r/a/sub"));
-    assert!(renames(&moved).is_empty() && pushed_repos(&moved).is_empty() && asked_git_roots(&moved).is_empty());
-}
-
-#[test]
-fn a_told_cwd_in_a_worktree_names_a_tab_without_asking_zellij_for_the_process_cwd() {
-    let mut daemon = Daemon::default();
-    daemon.handle(told(10, Some("/t/feat")));
-    let effects = place(&mut daemon, "main", 1, named(&["Tab #1"]), terminals(&[&[(10, 0, 0)]]));
-    assert!(asked_cwds(&effects).is_empty());
-    assert!(renames(&effects).is_empty(), "the place is not known yet");
-    let effects = daemon.handle(git_root_done("/t/feat", Ok(&in_linked("/r/a", "/t/feat"))));
-    assert!(asked_cwds(&effects).is_empty());
-    assert_eq!(renames(&effects), [(1, "feat".to_string())]);
-
-    // メインのチェックアウトの中なら、知らされる前と同じく、プロセスの cwd で名前を付ける
-    let mut daemon = Daemon::default();
-    daemon.handle(told(10, Some("/r/a/docs")));
-    place(&mut daemon, "main", 1, named(&["Tab #1"]), terminals(&[&[(10, 0, 0)]]));
-    let effects = daemon.handle(git_root_done("/r/a/docs", Ok(&in_main("/r/a"))));
-    assert!(renames(&effects).is_empty());
-    assert_eq!(asked_cwds(&effects), [10]);
-    assert_eq!(renames(&daemon.handle(cwd(10, "/r/a"))), [(1, "a".to_string())]);
-}
-
-#[test]
-fn moving_inside_the_same_checkout_does_not_rename_the_tab() {
-    let mut daemon = Daemon::default();
-    place(&mut daemon, "main", 1, named(&["Tab #1"]), terminals(&[&[(10, 0, 0)]]));
-    daemon.handle(cwd(10, "/r/a"));
-    daemon.handle(git_root_done("/r/a", Ok(&in_main("/r/a"))));
-    daemon.handle(Event::Tabs(named(&["a"])));
-
-    // Claude が worktree に入ると、その worktree の名前になる。worktree の中で移っても、名前は変わらない
-    daemon.handle(told(10, Some("/t/feat")));
-    assert_eq!(renames(&daemon.handle(git_root_done("/t/feat", Ok(&in_linked("/r/a", "/t/feat"))))), [(1, "feat".to_string())]);
-    daemon.handle(Event::Tabs(named(&["feat"])));
-    for dir in ["/t/feat/packages/foo", "/t/feat/docs"] {
-        let effects = daemon.handle(told(10, Some(dir)));
-        assert!(renames(&effects).is_empty(), "{dir}");
-        assert!(renames(&daemon.handle(git_root_done(dir, Ok(&in_linked("/r/a", "/t/feat"))))).is_empty(), "{dir}");
-    }
-
-    // メインのチェックアウトに戻ると、プロセスの cwd の名前に戻る。その中で移っても、名前は変わらない
-    daemon.handle(told(10, Some("/r/a/packages/foo")));
-    assert_eq!(renames(&daemon.handle(git_root_done("/r/a/packages/foo", Ok(&in_main("/r/a"))))), [(1, "a".to_string())]);
-    daemon.handle(Event::Tabs(named(&["a"])));
-    daemon.handle(told(10, Some("/r/a/docs")));
-    assert!(renames(&daemon.handle(git_root_done("/r/a/docs", Ok(&in_main("/r/a"))))).is_empty());
+    // どのタブも使わなくなった場所は忘れるので、戻ったら問い直す
+    let back = daemon.handle(cwd(10, "/r/a"));
+    assert_eq!(asked_git_roots(&back), [PathBuf::from("/r/a")]);
+    assert_eq!(renames(&back), [(1, "a".to_string())]);
 }
 
 #[test]
@@ -355,7 +286,7 @@ fn a_worktree_made_again_at_the_same_place_from_another_repository_is_asked_abou
     daemon.handle(cwd(10, "/r/a"));
     daemon.handle(git_root_done("/r/a", Ok(&in_main("/r/a"))));
     // `/a/app` から作った worktree にタブ 2 がある
-    assert_eq!(asked_git_roots(&daemon.handle(told(20, Some(feat)))), [PathBuf::from(feat)]);
+    assert_eq!(asked_git_roots(&daemon.handle(cwd(20, feat))), [PathBuf::from(feat)]);
     let first = daemon.handle(git_root_done(feat, Ok(&in_linked("/a/app", feat))));
     assert_eq!(pushed_repos(&first), [(vec![8], [(1, main_place("/r/a")), (2, linked_place("/a/app", feat))].into())]);
 
@@ -370,40 +301,9 @@ fn a_worktree_made_again_at_the_same_place_from_another_repository_is_asked_abou
     let mut layout = terminals(&[&[(10, 0, 0)], &[(30, 0, 0)]]);
     layout.get_mut(&0).unwrap().push(plugin(8, VIEW_URL));
     daemon.handle(Event::Panes(layout));
-    assert_eq!(asked_git_roots(&daemon.handle(told(30, Some(feat)))), [PathBuf::from(feat)]);
+    assert_eq!(asked_git_roots(&daemon.handle(cwd(30, feat))), [PathBuf::from(feat)]);
     let again = daemon.handle(git_root_done(feat, Ok(&in_linked("/b/app", feat))));
     assert_eq!(pushed_repos(&again), [(vec![8], [(1, main_place("/r/a")), (2, linked_place("/b/app", feat))].into())]);
-}
-
-#[test]
-fn the_told_cwds_go_to_the_views_with_the_places_and_a_view_that_appears_later_gets_them_too() {
-    let mut daemon = Daemon::default();
-    with_view_pane(&mut daemon);
-    let effects = daemon.handle(told(20, Some("/t/feat")));
-    assert_eq!(pushed_overrides(&effects), [(vec![8], [(20, PathBuf::from("/t/feat"))].into())]);
-
-    // 知らせを受けたあとに開いた view にも、配る内容の一部として届く（pipe は 1 回しか来ない）
-    let mut layout = terminals(&[&[(10, 0, 0)], &[(20, 0, 0)]]);
-    layout.get_mut(&0).unwrap().extend([plugin(8, VIEW_URL), plugin(12, VIEW_URL)]);
-    let effects = daemon.handle(Event::Panes(layout));
-    assert_eq!(pushed_overrides(&effects), [(vec![12], [(20, PathBuf::from("/t/feat"))].into())]);
-
-    let withdrawn = daemon.handle(told(20, None));
-    assert_eq!(pushed_overrides(&withdrawn), [(vec![8, 12], BTreeMap::new())]);
-}
-
-#[test]
-fn the_told_cwd_of_a_pane_that_closed_is_dropped_even_when_a_plugin_has_the_same_id() {
-    let mut daemon = Daemon::default();
-    with_view_pane(&mut daemon);
-    daemon.handle(told(10, Some("/t/a")));
-    daemon.handle(told(20, Some("/t/b")));
-    // 端末 20 が閉じた。plugin の id は端末とは別の数え方なので、同じ 20 の plugin があっても残さない
-    let mut layout = terminals(&[&[(10, 0, 0)], &[]]);
-    layout.get_mut(&0).unwrap().push(plugin(8, VIEW_URL));
-    layout.get_mut(&1).unwrap().push(plugin(20, "file:/x/other.wasm"));
-    let effects = daemon.handle(Event::Panes(layout));
-    assert_eq!(pushed_overrides(&effects), [(vec![8], [(10, PathBuf::from("/t/a"))].into())]);
 }
 
 /// `/cache` に保存するよう頼んだ、（セッション、タブごとの場所）。
@@ -448,7 +348,7 @@ fn the_places_are_saved_for_the_session_each_time_they_change_and_only_once_its_
 fn a_restarted_daemon_tells_the_saved_places_at_once_and_keeps_them_until_git_answers() {
     // Zellij はセッションに入るたびに plugin を起動し直す。保存済みの場所を、git に問い直すあいだも配る
     let mut daemon = Daemon::default();
-    daemon.handle(saved_main(&[(1, main_place("/r/a")), (2, linked_place("/r/a", "/t/x"))], &[]));
+    daemon.handle(saved_main(&[(1, main_place("/r/a")), (2, linked_place("/r/a", "/t/x"))]));
     let started = with_view_pane(&mut daemon);
     let seeded: BTreeMap<u64, Place> = [(1, main_place("/r/a")), (2, linked_place("/r/a", "/t/x"))].into();
     assert_eq!(pushed_repos(&started).last(), Some(&(vec![8], seeded.clone())), "the saved places of this session, not of another one");
@@ -476,11 +376,10 @@ fn a_renamed_session_saves_its_places_under_the_new_name_and_forgets_the_old_one
     assert!(same.is_empty());
 }
 
-/// 保存済みの `main` の場所と知らされた cwd（と、別のセッション `other` の場所）。
-fn saved_main(places: &[(u64, Place)], told: &[(u32, &str)]) -> Event<Cmd, Incoming> {
-    let main =
-        Repos { places: places.iter().cloned().collect(), overrides: told.iter().map(|(pane, cwd)| (*pane, PathBuf::from(cwd))).collect() };
-    let other = Repos { places: [(1, main_place("/r/zzz"))].into(), overrides: BTreeMap::new() };
+/// 保存済みの `main` の場所（と、別のセッション `other` の場所）。
+fn saved_main(places: &[(u64, Place)]) -> Event<Cmd, Incoming> {
+    let main = Repos { places: places.iter().cloned().collect() };
+    let other = Repos { places: [(1, main_place("/r/zzz"))].into() };
     Event::Ext(Incoming::SavedPlaces(BTreeMap::from([("main".to_string(), main), ("other".to_string(), other)])))
 }
 
@@ -488,7 +387,7 @@ fn saved_main(places: &[(u64, Place)], told: &[(u32, &str)]) -> Event<Cmd, Incom
 fn a_background_daemon_learns_its_session_from_a_scan_and_tells_nothing_before_that_until_its_first_timer() {
     // 画面なしの plugin には、モードが変わるまで `ModeUpdate` が届かない
     let mut daemon = Daemon::default();
-    daemon.handle(saved_main(&[(1, main_place("/r/a"))], &[]));
+    daemon.handle(saved_main(&[(1, main_place("/r/a"))]));
     let mut layout = terminals(&[&[(10, 0, 0)], &[(20, 0, 0)]]);
     layout.get_mut(&0).unwrap().push(plugin(8, VIEW_URL));
     daemon.layout_mut().own_id = Some(1);
@@ -512,27 +411,31 @@ fn a_background_daemon_learns_its_session_from_a_scan_and_tells_nothing_before_t
 }
 
 #[test]
-fn a_restarted_daemon_gets_back_the_told_cwds_and_keeps_a_worktree_tab_in_its_worktree() {
-    // 知らされた cwd は 1 回しか送られない。保存しておかないと、プロセスの cwd（メインのチェックアウト）でまとめ直してしまう
+fn a_restarted_daemon_starts_from_the_saved_places_of_its_session_and_does_not_move_a_tab_while_git_is_asked() {
     let mut daemon = Daemon::default();
-    daemon.handle(saved_main(&[(1, linked_place("/r/a", "/t/x"))], &[(10, "/t/x"), (99, "/closed")]));
+    // 古い形で保存した内容（知らされた cwd の `overrides` がある）でも、場所は読める
+    let old = r#"{"main":{"places":{"1":{"repo":"/r/a","worktree":"/t/x"}},"overrides":{"10":"/t/x"}}}"#;
+    daemon.handle(Event::Ext(Incoming::SavedPlaces(serde_json::from_str(old).unwrap())));
     let started = with_view_pane(&mut daemon);
-    let (_, told) = pushed(&started).pop().unwrap();
-    assert_eq!(told.overrides, BTreeMap::from([(10, PathBuf::from("/t/x"))]), "the closed pane's is dropped");
-    assert_eq!(told.places, BTreeMap::from([(1, linked_place("/r/a", "/t/x"))]));
-    assert_eq!(asked_git_roots(&started), [PathBuf::from("/t/x")]);
-    assert!(pushed_repos(&daemon.handle(cwd(10, "/r/a"))).is_empty(), "the process cwd does not move it");
-    assert!(pushed_repos(&daemon.handle(git_root_done("/t/x", Ok(&in_linked("/r/a", "/t/x"))))).is_empty());
+    let (_, pushed_now) = pushed(&started).pop().unwrap();
+    assert_eq!(pushed_now.places, BTreeMap::from([(1, linked_place("/r/a", "/t/x"))]));
+    assert!(asked_git_roots(&started).is_empty(), "no pane cwd is known yet");
+    let asked = daemon.handle(cwd(10, "/r/a"));
+    assert_eq!(asked_git_roots(&asked), [PathBuf::from("/r/a")]);
+    assert!(pushed_repos(&asked).is_empty(), "the saved place stays while git is asked");
+    assert_eq!(pushed_repos(&daemon.handle(git_root_done("/r/a", Ok(&in_main("/r/a"))))), [(vec![8], [(1, main_place("/r/a"))].into())]);
 }
 
 #[test]
 fn once_git_has_answered_for_a_tab_its_saved_place_is_not_used_again() {
     let mut daemon = Daemon::default();
-    daemon.handle(saved_main(&[(1, main_place("/r/a"))], &[]));
+    daemon.handle(saved_main(&[(1, main_place("/r/a"))]));
     with_view_pane(&mut daemon);
     daemon.handle(cwd(10, "/tmp/scratch"));
     let outside = daemon.handle(git_root_done("/tmp/scratch", Err("not a git repository")));
     assert_eq!(pushed_repos(&outside), [(vec![8], BTreeMap::new())]);
-    // 次の cwd を問っているあいだも、保存済みの場所には戻らない（知らされた cwd が変わったので配るが、場所は空のまま）
-    assert_eq!(pushed_repos(&daemon.handle(told(10, Some("/r/new")))), [(vec![8], BTreeMap::new())]);
+    // 次の cwd を問っているあいだも、保存済みの場所には戻らない（場所は空のまま）
+    let asked = daemon.handle(cwd(10, "/r/new"));
+    assert_eq!(asked_git_roots(&asked), [PathBuf::from("/r/new")]);
+    assert!(pushed_repos(&asked).is_empty(), "nothing to tell: the places stay empty");
 }

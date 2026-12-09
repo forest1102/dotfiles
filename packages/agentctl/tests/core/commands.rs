@@ -1,14 +1,4 @@
 mod config;
-mod group;
-mod launch;
-mod layout;
-mod list;
-mod new_pane;
-mod open;
-mod pane_cwd;
 mod project;
 mod projects;
-mod remove;
 mod run_claude;
-mod status_check;
-mod workspace;

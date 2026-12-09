@@ -128,6 +128,7 @@ pub fn translate<C: DeserializeOwned, I>(event: &Event, stdout_reason: Option<St
         Event::Mouse(mouse) => ev::Event::Mouse(match mouse {
             Mouse::LeftClick(line, col) if *line >= 0 => ev::Mouse::LeftClick { line: *line as usize, col: *col, at_ms: unix_now_ms() },
             Mouse::RightClick(line, _) if *line >= 0 => ev::Mouse::RightClick { line: *line as usize },
+            Mouse::Hover(line, _) if *line >= 0 => ev::Mouse::Hover { line: *line as usize },
             Mouse::ScrollUp(_) => ev::Mouse::ScrollUp,
             Mouse::ScrollDown(_) => ev::Mouse::ScrollDown,
             _ => return None,
@@ -171,7 +172,6 @@ pub enum Call {
     FocusSelf,
     OpenPopup { url: String, config: BTreeMap<String, String>, line: usize, column: usize, width: usize, height: usize },
     Pipe { destination: u32, name: String, payload: Option<String> },
-    SetPopupSize { width: usize, height: usize },
     CloseSelf,
 }
 
@@ -207,7 +207,6 @@ pub fn plan<C: Command, O>(effect: ev::Effect<C, O>) -> Result<Call, O> {
             Call::Pipe { destination: origin, name: pipes::MENU_RESULT.into(), payload: serde_json::to_string(&result).ok() }
         }
         E::MenuFailed { origin } => Call::Pipe { destination: origin, name: pipes::MENU_FAILED.into(), payload: None },
-        E::SetPopupSize { width, height } => Call::SetPopupSize { width, height },
         E::ClosePopup => Call::CloseSelf,
         E::Ext(out) => return Err(out),
     })
@@ -237,7 +236,6 @@ pub fn execute(call: Call) {
             open_plugin_popup_with_options(url, config, line, column, width, height, options);
         }
         Call::Pipe { destination, name, payload } => send(destination, &name, payload),
-        Call::SetPopupSize { width, height } => set_popup_size(width, height),
         Call::CloseSelf => close_self(),
     }
 }
@@ -402,7 +400,10 @@ mod tests {
     fn mouse_clicks_above_the_pane_and_events_we_do_not_use_are_ignored() {
         assert_eq!(translate::<Cmd, ()>(&Event::Mouse(Mouse::LeftClick(-1, 0)), None), None);
         assert_eq!(translate::<Cmd, ()>(&Event::Mouse(Mouse::RightClick(2, 5)), None), Some(Ev::Mouse(ev::Mouse::RightClick { line: 2 })));
-        assert_eq!(translate::<Cmd, ()>(&Event::Mouse(Mouse::Hover(1, 1)), None), None);
+        // スクロールの知らせには位置がないので、ポインタの行は Hover から知る
+        assert_eq!(translate::<Cmd, ()>(&Event::Mouse(Mouse::Hover(1, 1)), None), Some(Ev::Mouse(ev::Mouse::Hover { line: 1 })));
+        assert_eq!(translate::<Cmd, ()>(&Event::Mouse(Mouse::Hover(-1, 1)), None), None);
+        assert_eq!(translate::<Cmd, ()>(&Event::Mouse(Mouse::Hold(1, 1)), None), None);
         assert_eq!(translate::<Cmd, ()>(&Event::Visible(true), None), None);
     }
 

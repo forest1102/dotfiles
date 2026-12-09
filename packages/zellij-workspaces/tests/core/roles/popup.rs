@@ -1,7 +1,10 @@
-use crate::common::{arrange, sessions, URL};
+use crate::common::{agent, arrange, session_update, sessions, show, sidebar, URL};
+use zellij_workspaces::core::agents::AgentState;
 use zellij_plugin_kit::core::event::{Event, Key};
+use zellij_plugin_kit::core::popup::MenuSpec;
 use zellij_plugin_kit::core::role::Role;
 use zellij_plugin_kit::testing::{choose, press_keys, result_of, right_click, screen};
+use zellij_workspaces::core::cmd::Cmd;
 use zellij_workspaces::core::roles::view::View;
 use zellij_workspaces::core::roles::Popup;
 use zellij_workspaces::core::Fx;
@@ -97,4 +100,44 @@ fn the_rename_dialog_shows_the_action_the_name_and_three_buttons_that_save_clear
     let mut cancelled = Popup::new(spec, FROM_PANE);
     dialog(&mut cancelled);
     assert_eq!(clicked(&mut cancelled, "esc cancel"), [Fx::ClosePopup]);
+}
+
+fn agent_menu(view: &mut View) -> MenuSpec {
+    show(view, &[agent("main", 2, 7, AgentState::Working)]);
+    let line = screen(view, 20, 32).line_of("proj7");
+    let Some(Fx::OpenPopup { spec, url, .. }) = view.handle(right_click(line)).into_iter().next() else { panic!("no popup") };
+    assert_eq!(url, URL, "the agent menu is this plugin in popup mode too");
+    spec
+}
+
+#[test]
+fn the_agent_menu_offers_focus_and_close_pane_and_returns_the_chosen_one_to_the_view_without_running_anything() {
+    let mut popup = Popup::new(agent_menu(&mut sidebar()), FROM_PANE);
+    let shown = screen(&mut popup, 20, 40);
+    assert!(shown.shows("Focus") && shown.shows("Close pane") && !shown.shows("Remove"));
+
+    for (keys, item) in [(vec![Key::Enter], "focus"), (vec![Key::Down, Key::Enter], "close_pane")] {
+        let effects = press_keys(&mut Popup::new(agent_menu(&mut sidebar()), FROM_PANE), &keys);
+        assert_eq!(result_of(&effects, FROM_PANE).item, item);
+        assert_eq!(effects.last(), Some(&Fx::ClosePopup));
+    }
+}
+
+#[test]
+fn the_choice_in_the_agent_menu_goes_back_through_the_view() {
+    let mut view = sidebar();
+    let mut popup = Popup::new(agent_menu(&mut view), FROM_PANE);
+    let chosen = result_of(&press_keys(&mut popup, &[Key::Down, Key::Enter]), FROM_PANE);
+    assert_eq!(view.handle(Event::MenuResult(chosen)), [Fx::Run(Cmd::ClosePane { session: "main".into(), pane_id: 7 })]);
+}
+
+#[test]
+fn events_other_than_keys_and_clicks_are_ignored_by_a_popup_and_ask_for_no_redraw() {
+    let mut popup = Popup::new(agent_menu(&mut sidebar()), FROM_PANE);
+    popup.take_dirty();
+    assert!(popup.handle(Event::Timer).is_empty() && popup.handle(Event::Granted).is_empty());
+    assert!(popup.handle(right_click(2)).is_empty());
+    assert!(popup.handle(Event::CmdDone { cmd: Cmd::ListPanes { session: "main".into(), generation: 1 }, result: Ok("[]".into()) }).is_empty());
+    assert!(popup.handle(session_update(&[("main", true)], &[])).is_empty());
+    assert!(!popup.take_dirty(), "nothing changed");
 }

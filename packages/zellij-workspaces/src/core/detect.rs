@@ -1,33 +1,14 @@
-//! Zellij のペインから Claude を見つけ、画面とタイトルから状態を決める。純粋な関数だけを置く。
+//! Claude のペインの画面とタイトルから、状態を決める。純粋な関数だけを置く。規則は組み込みの `detect.toml` だけ。
 
 use std::str::FromStr;
 
-use agentctl_types::AgentState;
 use anodized::spec;
 use regex::Regex;
 use serde::Deserialize;
 
-use super::naming::program_name;
-use super::pane::PaneInfo;
+use super::agents::AgentState;
 
 const DEFAULT_MANIFEST: &str = include_str!("detect.toml");
-
-/// 画面を読む対象: 端末ペインで、終わっておらず、前面のコマンドが Claude のもの。
-pub fn is_running_claude(pane: &PaneInfo, names: &[String]) -> bool {
-    !pane.is_plugin && !pane.exited && pane.pane_command.as_deref().is_some_and(|command| is_claude_pane(command, names))
-}
-
-/// グループを消す前の確認に使う。前面のコマンドが取れなかった端末ペインも、Claude かもしれないので数える。
-pub fn may_be_claude(pane: &PaneInfo, names: &[String]) -> bool {
-    !pane.is_plugin && !pane.exited && pane.pane_command.as_deref().is_none_or(|command| is_claude_pane(command, names))
-}
-
-/// `pane_command`（前面のプロセスの argv を空白でつないだ文字列）の先頭の語の basename が、
-/// `names` のどれかなら Claude のペイン。引数は見ない（`vim claude.txt` を誤認しない）。
-fn is_claude_pane(pane_command: &str, names: &[String]) -> bool {
-    let name = program_name(pane_command);
-    names.iter().any(|candidate| candidate == name)
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Region {
@@ -232,10 +213,6 @@ mod tests {
     const WORKING_LINE: &str = "✻ Pondering… (3s · esc to interrupt)";
     const FOOTER_LINE: &str = "⏵⏵ accept edits on · esc to interrupt";
 
-    fn names() -> Vec<String> {
-        vec!["claude".into()]
-    }
-
     #[test]
     fn classification_never_fails_on_odd_screens() {
         let manifest = Manifest::default();
@@ -283,16 +260,6 @@ mod tests {
         assert_eq!(classify(("blocked", 5), ("idle", 5)), AgentState::Blocked, "the first one at a tie");
         assert_eq!(classify(("idle", 5), ("blocked", 5)), AgentState::Idle);
         assert_eq!(classify(("working", 0), ("idle", 1999)), AgentState::Idle);
-    }
-
-    #[test]
-    fn only_the_first_word_of_the_command_decides_whether_it_is_claude() {
-        assert!(is_claude_pane("/a/b/claude --x", &names()));
-        assert!(is_claude_pane("claude", &names()));
-        assert!(!is_claude_pane("vim claude.txt", &names()));
-        assert!(!is_claude_pane("sleep 200", &names()));
-        assert!(!is_claude_pane("", &names()));
-        assert!(is_claude_pane("sleep 200", &["sleep".to_string()]));
     }
 
     #[test]
@@ -378,7 +345,7 @@ mod tests {
 
     // ---- 実物の画面 ----
 
-    const IDLE: &str = include_str!("../../../tests/fixtures/screens/idle.txt");
+    const IDLE: &str = include_str!("../../tests/fixtures/screens/idle.txt");
 
     #[test]
     fn a_real_idle_claude_screen_is_idle_whatever_the_pane_title_says() {

@@ -1,6 +1,5 @@
 {
   config,
-  pkgs,
   lib,
   ...
 }:
@@ -46,13 +45,44 @@ let
   launcher = config.agentLauncher;
   # KDL のノード名・MessagePlugin の URL は、プラグインの絶対パスから作る
   workspacesUrl = "file:${launcher.plugins.workspaces}";
-  agentsUrl = "file:${launcher.plugins.agents}";
 
-  # タブの枠（左に workspaces と agents、下にバー）を含む既定のレイアウトは、agentctl の layout が唯一の作り手
-  defaultLayout = pkgs.runCommand "zellij-default-layout.kdl" {
-    AGENTCTL_WORKSPACES_WASM = launcher.plugins.workspaces;
-    AGENTCTL_AGENTS_WASM = launcher.plugins.agents;
-  } "${launcher.package}/bin/agentctl layout --default > $out";
+  # タブの枠（左に幅 32 のサイドバー、下に 1 行のバー）。本体の `inner` は、最初のタブでは `children`、「+」のタブでは `pane`。
+  # サイドバーの view の設定（mode "view" だけ）は、キーの MessagePlugin と完全に同じにする。
+  # MessagePlugin は、同じ URL・同じ設定のプラグインにだけ届く
+  tabFrame = inner: ''
+    pane split_direction="vertical" {
+        pane size=32 borderless=true {
+            plugin location="${workspacesUrl}" {
+                mode "view"
+            }
+        }
+        ${inner}
+    }
+    pane size=1 borderless=true {
+        plugin location="${workspacesUrl}" {
+            mode "bar"
+        }
+    }
+  '';
+  indent8 =
+    text:
+    lib.concatMapStringsSep "\n" (line: "        ${line}") (lib.splitString "\n" (lib.removeSuffix "\n" text));
+
+  # 初期タブと「+」のタブは、この枠（default_tab_template / new_tab_template）になる。本体は普通のシェルのペイン（Claude は自動で起動しない）。
+  # kdl 4（Zellij が使う構文解析）は、子を持つノードの `}` のあとに改行が要る
+  workspaceLayout = ''
+    layout {
+        default_tab_template {
+    ${indent8 (tabFrame "children")}
+        }
+        new_tab_template {
+    ${indent8 (tabFrame "pane")}
+        }
+        tab {
+            pane
+        }
+    }
+  '';
 
   numberedTabs = lib.concatStringsSep "\n        " (
     lib.genList (
@@ -72,8 +102,6 @@ let
                     mode "view"
                 }'';
   viewMessage = url: pluginMessage url "keybind";
-  # 新しいペイン: agents の view が、フォーカス中のペインの Claude の記録（agentctl の hooks）と cwd から、開き先を決める
-  newPaneMessage = pluginMessage agentsUrl "new_pane";
 in
 {
   programs.zellij = {
@@ -117,12 +145,8 @@ in
       theme = "rose-pine";
       # `default` という名前は Zellij 組み込みのレイアウトと同じになり、セッションマネージャーが組み込みの方を選んでしまうため、別の名前にする
       default_layout = "workspace";
-      # セッションのレイアウトを保存して、あとから再開できるようにする。Claude のペインは、agentctl が Claude を端末の前面のジョブとして動かし、終わったら自分をシェルに置き換える（`run-claude --then-shell`）。
-      # Claude の実行中は、agentctl が `zellij action set-resurrect-command` で「worktree で始まるシェル」として復元させると宣言する（終わったら宣言を消す）。
-      # そのため、保存しても Claude の待機ペイン（Enter で素の claude が再実行される）は残らない。
-      # 復元のコマンドが `default_shell` と文字列で完全に一致すると素のシェルのペインになるので、値は agentLauncher.shell（agentctl の `AGENTCTL_SHELL`）と同じにする
-      session_serialization = true;
-      default_shell = config.agentLauncher.shell;
+      # 終わったセッションを保存・復元しない。どのセッションも、いつも今のレイアウトで始まる
+      session_serialization = false;
       # 起動時のヒント画面とリリースノートを出さない（キー入力を奪うため）
       show_startup_tips = false;
       show_release_notes = false;
@@ -154,28 +178,15 @@ in
             bind "Esc" "Enter" { SwitchToMode "Normal"; }
             bind "Ctrl b" { Write 2; SwitchToMode "Normal"; }
 
-            // ペイン（herdr: v / minus / x / z / h j k l / shift+h j k l / tab）
-            // v / -: Claude が今いる worktree に合わせて開く（プラグイン経由）。V / _: Zellij 既定の開き方（フォーカス中のペインと同じ場所。プラグインが動かないときの逃げ道）
-            bind "v" {
-                ${newPaneMessage "right"}
-                SwitchToMode "Normal"
-            }
-            bind "-" {
-                ${newPaneMessage "down"}
-                SwitchToMode "Normal"
-            }
-            bind "V" { NewPane "Right"; SwitchToMode "Normal"; }
-            bind "_" { NewPane "Down"; SwitchToMode "Normal"; }
+            // ペイン（herdr: v / minus / x / z / h j k l / tab）
+            bind "v" { NewPane "Right"; SwitchToMode "Normal"; }
+            bind "-" { NewPane "Down"; SwitchToMode "Normal"; }
             bind "x" { CloseFocus; SwitchToMode "Normal"; }
             bind "z" { ToggleFocusFullscreen; SwitchToMode "Normal"; }
             bind "h" "Left" { MoveFocus "Left"; SwitchToMode "Normal"; }
             bind "j" "Down" { MoveFocus "Down"; SwitchToMode "Normal"; }
             bind "k" "Up" { MoveFocus "Up"; SwitchToMode "Normal"; }
             bind "l" "Right" { MoveFocus "Right"; SwitchToMode "Normal"; }
-            bind "H" { MovePane "Left"; SwitchToMode "Normal"; }
-            bind "J" { MovePane "Down"; SwitchToMode "Normal"; }
-            bind "K" { MovePane "Up"; SwitchToMode "Normal"; }
-            bind "L" { MovePane "Right"; SwitchToMode "Normal"; }
             bind "Tab" { FocusNextPane; SwitchToMode "Normal"; }
             bind "Shift Tab" { FocusPreviousPane; SwitchToMode "Normal"; }
             bind "P" { SwitchToMode "RenamePane"; PaneNameInput 0; }
@@ -196,9 +207,9 @@ in
             bind "W" { SwitchToMode "RenameTab"; TabNameInput 0; }
             bind "D" { CloseTab; SwitchToMode "Normal"; }
 
-            // セッション（herdr: q / w / g）。w と g はどちらもセッションマネージャーを開く
+            // セッション（herdr: q / w）。w はセッションマネージャーを開く
             bind "q" { Detach; }
-            bind "w" "g" {
+            bind "w" {
                 LaunchOrFocusPlugin "session-manager" {
                     floating true
                     move_to_focused_tab true
@@ -207,19 +218,13 @@ in
             }
 
             // サイドバー（herdr: b で開閉）
-            // b: 現在のタブのサイドバー（workspaces と agents の両方）を畳む / 戻す
-            // s / a: workspaces / agents にフォーカスする（Esc か操作の後に元へ戻る）
+            // b: サイドバーを畳む / 戻す（全タブ・全セッションに効く）。g: サイドバーにフォーカスする（Esc か操作の後に元へ戻る）
             bind "b" {
                 ${viewMessage workspacesUrl "collapse"}
-                ${viewMessage agentsUrl "collapse"}
                 SwitchToMode "Normal"
             }
-            bind "s" {
+            bind "g" {
                 ${viewMessage workspacesUrl "focus"}
-                SwitchToMode "Normal"
-            }
-            bind "a" {
-                ${viewMessage agentsUrl "focus"}
                 SwitchToMode "Normal"
             }
             // G: 新しい worktree（workspaces が、ブランチ名を尋ねて今のタブの場所から作る）/ o: 新しいグループ（workspaces が名前を尋ねる）
@@ -231,11 +236,6 @@ in
                 ${viewMessage workspacesUrl "new_group"}
                 SwitchToMode "Normal"
             }
-
-            // herdr にはない Zellij 固有の操作
-            bind "f" { ToggleFloatingPanes; SwitchToMode "Normal"; }
-            bind "F" { TogglePaneEmbedOrFloating; SwitchToMode "Normal"; }
-            bind "Space" { NextSwapLayout; SwitchToMode "Normal"; }
         }
         resize {
             bind "Esc" "Enter" { SwitchToMode "Normal"; }
@@ -294,8 +294,5 @@ in
     }
   '';
 
-  # 初期タブと「+」のタブは、この workspace.kdl の枠（default_tab_template / new_tab_template）になる。
-  # `zellij action new-tab --layout <file>`（agentctl launch / workspace）は default_tab_template を使わず、
-  # そのファイルだけでタブを作る（agentctl が同じ枠を付けて出力する）。
-  xdg.configFile."zellij/layouts/workspace.kdl".source = defaultLayout;
+  xdg.configFile."zellij/layouts/workspace.kdl".text = workspaceLayout;
 }

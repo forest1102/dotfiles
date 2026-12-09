@@ -1,31 +1,18 @@
 //! 浮動メニュー（popup のモード）の役。キーとクリックを `PopupState` に渡し、結果を呼び出し元のペインへ返す。
-//! プラグインごとに違うのは、問い合わせの項目（`Kind::Query`）で何を走らせ、その答えをどんな選択肢にするかだけなので、
-//! それを `PopupQuery` で受ける。
+//! プラグインごとに違うのは、役が使う `Cmd`・`Incoming`・`Outgoing` の型だけ（浮動メニューはコマンドを走らせない）なので、それを `PopupTypes` で受ける。
 
 use std::marker::PhantomData;
 
 use super::event::{Effect, Event, Mouse};
 use super::layout::Layout;
-use super::popup::{effects, Expansion, MenuSpec, PopupState};
+use super::popup::{effects, MenuSpec, PopupState};
 use super::role::Role;
 
-/// 浮動メニューの問い合わせ。既定では、問い合わせの項目を持たない（何も走らせず、どの答えも受けない）。
-pub trait PopupQuery {
+/// 浮動メニューを置くプラグインの型。浮動メニューはコマンドを走らせず、役の型だけを合わせる。
+pub trait PopupTypes {
     type Cmd;
     type In;
     type Out;
-
-    /// 問い合わせの項目を選んだときに走らせる効果。`target` はメニューの `MenuSpec::target`。
-    fn query(target: &str) -> Option<Effect<Self::Cmd, Self::Out>> {
-        let _ = target;
-        None
-    }
-
-    /// 走らせたコマンドの答えを、メニューの新しい選択肢にする。自分の問い合わせの答えでなければ `None`（その答えは受けない）。
-    fn expanded(cmd: &Self::Cmd, result: Result<String, String>) -> Option<Result<Expansion, String>> {
-        let _ = (cmd, result);
-        None
-    }
 }
 
 pub struct PopupRole<Q> {
@@ -33,13 +20,13 @@ pub struct PopupRole<Q> {
     state: PopupState,
     origin: u32,
     dirty: bool,
-    query: PhantomData<Q>,
+    types: PhantomData<Q>,
 }
 
 impl<Q> PopupRole<Q> {
     /// `origin` は、メニューを開いたペイン。結果はそこへ返す。開いた直後に 1 回描く。
     pub fn new(spec: MenuSpec, origin: u32) -> Self {
-        PopupRole { layout: Layout::default(), state: PopupState::new(spec), origin, dirty: true, query: PhantomData }
+        PopupRole { layout: Layout::default(), state: PopupState::new(spec), origin, dirty: true, types: PhantomData }
     }
 
     pub fn state(&self) -> &PopupState {
@@ -47,20 +34,15 @@ impl<Q> PopupRole<Q> {
     }
 }
 
-impl<Q: PopupQuery> Role<Q::Cmd, Q::In, Q::Out> for PopupRole<Q> {
+impl<Q: PopupTypes> Role<Q::Cmd, Q::In, Q::Out> for PopupRole<Q> {
     fn handle(&mut self, event: Event<Q::Cmd, Q::In>) -> Vec<Effect<Q::Cmd, Q::Out>> {
         let outs = match event {
             Event::Key(key) => self.state.key(key),
             Event::Mouse(Mouse::LeftClick { line, col, .. }) => self.state.click(line, col),
-            Event::CmdDone { cmd, result } => match Q::expanded(&cmd, result) {
-                Some(expansion) => self.state.expanded(expansion),
-                None => return Vec::new(),
-            },
             _ => return Vec::new(),
         };
         self.dirty = true;
-        let target = self.state.spec.target.clone();
-        effects(self.origin, outs, |_| Q::query(&target))
+        effects(self.origin, outs)
     }
 
     fn take_dirty(&mut self) -> bool {
@@ -72,7 +54,7 @@ impl<Q: PopupQuery> Role<Q::Cmd, Q::In, Q::Out> for PopupRole<Q> {
     }
 }
 
-/// プラグインによらない振る舞い。プラグインの問い合わせ（`PopupQuery`）を使う振る舞いは、各プラグインのテストが見る。
+/// プラグインによらない振る舞い。
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -81,16 +63,16 @@ mod tests {
 
     const FROM_PANE: u32 = 9;
 
-    /// 問い合わせの項目を持たない浮動メニュー。
-    struct NoQuery;
+    /// 型だけを決める、テスト用の浮動メニュー。
+    struct TestTypes;
 
-    impl PopupQuery for NoQuery {
+    impl PopupTypes for TestTypes {
         type Cmd = String;
         type In = ();
         type Out = ();
     }
 
-    type Popup = PopupRole<NoQuery>;
+    type Popup = PopupRole<TestTypes>;
 
     #[test]
     fn choosing_an_item_returns_it_to_the_view_and_closes_and_escape_closes_without_a_result() {

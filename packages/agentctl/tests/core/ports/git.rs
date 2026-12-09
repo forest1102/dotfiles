@@ -34,17 +34,11 @@ impl GitHarness for FakeGitHarness {
     fn init_empty_repo(&self, path: &Path) {
         self.git.init(path, false);
     }
-    fn commit_all(&self, dir: &Path) {
-        self.git.commit_all(dir);
-    }
-    fn add_origin(&self, main_root: &Path) {
-        self.git.add_origin(main_root);
+    fn add_worktree(&self, main_root: &Path, path: &Path, branch: &str) {
+        self.git.add_worktree(main_root, path, branch);
     }
     fn add_detached_worktree(&self, main_root: &Path, path: &Path) {
         self.git.add_detached_worktree(main_root, path);
-    }
-    fn delete_dir(&self, path: &Path) {
-        self.files.remove_all(path);
     }
 }
 

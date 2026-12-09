@@ -1,4 +1,3 @@
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
 use agentctl::core::ports::files::Files;
@@ -25,16 +24,6 @@ impl FilesHarness for RealFilesHarness {
 #[test]
 fn the_real_files_keep_the_files_contract() {
     files_contract(|| RealFilesHarness(RealWorld::new()));
-}
-
-#[test]
-fn a_private_directory_is_only_for_its_owner() {
-    let world = RealWorld::new();
-    let dir = world.root.join("sockets/agentctl");
-
-    RealFiles.private_dir(&dir, &world.home).unwrap();
-
-    assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
 }
 
 #[test]

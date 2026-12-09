@@ -99,7 +99,8 @@ impl<D: PluginDef> Host<D> {
         let mut dirty = false;
         while let Some(event) = queue.pop() {
             let Some(role) = &mut self.role else { return dirty };
-            role.layout_mut().now = unix_now_ms() / 1000;
+            let now_ms = unix_now_ms();
+            role.layout_mut().now_ms = now_ms;
             let effects = role.handle(event);
             dirty |= role.take_dirty();
             let follow_up: Vec<Ev<D>> = effects.into_iter().filter_map(apply).filter_map(D::run).collect();

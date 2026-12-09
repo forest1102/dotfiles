@@ -3,33 +3,35 @@
 //! 操作: タブの切り替え、他のセッションの行のクリック（展開・折りたたみ）、今のセッションの畳み（矢印のクリック）、
 //! 今のセッションの名前のクリック（タブの追加）、走査による他のセッションのタブの変化、タイマー、
 //! メニューからのタブの名前の変更と閉じる操作、daemon が配るタブの場所（リポジトリと linked worktree）の変化、
-//! リポジトリと worktree の行の右クリック（選んでメニューを開く）。view はタブの名前や並びを自分では変えないので、
+//! リポジトリと worktree の行の右クリック（選んでメニューを開く）、フォーカスを借りる（keybind）・返す（Esc）。view はタブの名前や並びを自分では変えないので、
 //! 名前の変更・閉じる操作・フォーカスの移動は、Zellij が返すはずの `TabUpdate`（`Event::Tabs`）を返して反映する。
 //! 参照モデル: タブ（id と名前、並び順＝位置）とその場所、アクティブなタブ、最近使った順（切り替えの履歴）、今のセッションを畳んでいるか、他のセッションの展開とそのタブ、
-//! 右クリックで選んだリポジトリ・worktree の行を、
+//! フォーカスを借りているか、選んでいる行（借りたときの今のタブの行・畳んでいれば今のグループの行、右クリックで選んだリポジトリ・worktree の行）を、
 //! 実装を呼ばずに別に持つ。view のペインはタブ 1 にあり、タブ 1 は閉じない（サイドバー自身が消えるため）。
-//! 走査が生きている group を 1 回見失っても、描く木から生きている group が消えない（`Miss`）／確かめの走査のタイマーは、待っているものがなければ 1 つだけ予約する。
+//! 走査が生きている group を 1 回見失っても、描く木から生きている group が消えない（`Miss`）／確かめの走査は、予約済みの一番遅い予定が今から 1.5 秒後より前なら予約する（予定と `SetTimeout(1.5)` は必ず対）。
 //! 不変条件: 画面は今のセッションのタブを 1 回ずつ出し（畳んでいる間は 0 件）、◆ はアクティブなタブだけ／展開した他のセッションのタブだけがその下に出る／
 //! タブの並びは、リポジトリ（最初に現れた順）ごとにメインのチェックアウトのタブ、worktree（最初に現れた順）ごとのタブ、そのあとに場所のないタブ（それぞれ位置の順）／
-//! 選んだリポジトリ・worktree の行は、出ている間は選んだ行として描かれ、消えたら何も選んだ行として描かれない／
+//! 選択の帯は、フォーカスを借りているあいだだけ、選んだ行に出る（借りていないときは、右クリックで選んだ行があっても帯は出ない）／
+//! 借りるときは今のタブの行（畳んでいれば今のグループの行）から始まり、Esc で返すと選択は消える／
 //! 今のタブの帯は 1 行以下で、左端の棒と同じ行（色で見る）／最下行は `+ New`／名前のクリックは今のセッションに新しいタブを足し（畳んでいれば開く）、矢印のクリックは何も実行せず開閉だけする／
 //! アクティブなタブを閉じるときは最近使ったタブ（なければ左隣、なければ先頭）へ先に移る／閉じるのがアクティブでなければ移らない／
 //! コマンドは走らせない。セッションの走査（`RefreshSessions`）を頼むのは、自分のタブが前に出たときと、タイマー（アクティブなときだけ。追加のタイマーが先に鳴ったときは、アクティブでなくても）。
-//! 周期のタイマーは、追加のタイマーが待っていないときに鳴ったときだけ、鳴らし直す（鎖は 1 本）。
+//! 鳴った時刻が追加の予定時刻に届いていないタイマーは周期のタイマーで、鳴らし直す。予定時刻を過ぎて鳴ったものは追加の分で、走査だけして鳴らし直さない（鎖は 1 本）。
 //! 開き具合を変える操作は、そのたびに変えた分を保存する（`SetFold`）。
 
-use crate::common::{running, screen, sessions};
+use crate::common::{pane_height_for_tree, running, sessions, tree_screen};
 use proptest::prelude::*;
 use proptest_state_machine::{prop_state_machine, ReferenceStateMachine, StateMachineTest};
-use zellij_plugin_kit::core::event::{Event, Mouse};
+use zellij_plugin_kit::core::event::{Event, Key, Mouse, SidebarCmd};
 use zellij_plugin_kit::core::layout::TabRef;
 use zellij_plugin_kit::core::role::Role;
 use zellij_plugin_kit::presentation::Draw;
 use zellij_plugin_kit::testing::{choose, left_click, opened_menu, right_click};
 use zellij_workspaces::core::roles::view::View;
 use std::collections::BTreeMap;
+use zellij_workspaces::core::cmd::Cmd;
 use zellij_workspaces::core::model::{Group, Place, Repos, SessionTab};
-use zellij_workspaces::core::roles::REFRESH_SECS;
+use zellij_workspaces::core::roles::TICK_SECS;
 use zellij_workspaces::core::{Fx, Incoming, Outgoing};
 
 #[derive(Debug, Clone)]
@@ -39,17 +41,33 @@ enum Step {
     FoldCurrent,
     AddTab,
     OtherTabsChange(usize),
-    /// 走査が、生きている `other` を、ないか終わったものとして報告する（書き込み中のメタデータを読んだとき）。
-    Miss(bool),
+    /// 走査が、生きている `other` を、ないものとして報告する（書き込み中のメタデータを読んだとき）。
+    Miss,
     /// 他の view が配った、確かめ済みの一覧（今と同じ内容）。
     Push,
-    Timer,
+    /// タイマーが鳴る。時計を `u64` ミリ秒進める（追加の予定時刻より前か後か、前の走査から 5 秒たつかたたないか、の両方を通る）。
+    Timer(u64),
     Rename(u64),
     Close(u64),
     /// daemon が、タブの場所を配り直す（そのタブの場所だけが変わる）。
     Place(u64, Spot),
     /// リポジトリか worktree の行（ラベル）を右クリックする。
     MenuOnPlace(&'static str),
+    /// `focus` の keybind でフォーカスを借りる（アクティブなタブの view だけが応える）。
+    Focus,
+    /// Esc でフォーカスを返す。
+    Esc,
+}
+
+/// 選んでいる行。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sel {
+    /// 借りたときのアクティブなタブの行。
+    Tab(u64),
+    /// 今のグループの行（借りたとき、今のグループが畳まれていた）。
+    Group,
+    /// 右クリックで選んだリポジトリ・worktree の行のラベル。
+    Place(&'static str),
 }
 
 /// タブの場所。`App` と `Lib` はメインのチェックアウト、`Feat` と `Fix` は `app` の linked worktree。
@@ -104,13 +122,18 @@ struct Model {
     other_count: usize,
     /// 直前の自分の走査が `other` を見失った（残してある）。続けて見失うと、消えたと認める。
     suspect: bool,
-    /// 予約してある追加のタイマーの数（確かめの走査）。
-    extra: usize,
+    /// 追加の走査（確かめの走査）の予定時刻（ミリ秒）。
+    extra_due: Vec<u64>,
+    /// 時計（ミリ秒）と、前に走査を頼んだ時刻（ミリ秒）。
+    now_ms: u64,
+    last_scan_ms: Option<u64>,
     clicks: u64,
     /// タブの場所（ないタブは場所なし）。
     spots: BTreeMap<u64, Spot>,
-    /// 右クリックで選んだリポジトリ・worktree の行のラベル。他の行を押すと外れる。
-    picked: Option<&'static str>,
+    /// フォーカスを借りているか。借りているあいだだけ、選択の帯が出る。
+    leased: bool,
+    /// 選んでいる行。他の行を押すと外れ、フォーカスを返すと消える。
+    sel: Option<Sel>,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -125,7 +148,7 @@ struct Expect {
     refresh: bool,
     /// 確かめの走査のタイマーを新しく予約するか。
     confirm_timer: bool,
-    /// 周期のタイマー（`REFRESH_SECS`）を鳴らし直すか。
+    /// 周期のタイマー（`TICK_SECS`）を鳴らし直すか。
     rearm: bool,
 }
 
@@ -213,7 +236,7 @@ impl Model {
         let mut expect = Expect::default();
         // 行を押す操作は、選んでいた行を外す（押した行が選ばれる）
         if matches!(step, Step::ClickOther | Step::FoldCurrent | Step::AddTab | Step::Rename(_) | Step::Close(_)) {
-            self.picked = None;
+            self.sel = None;
         }
         match step {
             Step::Switch(id) => {
@@ -241,18 +264,28 @@ impl Model {
                 self.other_count = *count;
                 self.suspect = false;
             }
-            // 1 回の走査では、生きている group を木から消さない。待っているタイマーがなければ、確かめの走査を 1 つ予約する
-            Step::Miss(_) => {
+            // 1 回の走査では、生きている group を木から消さない。予約済みの一番遅い予定が今から 1.5 秒後より前なら、確かめの走査を予約する
+            // （予約が間近でも、確かめの走査は今から 1.5 秒あける）
+            Step::Miss => {
                 self.suspect = true;
-                expect.confirm_timer = self.extra == 0;
-                self.extra = 1;
+                expect.confirm_timer = self.extra_due.iter().max().is_none_or(|latest| *latest < self.now_ms + 1500);
+                if expect.confirm_timer {
+                    self.extra_due.push(self.now_ms + 1500);
+                }
             }
             Step::Push => self.suspect = false,
-            // 追加のタイマーが先に鳴ったら、それを使う（アクティブでなくても走査する）
-            Step::Timer => {
-                expect.refresh = self.extra > 0 || self.active == 1;
-                expect.rearm = self.extra == 0;
-                self.extra = self.extra.saturating_sub(1);
+            // 予定時刻を過ぎて鳴ったタイマーは追加の分（アクティブでなくても走査し、鳴らし直さない）。
+            // そうでなければ周期の分（アクティブなタブで、前の走査から 5 秒以上たっていれば走査し、鳴らし直す）
+            Step::Timer(advance) => {
+                self.now_ms += advance;
+                if self.extra_due.first().is_some_and(|due| self.now_ms >= *due) {
+                    self.extra_due.remove(0);
+                    expect.refresh = true;
+                } else {
+                    let due = self.last_scan_ms.is_none_or(|last| self.now_ms - last >= 5000);
+                    expect.refresh = self.active == 1 && due;
+                    expect.rearm = true;
+                }
             }
             Step::Rename(id) => {
                 let name = format!("renamed{id}");
@@ -278,7 +311,18 @@ impl Model {
             Step::Place(id, spot) => {
                 self.spots.insert(*id, *spot);
             }
-            Step::MenuOnPlace(row) => self.picked = Some(row),
+            Step::MenuOnPlace(row) => self.sel = Some(Sel::Place(row)),
+            Step::Focus => {
+                self.leased = true;
+                self.sel = Some(if self.current_folded { Sel::Group } else { Sel::Tab(self.active) });
+            }
+            Step::Esc => {
+                self.leased = false;
+                self.sel = None;
+            }
+        }
+        if expect.refresh {
+            self.last_scan_ms = Some(self.now_ms);
         }
         expect
     }
@@ -300,10 +344,13 @@ impl ReferenceStateMachine for Model {
                 // `running` が最初に渡す、`remote` が 1 つ
                 other_count: 1,
                 suspect: false,
-                extra: 0,
+                extra_due: Vec::new(),
+                now_ms: 0,
+                last_scan_ms: Some(0),
                 clicks: 0,
                 spots: BTreeMap::new(),
-                picked: None,
+                leased: false,
+                sel: None,
             })
             .boxed()
     }
@@ -317,9 +364,11 @@ impl ReferenceStateMachine for Model {
             (2, Just(Step::FoldCurrent).boxed()),
             (1, Just(Step::AddTab).boxed()),
             (2, (0..=3usize).prop_map(Step::OtherTabsChange).boxed()),
-            (2, any::<bool>().prop_map(Step::Miss).boxed()),
+            (2, Just(Step::Miss).boxed()),
+            (2, Just(Step::Focus).boxed()),
+            (2, Just(Step::Esc).boxed()),
             (1, Just(Step::Push).boxed()),
-            (2, Just(Step::Timer).boxed()),
+            (3, prop::sample::select(vec![200u64, 1000, 1600, 3000, 6000]).prop_map(Step::Timer).boxed()),
             (2, prop::sample::select(ids.clone()).prop_map(Step::Rename).boxed()),
             (4, (prop::sample::select(ids), prop::sample::select(SPOTS.to_vec())).prop_map(|(id, spot)| Step::Place(id, spot)).boxed()),
         ];
@@ -343,10 +392,15 @@ impl ReferenceStateMachine for Model {
         match step {
             // 畳んでいる間は、タブの行がないのでメニューを開けない
             // 続けて 2 回見失うと消えたと認めるので、その前に生きている走査（か、配られた一覧）を挟む
-            Step::Miss(_) => !state.suspect,
-            Step::Rename(id) => exists(id) && !state.current_folded,
-            Step::Switch(id) => exists(id),
-            Step::Close(id) => *id != 1 && exists(id) && state.tabs.len() > 1 && !state.current_folded,
+            Step::Miss => !state.suspect,
+            // フォーカスを借りているあいだの行の操作と、タブの切り替えは、借りたものを返してから（選択の動きを、この機械の外のテストで見る）
+            Step::Rename(id) => exists(id) && !state.current_folded && !state.leased,
+            Step::Switch(id) => exists(id) && !state.leased,
+            Step::ClickOther | Step::FoldCurrent | Step::AddTab => !state.leased,
+            // keybind に応えるのは、アクティブなタブの view だけ（この view はタブ 1 にある）
+            Step::Focus => state.active == 1 && !state.leased,
+            Step::Esc => state.leased,
+            Step::Close(id) => *id != 1 && exists(id) && state.tabs.len() > 1 && !state.current_folded && !state.leased,
             Step::Place(id, _) => exists(id),
             Step::MenuOnPlace(row) => state.place_rows().contains(row) && !state.current_folded,
             _ => true,
@@ -356,8 +410,10 @@ impl ReferenceStateMachine for Model {
 
 /// 色を含む描画（反転は ANSI だけの違いなので、色を含めて比べる）。
 fn drawn(view: &mut View) -> Vec<String> {
-    view.handle(Event::Resize { rows: 20, cols: 32 });
-    view.draw(20, 32)
+    // 木の領域が 20 行になる高さのペイン（下に区切りの線と一覧が続く）
+    let rows = pane_height_for_tree(20);
+    view.handle(Event::Resize { rows, cols: 32 });
+    view.draw(rows, 32)
 }
 
 struct Sut {
@@ -391,7 +447,7 @@ fn repos(model: &Model) -> Repos {
             Some((*id, Place { repo: repo.into(), worktree: worktree.map(Into::into) }))
         })
         .collect();
-    Repos { places, overrides: BTreeMap::new() }
+    Repos { places }
 }
 
 /// 名前の領域（矢印の 2 桁より右）の列。
@@ -399,7 +455,7 @@ const NAME_COL: usize = 3;
 
 /// 名前の行でメニューを開き、項目を選ぶ。
 fn pick(view: &mut View, tab: &str, label: &str, input: Option<&str>) -> Vec<Fx> {
-    let line = screen(view, 20, 32).line_of(&format!(" {tab}"));
+    let line = tree_screen(view, 20, 32).line_of(&format!(" {tab}"));
     let spec = opened_menu(&view.handle(right_click(line))).expect("the menu of the tab");
     let result = choose(&spec, label, input).unwrap_or_else(|| panic!("no item {label}"));
     view.handle(Event::MenuResult(result))
@@ -421,30 +477,26 @@ impl StateMachineTest for Sut {
         let click_at = (before.clicks + 1) * 1000;
         let expect = sut.model.step(&step);
         let view = &mut sut.view;
+        view.layout_mut().now_ms = sut.model.now_ms;
         let effects: Vec<Fx> = match &step {
             Step::Switch(_) => view.handle(Event::Tabs(zellij_tabs(&sut.model))),
             Step::ClickOther => {
-                let line = other_group_line(&screen(view, 20, 32).lines);
+                let line = other_group_line(&tree_screen(view, 20, 32).lines);
                 view.handle(left_click(line, click_at))
             }
             Step::FoldCurrent => {
-                let line = screen(view, 20, 32).line_of("main");
+                let line = tree_screen(view, 20, 32).line_of("main");
                 view.handle(left_click(line, click_at))
             }
             Step::AddTab => {
-                let line = screen(view, 20, 32).line_of("main");
+                let line = tree_screen(view, 20, 32).line_of("main");
                 view.handle(Event::Mouse(Mouse::LeftClick { line, col: NAME_COL, at_ms: click_at }))
             }
             Step::OtherTabsChange(count) => {
                 let tabs: Vec<(u64, &str)> = OTHER_TABS.iter().take(*count).enumerate().map(|(i, name)| (9 + i as u64, *name)).collect();
-                view.handle(sessions(&[("main", true, false), ("other", false, false)], &[("other", &tabs)]))
+                view.handle(sessions(&[("main", true), ("other", false)], &[("other", &tabs)]))
             }
-            Step::Miss(exited) => {
-                let other: &[(&str, bool, bool)] = if *exited { &[("other", false, true)] } else { &[] };
-                let mut groups = vec![("main", true, false)];
-                groups.extend_from_slice(other);
-                view.handle(sessions(&groups, &[]))
-            }
+            Step::Miss => view.handle(sessions(&[("main", true)], &[])),
             Step::Push => {
                 let names: Vec<String> = OTHER_TABS.iter().take(sut.model.other_count).map(|n| n.to_string()).collect();
                 let tabs = names
@@ -452,10 +504,11 @@ impl StateMachineTest for Sut {
                     .enumerate()
                     .map(|(i, name)| SessionTab { position: i, tab_id: 9 + i as u64, name: name.clone(), active: i == 0, place: None })
                     .collect();
-                let groups = vec![Group { name: "main".into(), current: true, exited: false }, Group { name: "other".into(), current: false, exited: false }];
+                let groups = vec![Group { name: "main".into(), current: true }, Group { name: "other".into(), current: false }];
                 view.handle(Event::Ext(Incoming::SessionPush { groups, tabs: BTreeMap::from([("other".to_string(), tabs)]) }))
             }
-            Step::Timer => view.handle(Event::Timer),
+            // 時計は操作の前に、参照モデルの時計に合わせてある
+            Step::Timer(_) => view.handle(Event::Timer),
             Step::Rename(id) => {
                 let old = before.tabs.iter().find(|(t, _)| t == id).unwrap().1.clone();
                 let mut effects = pick(view, &old, "Rename tab", Some(&format!("renamed{id}")));
@@ -470,20 +523,23 @@ impl StateMachineTest for Sut {
                 effects
             }
             Step::Place(..) => view.handle(Event::Ext(Incoming::Repos(repos(&sut.model)))),
+            Step::Focus => view.handle(Event::Sidebar(SidebarCmd::Focus)),
+            Step::Esc => view.handle(Event::Key(Key::Esc)),
             Step::MenuOnPlace(row) => {
-                let line = screen(view, 20, 32).line_of(row);
+                let line = tree_screen(view, 20, 32).line_of(row);
                 let effects = view.handle(right_click(line));
                 let menu = opened_menu(&effects).expect("the menu of the row");
                 assert!(menu.items.iter().any(|item| item.label == "New worktree"), "{row}: {menu:?}");
                 effects
             }
         };
-        assert!(!effects.iter().any(|fx| matches!(fx, Fx::Run(_))), "the view runs no command after {step:?}: {effects:?}");
+        let commands = |effects: &[Fx]| effects.iter().filter(|fx| matches!(fx, Fx::Run(cmd) if !matches!(cmd, Cmd::ListPanes { .. } | Cmd::DumpScreen { .. }))).count();
+        assert_eq!(commands(&effects), 0, "the view runs no command (but the questions for the list of agents) after {step:?}: {effects:?}");
         let refreshes = effects.iter().filter(|fx| matches!(fx, Fx::Ext(Outgoing::RefreshSessions))).count();
         assert_eq!(refreshes, usize::from(expect.refresh), "scanning the sessions after {step:?}");
         let confirms = effects.iter().filter(|fx| **fx == Fx::SetTimeout(1.5)).count();
         assert_eq!(confirms, usize::from(expect.confirm_timer), "scheduling the confirming scan after {step:?}");
-        let rearms = effects.iter().filter(|fx| **fx == Fx::SetTimeout(REFRESH_SECS)).count();
+        let rearms = effects.iter().filter(|fx| **fx == Fx::SetTimeout(TICK_SECS)).count();
         assert_eq!(rearms, usize::from(expect.rearm), "re-arming the periodic timer after {step:?}");
         let saves = effects.iter().filter(|fx| matches!(fx, Fx::Ext(Outgoing::SetFold { .. }))).count();
         assert_eq!(saves, usize::from(expect.folds_saved), "saving the folds after {step:?}");
@@ -506,11 +562,11 @@ impl StateMachineTest for Sut {
         let added = effects.contains(&Fx::NewTab { cwd: None });
         assert_eq!(added, expect.new_tab, "adding a tab after {step:?}");
         if matches!(step, Step::FoldCurrent | Step::ClickOther) {
-            assert!(!effects.iter().any(|fx| matches!(fx, Fx::NewTab { .. } | Fx::Run(_))), "an arrow click only folds");
+            assert!(!effects.iter().any(|fx| matches!(fx, Fx::NewTab { .. })) && commands(&effects) == 0, "an arrow click only folds");
         }
 
         let dirty = view.take_dirty();
-        let shown = screen(view, 20, 32);
+        let shown = tree_screen(view, 20, 32);
         // 反転（選択）は ANSI だけの違いなので、色を含む描画で比べる
         let drawn = drawn(view);
         assert!(dirty || drawn == sut.last_screen, "the screen changed after {step:?} but the view did not ask to be redrawn");
@@ -548,10 +604,17 @@ impl StateMachineTest for Sut {
         };
         assert_eq!(mine, wanted, "the tabs of this session grouped by their places, only the active one marked");
         // 選んだリポジトリ・worktree の行は、出ている間は選んだ行として描かれ、消えたら何も選ばれて見えない
-        if let (Some(row), false) = (sut.model.picked, sut.model.current_folded) {
-            let at = shown.lines.iter().position(|l| l.trim_start() == row);
-            assert_eq!(shown.selected, at.into_iter().collect::<Vec<_>>(), "the picked row {row} after {step:?}: {:?}", shown.lines);
-        }
+        // 選択の帯は、フォーカスを借りているあいだだけ、選んでいる行に出る（その行が出ていなければ、どこにも出ない）
+        let selected_at = match (sut.model.leased, sut.model.sel) {
+            (false, _) | (_, None) => None,
+            (true, Some(Sel::Place(row))) => shown.lines.iter().position(|l| l.trim_start() == row),
+            (true, Some(Sel::Group)) => shown.lines.iter().position(|l| l == "\u{25b6} main"),
+            (true, Some(Sel::Tab(id))) => {
+                let name = sut.model.tabs.iter().find(|(t, _)| *t == id).map(|(_, n)| n.clone());
+                name.and_then(|name| shown.lines.iter().position(|l| l.trim_start().ends_with(&format!(" {name}")) && l.contains(['\u{25c6}', '\u{25c7}'])))
+            }
+        };
+        assert_eq!(shown.selected, selected_at.into_iter().collect::<Vec<_>>(), "the selection band after {step:?}: {:?}", shown.lines);
         let wanted_other: Vec<(bool, String)> =
             if sut.model.expanded { OTHER_TABS.iter().take(sut.model.other_count).enumerate().map(|(i, n)| (i == 0, n.to_string())).collect() } else { vec![] };
         assert_eq!(theirs, wanted_other);

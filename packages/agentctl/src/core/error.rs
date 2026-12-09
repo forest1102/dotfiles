@@ -7,28 +7,23 @@ use serde::Serialize;
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     NotFound,
-    /// 現在のグループや Nix 管理の項目など、断る決まりのもの。
+    /// Nix 管理の項目など、断る決まりのもの。
     Refused,
-    Dirty,
-    Unmerged,
-    NotInZellij,
     /// 入力や設定が正しくない、リポジトリでない、など。
     Invalid,
     Io,
 }
 
-/// `--json` のときは `{"error": {kind, message, files?}}` として標準出力に出す。
+/// `--json` のときは `{"error": {kind, message}}` として標準出力に出す。
 #[derive(Debug, Clone, Serialize)]
 pub struct Error {
     pub kind: Kind,
     pub message: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub files: Vec<String>,
 }
 
 impl Error {
     pub fn new(kind: Kind, message: impl Into<String>) -> Self {
-        Self { kind, message: message.into(), files: Vec::new() }
+        Self { kind, message: message.into() }
     }
 
     pub fn invalid(message: impl Into<String>) -> Self {

@@ -1,17 +1,16 @@
-//! 浮動メニューの状態機械（List → Input / Checking → Done）を、ランダムな操作の列で確かめる。
+//! 浮動メニューの状態機械（List → Input → Done）を、ランダムな操作の列で確かめる。
 //!
-//! 操作: 矢印・j・k・Enter・Esc・Ctrl+C・文字・Backspace、行のクリック、入力のダイアログのボタン（save・clear・cancel）のクリック、問い合わせの答え（成功・失敗）。
-//! 参照モデル: 段階（一覧・入力・待ち・終わり）、選択、項目の種類、入力中の文字を、実装を呼ばずに別に持つ。
+//! 操作: 矢印・j・k・Enter・Esc・Ctrl+C・文字・Backspace、行のクリック、入力のダイアログのボタン（save・clear・cancel）のクリック。
+//! 参照モデル: 段階（一覧・入力・終わり）、選択、項目の種類、入力中の文字を、実装を呼ばずに別に持つ。
 //! ボタンは、描いた画面の中の文字（`↵ save` など）を探してその桁をクリックするので、桁の計算は参照モデルにも実装の表にも頼らない。
 //! 不変条件: 結果は高々 1 回しか返らない／終わったあとは何も出ない／どの操作の後でも、
 //! 描画は `popup_size` の枠にぴったり収まる／各操作で返るものが参照モデルの予想と一致する。
-//! 入力の段階に問い合わせの答えは来ない（入力のダイアログは問い合わせの項目を持たない）ので、その組み合わせは前提で外す。
 
 use proptest::prelude::*;
 use proptest_state_machine::{prop_state_machine, ReferenceStateMachine, StateMachineTest};
 use unicode_width::UnicodeWidthStr;
 use zellij_plugin_kit::core::event::Key;
-use zellij_plugin_kit::core::popup::{Expansion, Item, Kind, MenuSpec, Out, PopupState};
+use zellij_plugin_kit::core::popup::{Item, Kind, MenuSpec, Out, PopupState};
 use zellij_plugin_kit::presentation::text::strip_ansi;
 use zellij_plugin_kit::presentation::Draw;
 
@@ -21,7 +20,6 @@ enum Sort {
     Confirm,
     Cancel,
     Input,
-    Query,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -35,7 +33,6 @@ enum Btn {
 enum Phase {
     List,
     Input(String),
-    Checking,
     Done,
 }
 
@@ -43,9 +40,7 @@ enum Phase {
 struct Model {
     dialog: bool,
     items: Vec<(&'static str, Sort)>,
-    notes: usize,
     selected: usize,
-    hint: bool,
     phase: Phase,
 }
 
@@ -55,8 +50,6 @@ enum Step {
     /// 左の枠（0 桁目）での行のクリック。一覧の項目の行なら項目を選ぶ。
     Click(usize),
     ClickButton(Btn),
-    AnswerOk,
-    AnswerErr,
 }
 
 /// 1 回の操作で返るはずのもの。
@@ -66,8 +59,6 @@ enum Expect {
     Close,
     Finish { item: String, text: Option<String> },
     Handover,
-    Query,
-    Resize,
 }
 
 fn spec_of(model: &Model, prefill: &str) -> MenuSpec {
@@ -76,7 +67,6 @@ fn spec_of(model: &Model, prefill: &str) -> MenuSpec {
         Sort::Confirm => Kind::Confirm,
         Sort::Cancel => Kind::Cancel,
         Sort::Input => Kind::Input { prefill: prefill.into() },
-        Sort::Query => Kind::Query { token: "t".into() },
     };
     MenuSpec {
         target: "row".into(),
@@ -92,8 +82,6 @@ impl Model {
     fn step(&mut self, step: &Step) -> Expect {
         match (&mut self.phase, step) {
             (Phase::Done, _) => Expect::Nothing,
-            (Phase::Checking, Step::Key(Key::Esc)) => self.close(),
-            (Phase::Checking, Step::Key(_) | Step::Click(_)) => Expect::Nothing,
             (Phase::Input(text), Step::Key(key)) => match key {
                 Key::Esc => self.close(),
                 Key::Char(c) => {
@@ -126,19 +114,6 @@ impl Model {
                 self.step(&Step::Key(key))
             }
             (_, Step::ClickButton(_)) => Expect::Nothing,
-            (Phase::Input(_), Step::AnswerOk | Step::AnswerErr) => unreachable!("excluded by the precondition"),
-            (Phase::List | Phase::Checking, Step::AnswerOk) => {
-                self.items = vec![("a", Sort::Run), ("b", Sort::Confirm)];
-                self.notes = 1;
-                self.selected = 0;
-                self.phase = Phase::List;
-                Expect::Resize
-            }
-            (Phase::List | Phase::Checking, Step::AnswerErr) => {
-                self.hint = true;
-                self.phase = Phase::List;
-                Expect::Nothing
-            }
             (Phase::List, Step::Key(key)) => match key {
                 Key::Down | Key::Char('j') => {
                     self.selected = (self.selected + 1).min(self.items.len() - 1);
@@ -153,8 +128,8 @@ impl Model {
                 _ => Expect::Nothing,
             },
             (Phase::List, Step::Click(line)) => {
-                // 1 行目は枠、2 行目は題名、そのあとにヒント・notes・項目が並ぶ
-                let first = 2 + usize::from(self.hint) + self.notes;
+                // 1 行目は枠、2 行目は題名、そのあとに項目が並ぶ
+                let first = 2;
                 match line.checked_sub(first).filter(|i| *i < self.items.len()) {
                     Some(item) => {
                         self.selected = item;
@@ -183,11 +158,6 @@ impl Model {
                 self.phase = Phase::Done;
                 Expect::Handover
             }
-            Sort::Query => {
-                self.hint = false;
-                self.phase = Phase::Checking;
-                Expect::Query
-            }
         }
     }
 }
@@ -196,8 +166,6 @@ fn outcome(outs: &[Out]) -> Expect {
     match outs {
         [] => Expect::Nothing,
         [Out::Close] => Expect::Close,
-        [Out::Query(_)] => Expect::Query,
-        [Out::Resize { .. }] => Expect::Resize,
         [Out::Result(result), Out::Close] if result.next.is_some() => {
             assert!(result.item.is_empty(), "nothing to run before the next menu answers");
             Expect::Handover
@@ -218,12 +186,9 @@ impl ReferenceStateMachine for Model {
                 ("go", Sort::Run),
                 ("kill", Sort::Confirm),
                 ("rename", Sort::Input),
-                ("check", Sort::Query),
                 ("stop", Sort::Cancel),
             ],
-            notes: 0,
             selected: 0,
-            hint: false,
             phase: Phase::List,
         };
         let dialog = Model { dialog: true, items: vec![("form", Sort::Input)], phase: Phase::Input("あbc".into()), ..list.clone() };
@@ -243,8 +208,6 @@ impl ReferenceStateMachine for Model {
         let mut choices: Vec<(u32, BoxedStrategy<Step>)> = vec![
             (4, key.prop_map(Step::Key).boxed()),
             (2, (0usize..12).prop_map(Step::Click).boxed()),
-            (1, Just(Step::AnswerOk).boxed()),
-            (1, Just(Step::AnswerErr).boxed()),
         ];
         if state.dialog {
             let button = prop_oneof![Just(Btn::Save), Just(Btn::Clear), Just(Btn::Cancel)];
@@ -260,7 +223,6 @@ impl ReferenceStateMachine for Model {
 
     fn preconditions(state: &Model, step: &Step) -> bool {
         match step {
-            Step::AnswerOk | Step::AnswerErr => !matches!(state.phase, Phase::Input(_)),
             Step::ClickButton(_) => state.dialog,
             _ => true,
         }
@@ -302,11 +264,6 @@ impl StateMachineTest for Popup {
                 let col = text[..text.find(label).unwrap()].width();
                 sut.state.click(line, col)
             }
-            Step::AnswerOk => sut.state.expanded(Ok(Expansion {
-                notes: vec!["note".into()],
-                items: vec![Item::new("a", "Item a", Kind::Run), Item::new("b", "Item b", Kind::Confirm)],
-            })),
-            Step::AnswerErr => sut.state.expanded(Err("boom".into())),
         };
         assert_eq!(outcome(&outs), expected, "after {step:?}");
         sut.results += outs.iter().filter(|out| matches!(out, Out::Result(_))).count();

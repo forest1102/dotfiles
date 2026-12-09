@@ -101,14 +101,13 @@ fn a_directory_without_an_account_shows_the_account_of_the_directory_it_is_under
 fn a_worktree_placed_outside_the_repository_shows_the_account_of_the_main_repository_not_of_the_outer_directory() {
     let world = World::new();
     let repo = world.repo("repo");
-    world.config("[worktree]\npath = \"/trees/{name}\"\n");
-    let wt = world.launch(&repo, "feat");
-    config_with_projects(&world, &[(&repo.path, Some("/a")), (&wt.path, None), (std::path::Path::new("/trees"), Some("/outer"))]);
+    let wt = repo.worktree_at(std::path::Path::new("/trees/feat"), "feat");
+    config_with_projects(&world, &[(&repo.path, Some("/a")), (&wt, None), (std::path::Path::new("/trees"), Some("/outer"))]);
 
     let listed = world.run(&["projects"]).json();
 
     let account_of = |path: &std::path::Path| {
         listed.as_array().unwrap().iter().find(|project| project["path"] == json!(path)).unwrap()["config_dir"].clone()
     };
-    assert_eq!(account_of(&wt.path), json!("/a"));
+    assert_eq!(account_of(&wt), json!("/a"));
 }

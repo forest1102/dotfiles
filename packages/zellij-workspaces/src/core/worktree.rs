@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use anodized::spec;
 use serde::{Deserialize, Serialize};
 
-/// agentctl の設定が読めないときの置き場所。
+/// worktree の置き場所（固定）。設定では変えられない。
 pub const DEFAULT_PATH: &str = "~/.worktrees/{repoName}/{name}";
 
 /// 作る worktree の元とブランチ。手順の各 `Cmd` がこれを持ち回る。
@@ -43,7 +43,7 @@ pub fn validate_branch(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// worktree を置く場所。agentctl の `core/domain/worktree.rs::path` と同じ規則で、`template` の `{repo}` `{repoName}` `{branch}`
+/// worktree を置く場所。`template`（今は `DEFAULT_PATH` だけ）の `{repo}` `{repoName}` `{branch}`
 /// `{name}`（ブランチ名の `/` を `-` にしたもの）と先頭の `~` を展開し、相対パスはメインのルート（`repo`）からの相対にする。
 /// `branch` は `validate_branch` を通った名前であること。
 #[spec(
@@ -68,13 +68,6 @@ pub fn place(template: &str, repo: &Path, branch: &str, home: &Path) -> PathBuf 
         Ok(rest) => repo.join(home.join(rest)),
         Err(_) => repo.join(expanded),
     }
-}
-
-/// `agentctl config --json` の出力から、worktree の置き場所のテンプレート（`.worktree.path`）を取る。読めない・空なら `None`。
-pub fn template_of(config_json: &str) -> Option<String> {
-    let config: serde_json::Value = serde_json::from_str(config_json).ok()?;
-    let path = config.get("worktree")?.get("path")?.as_str()?;
-    (!path.is_empty()).then(|| path.to_string())
 }
 
 /// `git worktree list --porcelain` の出力で、`branch` を取り出している worktree。detached や別のブランチは数えない。
@@ -120,7 +113,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_template_expands_the_repository_the_branch_and_the_home_directory_like_agentctl() {
+    fn the_template_expands_the_repository_the_branch_and_the_home_directory() {
         let expand = |template: &str| place(template, Path::new("/work/app"), "feat/x", Path::new("/home/u"));
 
         assert_eq!(expand("{repo}/.claude/worktrees/{name}"), Path::new("/work/app/.claude/worktrees/feat-x"));
@@ -150,15 +143,6 @@ mod tests {
         for name in ["", " ", "-x", "--force", "a b", " a", "a ", "a\tb", "a\u{7}b"] {
             let refused = validate_branch(name);
             assert!(refused.as_ref().is_err_and(|reason| reason.starts_with("invalid branch name: ")), "{name:?}: {refused:?}");
-        }
-    }
-
-    #[test]
-    fn the_template_is_read_from_the_worktree_path_of_the_merged_config() {
-        let config = r#"{"worktree":{"path":"~/.worktrees/{repoName}/{name}"},"launch":{"focus":false},"projects":[]}"#;
-        assert_eq!(template_of(config), Some("~/.worktrees/{repoName}/{name}".to_string()));
-        for broken in ["", "not json", "{}", r#"{"worktree":{}}"#, r#"{"worktree":{"path":3}}"#, r#"{"worktree":{"path":""}}"#] {
-            assert_eq!(template_of(broken), None, "{broken:?}");
         }
     }
 
