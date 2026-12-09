@@ -11,8 +11,4 @@ pub trait Files {
     /// 今のディレクトリを基準にした絶対パス。無くてもよく、シンボリックリンクはたどらない。
     fn absolute(&self, path: &Path) -> Result<PathBuf>;
     fn is_dir(&self, path: &Path) -> bool;
-    fn exists(&self, path: &Path) -> bool;
-    fn remove_file(&self, path: &Path);
-    /// 自分だけが使えるディレクトリを（親も含めて）用意する。持ち主が `like` の持ち主と違えば `Invalid`。
-    fn private_dir(&self, dir: &Path, like: &Path) -> Result<()>;
 }

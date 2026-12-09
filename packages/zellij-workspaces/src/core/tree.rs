@@ -10,7 +10,6 @@ pub struct GroupLine {
     pub name: String,
     pub current: bool,
     pub expanded: bool,
-    pub exited: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,7 +35,6 @@ impl TabLine {
 pub enum RowKind<'a> {
     GroupsHeader,
     Group(GroupLine),
-    ExitedNote(usize),
     Repo(String),
     /// リンクした worktree の行。ラベルはルートの basename。
     Worktree(String),
@@ -148,7 +146,7 @@ fn tab_rows<'a>(tabs: &'a [TabLine], base: usize, own: bool, out: &mut Vec<Row<'
             == if groups.is_empty() || groups.iter().any(|group| group.current && group.expanded) { current.len() } else { 0 },
     ],
 )]
-pub fn build<'a>(groups: &[GroupLine], exited_hidden: usize, current: &'a [TabLine], others: &'a [(String, Vec<TabLine>)]) -> Vec<Row<'a>> {
+pub fn build<'a>(groups: &[GroupLine], current: &'a [TabLine], others: &'a [(String, Vec<TabLine>)]) -> Vec<Row<'a>> {
     let mut rows = Vec::new();
     if groups.is_empty() {
         tab_rows(current, 0, true, &mut rows);
@@ -167,9 +165,6 @@ pub fn build<'a>(groups: &[GroupLine], exited_hidden: usize, current: &'a [TabLi
         } else if let Some((_, tabs)) = others.iter().find(|(name, _)| *name == group.name) {
             tab_rows(tabs, 1, false, &mut rows);
         }
-    }
-    if exited_hidden > 0 {
-        rows.push(row(RowKind::ExitedNote(exited_hidden), 0, None, false));
     }
     rows
 }
@@ -197,7 +192,7 @@ mod tests {
     }
 
     fn kinds(tabs: &[TabLine]) -> Vec<String> {
-        build(&[], 0, tabs, &[])
+        build(&[], tabs, &[])
             .iter()
             .map(|r| match &r.kind {
                 RowKind::Repo(n) => format!("repo {n}"),
@@ -230,7 +225,7 @@ mod tests {
     #[test]
     fn repo_and_worktree_rows_are_selectable_and_keyed() {
         let tabs = [tab(0, 1, Some("/r/a")), wt_tab(1, 2, "/r/a", "/t/x"), tab(2, 3, None)];
-        let rows = build(&[], 0, &tabs, &[]);
+        let rows = build(&[], &tabs, &[]);
         let keys: Vec<Option<RowKey>> = rows.iter().filter(|r| r.selectable).map(|r| r.key.clone()).collect();
         assert_eq!(
             keys,
@@ -267,15 +262,15 @@ mod tests {
     }
 
     #[test]
-    fn groups_expand_to_their_own_tabs_and_note_hidden_exited_ones() {
+    fn groups_expand_to_their_own_tabs_and_a_folded_one_shows_only_its_row() {
         let groups = [
-            GroupLine { name: "g1".into(), current: true, expanded: true, exited: false },
-            GroupLine { name: "g2".into(), current: false, expanded: true, exited: false },
-            GroupLine { name: "g3".into(), current: false, expanded: false, exited: false },
+            GroupLine { name: "g1".into(), current: true, expanded: true },
+            GroupLine { name: "g2".into(), current: false, expanded: true },
+            GroupLine { name: "g3".into(), current: false, expanded: false },
         ];
         let current = [tab(0, 1, None)];
         let others = [("g2".to_string(), vec![TabLine { session: Some("g2".into()), ..tab(0, 9, None) }])];
-        let rows = build(&groups, 2, &current, &others);
+        let rows = build(&groups, &current, &others);
         let keys: Vec<Option<RowKey>> = rows.iter().filter(|r| r.selectable).map(|r| r.key.clone()).collect();
         assert_eq!(
             keys,
@@ -288,18 +283,17 @@ mod tests {
                 Some(RowKey::Group("g3".into())),
             ]
         );
-        assert!(matches!(rows.last().map(|r| &r.kind), Some(RowKind::ExitedNote(2))));
     }
 
     #[test]
     fn another_sessions_tabs_take_the_same_shape_but_its_repository_and_worktree_rows_are_not_selectable() {
-        let group = |name: &str, current| GroupLine { name: name.into(), current, expanded: true, exited: false };
+        let group = |name: &str, current| GroupLine { name: name.into(), current, expanded: true };
         let other = |tab: TabLine| TabLine { session: Some("g2".into()), ..tab };
         let current = [tab(0, 1, Some("/r/a")), wt_tab(1, 2, "/r/a", "/t/x")];
         // 今のセッションと同じリポジトリ・worktree（鍵が重なってはいけない）
         let others =
             [("g2".to_string(), vec![other(tab(0, 1, Some("/r/a"))), other(wt_tab(1, 2, "/r/a", "/t/x")), other(tab(2, 3, None))])];
-        let rows = build(&[group("g1", true), group("g2", false)], 0, &current, &others);
+        let rows = build(&[group("g1", true), group("g2", false)], &current, &others);
         let shape = |from: usize| -> Vec<String> {
             rows[from..]
                 .iter()
@@ -332,33 +326,32 @@ mod tests {
 
     #[test]
     fn a_gap_row_separates_the_groups_and_is_neither_selectable_nor_keyed() {
-        let group = |name: &str, current| GroupLine { name: name.into(), current, expanded: false, exited: false };
-        let rows = build(&[group("g1", true), group("g2", false), group("g3", false)], 1, &[], &[]);
+        let group = |name: &str, current| GroupLine { name: name.into(), current, expanded: false };
+        let rows = build(&[group("g1", true), group("g2", false), group("g3", false)], &[], &[]);
         let shape: Vec<&str> = rows
             .iter()
             .map(|r| match &r.kind {
                 RowKind::GroupsHeader => "header",
                 RowKind::Group(_) => "group",
                 RowKind::Gap => "gap",
-                RowKind::ExitedNote(_) => "note",
                 _ => "?",
             })
             .collect();
-        // 見出しとグループの間、最後のグループと注の間には入れない。グループの間だけ
-        assert_eq!(shape, ["header", "group", "gap", "group", "gap", "group", "note"]);
+        // 見出しとグループの間、最後のグループの後ろには入れない。グループの間だけ
+        assert_eq!(shape, ["header", "group", "gap", "group", "gap", "group"]);
         for gap in rows.iter().filter(|r| matches!(r.kind, RowKind::Gap)) {
             assert!(!gap.selectable && gap.key.is_none());
         }
         // 1 つのグループなら空行はない
-        let one = build(&[group("g1", true)], 0, &[], &[]);
+        let one = build(&[group("g1", true)], &[], &[]);
         assert!(one.iter().all(|r| !matches!(r.kind, RowKind::Gap)));
     }
 
     #[test]
     fn the_current_group_can_be_folded_and_then_hides_its_tabs() {
-        let groups = [GroupLine { name: "g1".into(), current: true, expanded: false, exited: false }];
+        let groups = [GroupLine { name: "g1".into(), current: true, expanded: false }];
         let current = [tab(0, 1, Some("/r/a")), tab(1, 2, None)];
-        let rows = build(&groups, 0, &current, &[]);
+        let rows = build(&groups, &current, &[]);
         assert_eq!(rows.len(), 2, "only the header and the group");
         assert!(matches!(&rows[1].kind, RowKind::Group(g) if g.name == "g1") && rows[1].selectable);
     }

@@ -17,12 +17,9 @@ pub struct PaneRef {
     pub is_focused: bool,
     pub is_suppressed: bool,
     pub is_floating: bool,
-    pub exited: bool,
     /// レイアウト上の位置（左上が最小）。タブの「最初のペイン」を決めるのに使う。
     pub x: usize,
     pub y: usize,
-    pub title: String,
-    pub terminal_command: Option<String>,
     pub plugin_url: Option<String>,
 }
 
@@ -59,8 +56,8 @@ pub struct Layout {
     pub panes: BTreeMap<usize, Vec<PaneRef>>,
     pub panes_seen: bool,
     pub mru: Vec<u64>,
-    /// 現在時刻（UNIX 秒）。host がイベントごとに更新する。
-    pub now: u64,
+    /// 現在時刻（UNIX ミリ秒）。host がイベントごとに更新する。`Timer` がいつ鳴ったかを知るのに使う。
+    pub now_ms: u64,
 }
 
 impl Layout {

@@ -4,5 +4,4 @@
 mod common;
 
 mod cli;
-mod job_control;
 mod process;

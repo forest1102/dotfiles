@@ -21,45 +21,13 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 name = "agentctl"
 version = "0.1.0"
 dependencies = [
- "agentctl-types",
  "anodized",
  "clap",
- "kdl",
- "libc",
  "nvw",
- "proptest",
- "proptest-state-machine",
- "regex",
  "serde",
  "serde_json",
  "tempfile",
  "toml",
-]
-
-[[package]]
-name = "agentctl-agents"
-version = "0.1.0"
-dependencies = [
- "agentctl-agents",
- "agentctl-types",
- "anodized",
- "proptest",
- "proptest-state-machine",
- "regex",
- "serde",
- "serde_json",
- "tempfile",
- "zellij-plugin-kit",
- "zellij-tile",
-]
-
-[[package]]
-name = "agentctl-types"
-version = "0.1.0"
-dependencies = [
- "clap",
- "proptest",
- "serde",
 ]
 
 [[package]]
@@ -3113,9 +3081,11 @@ dependencies = [
  "anodized",
  "proptest",
  "proptest-state-machine",
+ "regex",
  "serde",
  "serde_json",
  "tempfile",
+ "toml",
  "unicode-width 0.2.3",
  "zellij-plugin-kit",
  "zellij-tile",

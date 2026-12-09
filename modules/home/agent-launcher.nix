@@ -39,18 +39,30 @@ let
 
       nativeCheckInputs = [ pkgs.git ];
 
-      # Nix のビルドでは、proptest の件数を絞る（既定は 256 件）
-      env.PROPTEST_CASES = "24";
+      # zellij-workspaces と zellij-plugin-kit のテストは zellij-utils をネイティブでビルドする。その依存が openssl-sys（OpenSSL）と libsqlite3-sys（sqlite）を使う。
+      # 外の環境（Homebrew など）の場所を拾わないよう、Nix の openssl と sqlite を指定する（テストの派生物だけ。インストールする agentctl と wasm には足さない）。
+      # curl・zlib・nghttp2 は crate が同梱のものをビルドするので足さない
+      nativeBuildInputs = [ pkgs.pkg-config ];
+      buildInputs = [
+        pkgs.openssl
+        pkgs.sqlite
+      ];
+
+      env = {
+        OPENSSL_LIB_DIR = "${lib.getLib pkgs.openssl}/lib";
+        OPENSSL_INCLUDE_DIR = "${lib.getDev pkgs.openssl}/include";
+        OPENSSL_NO_VENDOR = "1";
+        # Nix のビルドでは、proptest の件数を絞る（既定は 256 件）
+        PROPTEST_CASES = "24";
+      };
 
       # テストでだけ anodized の #[spec] を検査する（インストールする本体のビルドには入れない）。
       # nixpkgs の cargoCheckHook は `--target` を付け、そのとき RUSTFLAGS が proc-macro（anodized のマクロ）に届かず、検査が外れる。
       # そのため `--target` を付けずに自前で走らせる。
-      # agentctl-types は、部品どうしの約束（contract feature）のテストを agentctl と同じ実行で走らせるため、一緒に指定する。
-      # 本物の Zellij に当てるテスト（`#[ignore]`）は、サンドボックスにサーバーを起動できないので走らない
+      # Claude の一覧と状態の判定の規則のテストは zellij-workspaces と zellij-plugin-kit にあるので、一緒に指定する
       checkPhase = ''
         runHook preCheck
-        # 疑似端末の上で動かすテスト（`job_control`）は、疑似端末が開けないときも、飛ばさずに失敗にする
-        AGENTCTL_REQUIRE_PTY=1 RUSTFLAGS="--cfg anodized_panic" cargo test --offline -j "$NIX_BUILD_CORES" -p agentctl -p agentctl-types
+        RUSTFLAGS="--cfg anodized_panic" cargo test --offline -j "$NIX_BUILD_CORES" -p agentctl -p zellij-workspaces -p zellij-plugin-kit
         runHook postCheck
       '';
     }
@@ -60,7 +72,6 @@ let
   # WASM はホストで実行できないためテストは cargo test（ネイティブ）側で行い、ここでは無効化する。
   wasmPlugins = {
     workspaces = "zellij-workspaces";
-    agents = "agentctl-agents";
   };
 
   buildWasmPlugin =
@@ -76,7 +87,7 @@ let
       }
     );
 
-  # wasm を置く場所は、ここだけで決める（layout の生成、zellij.nix、環境変数が同じものを使う）
+  # wasm を置く場所は、ここだけで決める（zellij.nix が使う）
   pluginPaths = lib.mapAttrs (
     _: name: "${config.xdg.configHome}/zellij/plugins/${name}.wasm"
   ) wasmPlugins;
@@ -85,9 +96,6 @@ let
 
   # 既定値と違うものだけを書く（既定値は agentctl が持つ）
   settings = {
-    # worktree の置き場所（agentctl の既定値とは違う）。{repo} {repoName} {branch} {name} と先頭の ~ が使える
-    worktree.path = "~/.worktrees/{repoName}/{name}";
-
     # プロジェクトごとに Claude アカウント（CLAUDE_CONFIG_DIR）を切り替える。
     # path はメインのリポジトリのルート。例:
     # {
@@ -136,21 +144,11 @@ let
   '';
 in
 {
-  # zellij.nix が、agentctl とプラグインの場所を共有して使う
+  # zellij.nix が、プラグインの場所を共有して使う
   options.agentLauncher = {
-    package = lib.mkOption {
-      type = lib.types.package;
-      readOnly = true;
-    };
     plugins = lib.mkOption {
       type = lib.types.attrsOf lib.types.str;
       readOnly = true;
-    };
-    # Claude のペインのシェル。Claude が終わったら、同じペインがこのシェルになる。zellij.nix の `default_shell` と同じ値にする
-    # （保存したセッションの再開で、`set-resurrect-command` のコマンドが `default_shell` と文字列で完全に一致すると、素のシェルのペインになる）
-    shell = lib.mkOption {
-      type = lib.types.str;
-      default = "zsh";
     };
     # flake の checks に出す、テストを走らせる派生物
     checks = lib.mkOption {
@@ -161,19 +159,11 @@ in
 
   config = {
     agentLauncher = {
-      package = agentctl;
       plugins = pluginPaths;
       checks.agentctl = agentctlTests;
     };
 
     home.packages = [ agentctl ];
-
-    # layout の生成と broker への依頼が使う、プラグインの場所
-    home.sessionVariables = {
-      AGENTCTL_WORKSPACES_WASM = pluginPaths.workspaces;
-      AGENTCTL_AGENTS_WASM = pluginPaths.agents;
-      AGENTCTL_SHELL = config.agentLauncher.shell;
-    };
 
     xdg.configFile = lib.mapAttrs' (
       _: name:
@@ -203,19 +193,9 @@ in
         '';
 
     programs.zsh.initContent = ''
-      # Claude が終わったら、サイドバーに知らせた cwd を取り消す（`SessionEnd` の hook が走らずに死んだときの分）。
-      # 外側の Claude の Bash ツールの中の `claude`（目印の環境変数がある）は、外側の知らせを取り消さない。
-      # Zellij が固まっていてもシェルを待たせないよう、裏で送って切り離す。終了コードは run-claude のもの
+      # いるディレクトリのプロジェクトに合わせて、アカウント（CLAUDE_CONFIG_DIR）を切り替えて Claude を起動する
       claude() {
         agentctl run-claude --cwd "$PWD" -- "$@"
-        local __status=$?
-        # 外側の Claude の Bash ツールの中（同じセッション・ペインの印がある）では、外側の知らせを取り消さない
-        if [[ $ZELLIJ_PANE_ID == <-> && "$AGENTCTL_PANE_CWD_HOOKED" != "$ZELLIJ_SESSION_NAME/$ZELLIJ_PANE_ID" ]]; then
-          # 裏のジョブの優先度は下げない（nice が許されない環境でも、警告を出さない）
-          setopt local_options no_bg_nice
-          command zellij pipe --name workspaces-cwd -- "{\"pane\":$ZELLIJ_PANE_ID,\"cwd\":null}" </dev/null >/dev/null 2>&1 &!
-        fi
-        return $__status
       }
 
       # Zellij 0.46.0 のクライアントは、セッションを切り替えるたびに signal_listener のスレッドを作り直し、古いスレッドとそのソケット 2 つを閉じない（upstream の不具合）。

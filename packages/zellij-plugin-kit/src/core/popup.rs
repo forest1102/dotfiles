@@ -12,7 +12,6 @@ pub enum Kind {
     Confirm,
     Cancel,
     Input { prefill: String },
-    Query { token: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,23 +106,15 @@ impl MenuSpec {
     }
 }
 
-pub struct Expansion {
-    pub notes: Vec<String>,
-    pub items: Vec<Item>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Out {
     Result(MenuResult),
-    Query(String),
-    Resize { width: usize, height: usize },
     Close,
 }
 
 pub(crate) enum Stage {
     List,
     Input(String),
-    Checking,
     /// 結果を返したあと。二重の実行や二重の確認メニューを防ぐため、何も受け付けない。
     Done,
 }
@@ -132,11 +123,8 @@ pub(crate) enum Stage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PopupRow {
     Title,
-    Hint,
     Note(usize),
     Item(usize),
-    /// 問い合わせの答え待ち。
-    Prompt,
     Blank,
     Input,
     Buttons,
@@ -146,7 +134,6 @@ pub struct PopupState {
     pub spec: MenuSpec,
     pub(crate) selected: usize,
     pub(crate) stage: Stage,
-    pub(crate) hint: Option<String>,
 }
 
 impl PopupState {
@@ -155,7 +142,7 @@ impl PopupState {
             [Item { kind: Kind::Input { prefill }, .. }] if spec.dialog => Stage::Input(prefill.clone()),
             _ => Stage::List,
         };
-        PopupState { spec, selected: 0, stage, hint: None }
+        PopupState { spec, selected: 0, stage }
     }
 
     fn close(&mut self) -> Vec<Out> {
@@ -202,12 +189,6 @@ impl PopupState {
                 };
                 self.hand_over(next)
             }
-            Kind::Query { token } => {
-                let token = token.clone();
-                self.hint = None;
-                self.stage = Stage::Checking;
-                vec![Out::Query(token)]
-            }
         }
     }
 
@@ -215,8 +196,6 @@ impl PopupState {
     pub fn key(&mut self, key: Key) -> Vec<Out> {
         match &mut self.stage {
             Stage::Done => Vec::new(),
-            Stage::Checking if matches!(key, Key::Esc) => self.close(),
-            Stage::Checking => Vec::new(),
             Stage::Input(text) => match key {
                 Key::Esc => self.close(),
                 Key::Char(c) => {
@@ -267,10 +246,8 @@ impl PopupState {
             return rows;
         }
         let mut rows = vec![PopupRow::Title];
-        rows.extend(self.hint.is_some().then_some(PopupRow::Hint));
         rows.extend(notes);
         rows.extend((0..self.spec.items.len()).map(PopupRow::Item));
-        rows.extend(matches!(self.stage, Stage::Checking).then_some(PopupRow::Prompt));
         rows
     }
 
@@ -310,26 +287,6 @@ impl PopupState {
             _ => Vec::new(),
         }
     }
-
-    pub fn expanded(&mut self, result: Result<Expansion, String>) -> Vec<Out> {
-        if matches!(self.stage, Stage::Done) {
-            return Vec::new();
-        }
-        self.stage = Stage::List;
-        match result {
-            Ok(expansion) => {
-                self.spec.notes = expansion.notes;
-                self.spec.items = expansion.items;
-                self.selected = 0;
-                let (width, height) = self.spec.popup_size();
-                vec![Out::Resize { width, height }]
-            }
-            Err(error) => {
-                self.hint = Some(error);
-                Vec::new()
-            }
-        }
-    }
 }
 
 pub fn popup_config(config: &BTreeMap<String, String>) -> Option<(MenuSpec, u32)> {
@@ -351,13 +308,11 @@ fn answers_at_most_once(outs: &[Out], target: &str) -> bool {
         && results.iter().all(|r| r.target == target && (r.next.is_none() || r.item.is_empty()))
 }
 
-pub fn effects<C, O>(origin: u32, outs: Vec<Out>, mut query: impl FnMut(&str) -> Option<Effect<C, O>>) -> Vec<Effect<C, O>> {
+pub fn effects<C, O>(origin: u32, outs: Vec<Out>) -> Vec<Effect<C, O>> {
     outs.into_iter()
-        .filter_map(|out| match out {
-            Out::Result(result) => Some(Effect::MenuResult { origin, result }),
-            Out::Query(token) => query(&token),
-            Out::Resize { width, height } => Some(Effect::SetPopupSize { width, height }),
-            Out::Close => Some(Effect::ClosePopup),
+        .map(|out| match out {
+            Out::Result(result) => Effect::MenuResult { origin, result },
+            Out::Close => Effect::ClosePopup,
         })
         .collect()
 }
@@ -393,7 +348,7 @@ mod tests {
     #[test]
     fn the_selection_moves_with_arrows_and_j_k_and_stops_at_the_ends() {
         let mut popup = PopupState::new(menu());
-        for key in [Key::Up, Key::Char('j'), Key::Char('j'), Key::Down, Key::Down, Key::Down, Key::Char('k')] {
+        for key in [Key::Up, Key::Char('j'), Key::Char('j'), Key::Down, Key::Down, Key::Char('k'), Key::Char('j')] {
             popup.key(key);
         }
         assert_eq!(result(&popup.key(Key::Enter)).and_then(|r| r.next.as_ref()).map(|n| n.title.as_str()), Some("Rename"));
@@ -465,27 +420,6 @@ mod tests {
         }
         let outs = popup.key(Key::Enter);
         assert_eq!(outs[0], Out::Result(MenuResult { target: "row".into(), item: "new".into(), text: Some("dev".into()), next: None }));
-    }
-
-    #[test]
-    fn a_query_waits_for_its_answer_then_rebuilds_the_choices() {
-        let mut popup = PopupState::new(menu());
-        assert_eq!(choose(&mut popup, "Check..."), [Out::Query("t".into())]);
-        assert!(popup.key(Key::Enter).is_empty() && popup.key(Key::Down).is_empty(), "keys wait for the answer");
-        let out = popup.expanded(Ok(Expansion { notes: vec!["note".into()], items: vec![Item::new("a", "A", Kind::Run)] }));
-        assert_eq!(out, [Out::Resize { width: 32, height: 6 }]);
-        assert_eq!(result(&popup.key(Key::Enter)).map(|r| r.item.as_str()), Some("a"), "the new first item is selected");
-    }
-
-    #[test]
-    fn a_failed_query_leaves_the_menu_usable() {
-        let mut failed = PopupState::new(menu());
-        choose(&mut failed, "Check...");
-        assert!(failed.expanded(Err("boom".into())).is_empty());
-        assert_eq!(failed.key(Key::Enter), [Out::Query("t".into())], "Enter tries the query again");
-        let mut escaped = PopupState::new(menu());
-        choose(&mut escaped, "Check...");
-        assert_eq!(escaped.key(Key::Esc), [Out::Close], "Esc closes while waiting");
     }
 
     #[test]

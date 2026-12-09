@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+use anodized::spec;
 use unicode_width::UnicodeWidthStr;
+use zellij_plugin_kit::core::badges::PIPE as BADGES_PIPE;
 use zellij_plugin_kit::core::event::{Event, Key, Mouse, SidebarCmd};
 use zellij_plugin_kit::core::layout::{successor_id, Layout, TabRef};
 use zellij_plugin_kit::core::lease::FocusLease;
@@ -10,13 +12,17 @@ use zellij_plugin_kit::core::popup::{Item, Kind, MenuResult, MenuSpec};
 use zellij_plugin_kit::core::push::Pushed;
 use zellij_plugin_kit::core::role::Role;
 
+use crate::core::agents::Observation;
 use crate::core::cmd::Cmd;
 use crate::core::keys::RowKey;
-use crate::core::model::{ensure_current, keep_live, validate_group_name, Fold, Folds, Listing, Model, Places, SavedFolds, SavedRepos};
-use crate::core::roles::REFRESH_SECS;
-use crate::core::tree::{build, GroupLine, Row, TabLine};
+use crate::core::model::{ensure_current, keep_live, validate_group_name, Fold, Folds, Listing, Model, Places, SavedFolds, SavedRepos, SavedSidebar};
+use crate::core::roles::TICK_SECS;
+use crate::core::survey::Survey;
+use crate::core::tree::{build, GroupLine, Row, RowKind, TabLine};
 use crate::core::worktree::{self, Job};
-use crate::core::{Ev, Fx, Incoming, Outgoing};
+use crate::core::{pipes, Ev, Fx, Incoming, Outgoing};
+
+mod agent_list;
 
 /// 追加の走査までの秒数。`NewTabIn`・kill・delete のあと、残した group の消失を確かめるときに使う。
 /// 他のセッションのメタデータは 1 秒ほどに 1 回しか書かれないので、すぐの走査では変化が見えないことがある。
@@ -30,28 +36,32 @@ enum Action {
     RenameSession,
     CloseTab,
     KillSession,
-    DeleteSession,
     NewTab,
     NewGroup,
     NewWorktree,
     DeleteWorktree,
     ForceDeleteWorktree,
+    /// 一覧の Claude のペインへ移る。
+    Focus,
+    /// 一覧の Claude のペインを閉じる。
+    ClosePane,
 }
 
 impl Action {
-    const ALL: [Action; 12] = [
+    const ALL: [Action; 13] = [
         Action::Switch,
         Action::GoToTab,
         Action::RenameTab,
         Action::RenameSession,
         Action::CloseTab,
         Action::KillSession,
-        Action::DeleteSession,
         Action::NewTab,
         Action::NewGroup,
         Action::NewWorktree,
         Action::DeleteWorktree,
         Action::ForceDeleteWorktree,
+        Action::Focus,
+        Action::ClosePane,
     ];
 
     fn id(self) -> &'static str {
@@ -62,12 +72,13 @@ impl Action {
             Action::RenameSession => "rename_session",
             Action::CloseTab => "close_tab",
             Action::KillSession => "kill_session",
-            Action::DeleteSession => "delete_session",
             Action::NewTab => "new_tab",
             Action::NewGroup => "new_group",
             Action::NewWorktree => "new_worktree",
             Action::DeleteWorktree => "delete_worktree",
             Action::ForceDeleteWorktree => "force_delete_worktree",
+            Action::Focus => "focus",
+            Action::ClosePane => "close_pane",
         }
     }
 
@@ -79,12 +90,13 @@ impl Action {
             Action::RenameSession => "Rename session",
             Action::CloseTab => "Close tab",
             Action::KillSession => "Kill session",
-            Action::DeleteSession => "Delete session",
             Action::NewTab => "New tab in this repo",
             Action::NewGroup => "New group",
             Action::NewWorktree => "New worktree",
             Action::DeleteWorktree => "Delete worktree",
             Action::ForceDeleteWorktree => "Force delete (discard changes)",
+            Action::Focus => "Focus",
+            Action::ClosePane => "Close pane",
         }
     }
 
@@ -147,12 +159,86 @@ pub fn body_height(height: usize, footer: bool) -> (usize, bool) {
     }
 }
 
-/// 描画に要る、今の画面の中身。`footer` は木の下に `+ New` を出すか。
+/// 高さの配り方。木の領域・区切りの線・一覧の領域の行数。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Split {
+    pub tree: usize,
+    pub separator: bool,
+    pub list: usize,
+}
+
+/// 高さ `height` を、およそ 60% の木の領域、1 行の区切りの線、残りの一覧の領域に分ける。描画とクリックの当たり判定が、この 1 か所を使う。
+/// 高さが 0（不明）なら `None` で、どの領域も行のぶんだけ出す。狭いときは、まず木に 1 行、次に一覧に 1 行を渡し、区切りの線は 3 行から。
+#[spec(
+    ensures: |ref split| split.is_none_or(|s| {
+        s.tree + usize::from(s.separator) + s.list == height
+            && (height < 1 || s.tree >= 1)
+            && (height < 2 || s.list >= 1)
+            && s.separator == (height >= 3)
+    }),
+)]
+pub fn split_height(height: usize) -> Option<Split> {
+    if height == 0 {
+        return None;
+    }
+    let separator = height >= 3;
+    let usable = height - usize::from(separator);
+    let tree = if usable < 2 { usable } else { ((usable * 3 + 2) / 5).clamp(1, usable - 1) };
+    Some(Split { tree, separator, list: usable - tree })
+}
+
+/// 描画に要る、今の画面の中身。`footer` は木の領域の一番下に `+ New` を出すか。
 pub enum Screen<'a> {
     Collapsed,
-    /// グループがまだ分からない。木の一部だけを先に出さないよう、文字は描かない（ペインはパネルの色で塗る）。
+    /// グループがまだ分からない。木の一部だけを先に出さないよう、文字は描かない（ペインはパネルの色で塗る。一覧も出さない）。
     Pending,
-    Tree { hint: Option<&'a str>, rows: &'a [Row<'a>], selected: Option<usize>, footer: bool },
+    /// `selected` は選択の帯を出す行（フォーカスを借りているあいだだけ）。`anchor` は、スクロールで見える範囲に入れる行
+    /// （選択があればその行、なければ今のタブの行）。
+    Tree { hint: Option<&'a str>, rows: &'a [Row<'a>], selected: Option<usize>, anchor: Option<usize>, footer: bool },
+}
+
+/// 一覧の領域の、描画に要る中身。`selected` は選択の帯を出す Claude の行の位置（フォーカスを借りているあいだだけ。
+/// Claude がいないときの `(no agents)` の 1 行は選べない）。`anchor` は、スクロールで見える範囲に入れる行（選択のある行）。
+pub struct AgentScreen<'a> {
+    pub hint: Option<&'a str>,
+    /// Claude と、今のセッションのものか。
+    pub agents: Vec<(&'a Observation, bool)>,
+    pub selected: Option<usize>,
+    pub anchor: Option<usize>,
+}
+
+/// ペインの行の割り当て。行はどれも、ペインの先頭からの番号。
+pub struct Frame {
+    /// 木の領域に出る本文の行（領域の先頭からの位置が、そのままペインの行）。
+    pub tree: Vec<Shown>,
+    /// `+ New` の行。
+    pub footer: Option<usize>,
+    /// 木の領域の行数（高さが不明のときは、出ている行のぶん）。
+    pub tree_rows: usize,
+    pub separator: bool,
+    /// 一覧の領域に出る行。
+    pub list: Vec<Shown>,
+}
+
+impl Frame {
+    /// 一覧の領域の先頭の行。
+    pub fn list_top(&self) -> usize {
+        self.tree_rows + usize::from(self.separator)
+    }
+}
+
+/// 押した行・ポインタのある行が、どちらの領域にあるか。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Area {
+    Tree,
+    List,
+}
+
+/// 今のタブの行（今のセッションのアクティブなタブ。そのグループが畳まれていて出ていなければ、そのグループの行）。
+/// 選択がないとき、スクロールはこの行が見える位置にする。
+fn current_row(rows: &[Row]) -> Option<usize> {
+    let tab = rows.iter().position(|row| matches!(&row.kind, RowKind::Tab(tab) if tab.active && tab.session.is_none()));
+    tab.or_else(|| rows.iter().position(|row| matches!(&row.kind, RowKind::Group(group) if group.current)))
 }
 
 /// パスの最後の名前（行の表示と同じ）。
@@ -211,12 +297,8 @@ fn force_confirmation(root: &std::path::Path) -> MenuSpec {
 pub struct View {
     model: Model,
     list: ListState<RowKey>,
-    /// 開いているグループ。セッションに依らず、セッションを移っても引き継ぐ。
-    open: BTreeSet<String>,
-    /// 畳んでいるグループ。今のグループは、ここになければ開いて見える。
+    /// 畳んでいるグループ。セッションに依らず、セッションを移っても引き継ぐ。グループは、ここになければ開いて見える。
     closed: BTreeSet<String>,
-    /// 今のグループだったことのあるグループ。生きている間は、畳んでいなければ開いて見える（セッションを移っても元のグループが開いたまま見える）。
-    visited: BTreeSet<String>,
     /// 走査（`SessionScan`）の結果を受け取ったか（失敗したときは、最後の `SessionUpdate` で代える）。
     /// 最初に届く `SessionUpdate` は、サーバーが持つ古い一覧のことがあるので、描く根拠にしない。
     scanned: bool,
@@ -230,18 +312,19 @@ pub struct View {
     /// 名前が変わる前の、今のセッションの名前。新しい名前を今のセッションとして報告する一覧（自分の走査か、配られた一覧）が届くまで、
     /// 届く一覧から外す（メタデータが 1 秒ほど古い名前を持ち続けるので、古い名前が今のでないセッションとして載ってしまう）。
     renamed_from: Option<String>,
-    /// 前の走査で、生きていたはずの group が終わった・ないと報告されたので、残してある名前。
+    /// 前の走査で、生きていたはずの group がないと報告されたので、残してある名前。
     /// 次の自分の走査でも同じなら、消えたと認める（書き込み中のメタデータを 1 回読んだだけでは、消えたと決めない）。
     suspect: BTreeSet<String>,
-    /// 前の自分の走査にない、開き具合か保存済みの git の場所を持っている名前。次の走査にもなければ、消えたセッションとして忘れる。
+    /// 前の自分の走査にない、畳んだ印か保存済みの git の場所を持っている名前。次の走査にもなければ、消えたセッションとして忘れる。
     absent_last: BTreeSet<String>,
-    /// 最後に読んだ、保存済みの git の場所と知らされた cwd（`/cache/places.json`）。daemon が配るまでの、今のセッションの初期値に使う。
+    /// 最後に読んだ、保存済みの git の場所（`/cache/places.json`）。daemon が配るまでの、今のセッションの初期値に使う。
     saved_places: SavedRepos,
     /// daemon から今のセッションの git の場所（`workspaces-repos`）を受け取ったか。受け取ったら、保存済みの場所は使わない。
     repos_known: bool,
-    /// 追加の走査のタイマー（`NewTabIn`・kill・delete のあと、残した group の確かめ）の残り数。
-    /// 先に鳴ったものを追加の分として使い、周期のタイマーの鎖は 1 本に保つ。
-    extra_timers: usize,
+    /// 追加の走査（`NewTabIn`・kill・delete のあと、残した group の確かめ）の予定時刻（ミリ秒。早い順）。
+    /// Zellij の `Timer` はどのタイマーか区別できないので、鳴った時刻が予定を過ぎていれば追加の分、過ぎていなければ周期の分として扱う。
+    /// 周期のタイマーの鎖は 1 本に保つ。
+    extra_due: Vec<u64>,
     /// 自分の操作で変えた開き具合（グループ、変えたあとの開き具合）。番号を進めるときに `SetFold` として出す。
     pending_folds: Vec<(String, Fold)>,
     /// 最後に一覧にあった今のセッションの名前。一覧から抜けたときの補いに使う。
@@ -250,8 +333,8 @@ pub struct View {
     seq: u64,
     /// `seq` を付けた view の plugin id。同じ `seq` の競合は、`(seq, from)` の大きいほうに全員が揃える。
     from: u32,
-    /// 最後に番号を付けたときの、開いているグループ、畳んでいるグループ、今のグループだったことのあるグループ。変わったら番号を進める。
-    shared_fold: (BTreeSet<String>, BTreeSet<String>, BTreeSet<String>),
+    /// 最後に番号を付けたときの、畳んでいるグループ。変わったら番号を進める。
+    shared_fold: BTreeSet<String>,
     /// 配る内容を調べ直す必要があるか（開き具合を変えたとき、view の並びが変わったとき）。
     touched: bool,
     pushed: Pushed,
@@ -260,7 +343,31 @@ pub struct View {
     /// 前回の `siblings()`。変わったときだけ、配る先を調べ直す。
     siblings: Vec<u32>,
     hint: Option<String>,
+    /// 一覧の領域のヒント（Zellij に問えなかった、ペインが見つからない、など）。木のヒントとは別に、一覧の領域の先頭に出る。
+    agent_hint: Option<String>,
+    /// 出している Claude の一覧の問い合わせ（2 段）。答えがそろうまで、または今の段を始めてから `IN_FLIGHT_SECS` たつまで、次を始めない。
+    survey: Option<Survey>,
+    /// 最後に始めた問い合わせの世代。始めるたびに 1 進め、答えを今の問い合わせのものと突き合わせるのに使う。
+    survey_generation: u64,
+    /// 問おうとしたとき、生きているセッションがまだ 1 つも分からなかった。分かったら、すぐ問う。
+    ask_when_known: bool,
+    /// 今のセッションに繋がっているクライアントがいない（誰も見ていない背景のセッション）。このあいだは Claude の一覧を問わない。
+    unwatched: bool,
+    /// 一覧を 1 度でも受け取ったか（受け取るまでは、空の印で他のインスタンスの印を消さない）。
+    loaded: bool,
+    /// タブの印を配った先と内容（開き具合の `pushed` とは別）。
+    badges_pushed: Pushed,
+    /// 前にセッションを走査した時刻（UNIX ミリ秒。追加の走査も数える）。周期のタイマーは、`SCAN_SECS` 以上たつまで走査しない。
+    last_scan: Option<u64>,
+    /// 最後に見たポインタの行（クリックと `Mouse::Hover`）。スクロールの知らせには位置がないので、どちらの領域のスクロールかをこれで決める。
+    pointer: Option<usize>,
+    /// 最後に開いたメニューが、一覧の領域のものか（開けなかったときのヒントの出し先）。
+    menu_in_list: bool,
+    /// サイドバーを畳んでいるか。どのタブ・どのセッションの view も同じ値（`/cache/sidebar.json` と `workspaces-sidebar`）。
     collapsed: bool,
+    /// 同じセッションの別の view が決めた開閉（`workspaces-sidebar`）を受け取ったか。受け取ったあとは、起動時に読んだ保存済みの値を使わない。
+    sidebar_told: bool,
+    /// `focus` の keybind でフォーカスを借りているあいだだけ `Some`。選択の帯は、このあいだだけ出る。
     lease: Option<FocusLease>,
     width: usize,
     height: usize,
@@ -282,52 +389,22 @@ impl View {
         self.model.layout.tabs.iter().find(|t| t.active).and_then(|t| self.model.repos.get(&t.tab_id)).map(|place| &place.repo)
     }
 
-    /// 開いて見えるグループか。`open`（自分で開いた）にあるか、`closed`（自分で畳んだ）になくて、
-    /// 今のグループか、前に今のグループだった生きているグループ（`visited`）のとき。
-    /// 終わったグループは、自分で開いたとき（`open`）だけ開いて見える。
+    /// 開いて見えるグループか。自分で畳んだもの（`closed`）でなければ開いて見える（今のセッションに依らない）。
     fn is_open(&self, name: &str) -> bool {
-        if self.open.contains(name) {
-            return true;
-        }
-        if self.closed.contains(name) {
-            return false;
-        }
-        self.model.groups.iter().any(|g| g.name == name && (g.current || (self.visited.contains(name) && !g.exited)))
+        !self.closed.contains(name)
     }
 
-    /// 自分の操作の跡。開いた・畳んだ・どちらでもない（既定）の 3 つ。
+    /// 自分の操作の跡。畳んでいるか、開いて見えるか。
     fn fold_of(&self, name: &str) -> Fold {
-        if self.open.contains(name) {
+        if self.is_open(name) {
             Fold::Open
-        } else if self.closed.contains(name) {
-            Fold::Closed
         } else {
-            Fold::Default
+            Fold::Closed
         }
     }
 
-    /// 今のグループを、今のグループだったことのあるものとして入れる（`visited`）。開き具合そのものは決めない。
-    /// ユーザーの操作ではないので番号は進めず、配る内容の基準（`shared_fold`）にも同じに入れる。
-    /// セッションを移っても元のグループが開いたままに見えるよう、保存済みの内容にこの名前だけを足す（`MarkVisited`）。
-    /// 古い内容で丸ごと上書きしないよう、全体の保存はしない。
-    fn materialise(&mut self) -> Vec<Fx> {
-        // 一覧が古いかもしれないうちは決めない
-        if !self.scanned {
-            return Vec::new();
-        }
-        let Some(current) = self.model.groups.iter().find(|g| g.current) else { return Vec::new() };
-        if self.visited.contains(&current.name) {
-            return Vec::new();
-        }
-        let current_name = current.name.clone();
-        self.visited.insert(current_name.clone());
-        self.shared_fold.2.insert(current_name.clone());
-        self.dirty = true;
-        vec![Fx::Ext(Outgoing::MarkVisited { name: current_name })]
-    }
-
-    /// 自分の走査の一覧にまったくない名前（生きても、復活できる終わったものでもない）が、2 回続けてなければ、消えたセッション。
-    /// 3 つの集合から忘れる。同じ名前で作り直したセッションが、古い開き具合を引き継がない。保存済みの内容からも、1 回の差分で忘れる。
+    /// 自分の走査の一覧にまったくない名前が、2 回続けてなければ、消えたセッション。
+    /// 畳んだ印から忘れる。同じ名前で作り直したセッションが、古い開き具合を引き継がない。保存済みの内容からも、1 回の差分で忘れる。
     /// 開き具合の変化なので、番号を進めて他の view にも配る（`share` が、基準との違いから進める）。
     /// 保存済みの git の場所も、同じ決め方で忘れる（作り直したセッションのタブを、古い場所でまとめない）。
     /// 一覧が変わらなくても、自分の走査のたびに調べる。
@@ -336,7 +413,7 @@ impl View {
             return Vec::new();
         }
         let present = |name: &String| scan.0.iter().any(|g| &g.name == name) || self.model.groups.iter().any(|g| g.current && &g.name == name);
-        let known = self.open.iter().chain(&self.closed).chain(&self.visited).chain(self.saved_places.keys());
+        let known = self.closed.iter().chain(self.saved_places.keys());
         let absent: BTreeSet<String> = known.filter(|name| !present(name)).cloned().collect();
         // 一覧にまだ残してある group（確かめ中）の名前は、忘れない
         let gone: Vec<String> = absent.intersection(&self.absent_last).filter(|name| !self.model.groups.iter().any(|g| &g.name == *name)).cloned().collect();
@@ -346,15 +423,12 @@ impl View {
         if !places.is_empty() {
             effects.push(Fx::Ext(Outgoing::ForgetPlaces { names: places }));
         }
-        let gone: Vec<String> =
-            gone.into_iter().filter(|name| self.open.contains(name) || self.closed.contains(name) || self.visited.contains(name)).collect();
+        let gone: Vec<String> = gone.into_iter().filter(|name| self.closed.contains(name)).collect();
         if gone.is_empty() {
             return effects;
         }
         for name in &gone {
-            for set in [&mut self.open, &mut self.closed, &mut self.visited] {
-                set.remove(name);
-            }
+            self.closed.remove(name);
         }
         self.touched = true;
         self.dirty = true;
@@ -369,7 +443,7 @@ impl View {
         Vec::new()
     }
 
-    /// daemon が配るまでの、今のセッションの git の場所と知らされた cwd。セッションに入るたびに plugin が起動し直されるので、
+    /// daemon が配るまでの、今のセッションの git の場所。セッションに入るたびに plugin が起動し直されるので、
     /// daemon が git に問い直すあいだも、前と同じリポジトリ → worktree → タブの形で描く。
     /// セッションの名前は `ModeUpdate` のものか、まだ届いていなければ走査の一覧にある今のセッションのもの。
     fn seed_repos(&mut self) {
@@ -380,10 +454,6 @@ impl View {
         let seed = self.saved_places.get(session).cloned().unwrap_or_default();
         self.dirty |= self.model.repos != seed.places;
         self.model.repos = seed.places;
-        // 先に知らされた cwd（`workspaces-cwd`）のほうが新しい
-        for (pane, cwd) in seed.overrides {
-            self.model.cwd_overrides.entry(pane).or_insert(cwd);
-        }
     }
 
     /// 木を描いてよいか。走査が届き、今のセッションのタブが届き、一覧に今のセッションがあるとき。
@@ -423,19 +493,15 @@ impl View {
                 name: g.name.clone(),
                 current: g.current,
                 expanded: self.is_open(&g.name),
-                exited: g.exited,
             })
             .collect();
-        // EXITED は、展開していない限りまとめて数だけ見せる
-        let exited_hidden = groups.iter().filter(|g| g.exited && !g.current && !g.expanded).count();
-        let groups: Vec<GroupLine> = groups.into_iter().filter(|g| !(g.exited && !g.current && !g.expanded)).collect();
         let current = tab_lines(&m.layout.tabs, None);
         let others: Vec<(String, Vec<TabLine>)> = groups
             .iter()
-            .filter(|g| !g.current && g.expanded && !g.exited)
+            .filter(|g| !g.current && g.expanded)
             .map(|g| (g.name.clone(), tab_lines(m.other_tabs.get(&g.name).map_or(&[][..], Vec::as_slice), Some(&g.name))))
             .collect();
-        let rows = build(&groups, exited_hidden, &current, &others);
+        let rows = build(&groups, &current, &others);
         f(&rows)
     }
 
@@ -448,53 +514,90 @@ impl View {
             return f(Screen::Pending);
         }
         self.with_rows(|rows| {
-            let selected = rows.iter().position(|row| row.selectable && row.key.is_some() && row.key == self.list.selected);
-            f(Screen::Tree { hint: self.hint.as_deref(), rows, selected, footer: self.has_footer() })
+            let cursor = rows.iter().position(|row| row.selectable && row.key.is_some() && row.key == self.list.selected);
+            // 選択の帯は、フォーカスを借りているあいだだけ。借りていないときは、どの view も同じ描き方（今のタブの帯と棒だけ）
+            let selected = cursor.filter(|_| self.lease.is_some());
+            f(Screen::Tree { hint: self.hint.as_deref(), rows, selected, anchor: cursor.or_else(|| current_row(rows)), footer: self.has_footer() })
         })
     }
 
-    /// 木の下に `+ New` を出すか。グループが分かっていて、畳んでいないとき。
+    /// 木の領域の一番下に `+ New` を出すか。グループが分かっていて、畳んでいないとき。
     pub fn has_footer(&self) -> bool {
         !self.collapsed && !self.model.groups.is_empty()
     }
 
-    /// 画面に出ている本文の行と、`+ New` の行の位置。クリックの当たり判定と描画が、同じ並びを使う。
-    fn frame(&self) -> (Vec<Shown>, Option<usize>) {
-        self.with_screen(|screen| match screen {
-            Screen::Collapsed | Screen::Pending => (Vec::new(), None),
-            Screen::Tree { hint, rows, selected, footer } => {
-                let (room, show) = body_height(self.height, footer);
-                let shown = if show { visible(usize::from(hint.is_some()), rows.len().max(1), selected, room) } else { Vec::new() };
-                let at = footer.then(|| if self.height == 0 { shown.len() } else { self.height - 1 });
-                (shown, at)
-            }
-        })
+    /// ペインの行の割り当て。クリックの当たり判定と描画が、同じ並びを使う。畳んでいるときと、木がまだ描けないときは `None`（何も当たらない）。
+    pub fn frame(&self) -> Option<Frame> {
+        let (hint, len, anchor, footer) = self.with_screen(|screen| match screen {
+            Screen::Collapsed | Screen::Pending => None,
+            Screen::Tree { hint, rows, anchor, footer, .. } => Some((usize::from(hint.is_some()), rows.len().max(1), anchor, footer)),
+        })?;
+        let split = split_height(self.height);
+        let tree_height = split.map_or(0, |split| split.tree);
+        let (room, show) = body_height(tree_height, footer);
+        let tree = if show { visible(hint, len, anchor, room) } else { Vec::new() };
+        // `+ New` は領域の一番下に固定する。高さが分からないときだけ、本文の後ろに続ける
+        let footer_at = footer.then(|| if tree_height == 0 { tree.len() } else { tree_height - 1 });
+        let tree_rows = if tree_height == 0 { tree.len() + usize::from(footer) } else { tree_height };
+        let agents = self.agent_screen();
+        let list_len = agents.agents.len().max(1);
+        let list = match split {
+            None => visible(usize::from(agents.hint.is_some()), list_len, agents.anchor, 0),
+            Some(split) if split.list == 0 => Vec::new(),
+            Some(split) => visible(usize::from(agents.hint.is_some()), list_len, agents.anchor, split.list),
+        };
+        Some(Frame { tree, footer: footer_at, tree_rows, separator: split.is_none_or(|split| split.separator), list })
     }
 
-    fn shown(&self) -> Vec<Shown> {
-        self.frame().0
-    }
-
+    /// 押した行が、木の行か、一覧の行か。区切りの線、ヒント、空の行、`+ New` は `None`。
     fn target_at(&self, line: usize) -> Option<RowKey> {
-        self.with_screen(|screen| {
-            let Screen::Tree { rows, .. } = screen else { return None };
-            match self.shown().get(line)? {
-                Shown::Header(_) => None,
-                Shown::Body(at) => rows.get(*at).and_then(|row| row.key.clone()),
-            }
-        })
+        let frame = self.frame()?;
+        if line < frame.tree_rows {
+            return self.with_screen(|screen| {
+                let Screen::Tree { rows, .. } = screen else { return None };
+                match frame.tree.get(line)? {
+                    Shown::Header(_) => None,
+                    Shown::Body(at) => rows.get(*at).and_then(|row| row.key.clone()),
+                }
+            });
+        }
+        match frame.list.get(line.checked_sub(frame.list_top())?)? {
+            Shown::Header(_) => None,
+            Shown::Body(at) => self.model.agents.get(*at).map(RowKey::of_agent),
+        }
     }
 
-    /// 行が画面のどこにあるか（出ていなければ先頭）。
+    /// その行を持つ領域（区切りの線は、どちらでもない）。
+    fn area_at(&self, line: usize) -> Option<Area> {
+        let frame = self.frame()?;
+        if line < frame.tree_rows {
+            Some(Area::Tree)
+        } else {
+            (line >= frame.list_top()).then_some(Area::List)
+        }
+    }
+
+    /// 行がペインのどこにあるか（出ていなければ先頭）。メニューを開く高さに使う。
     fn line_of(&self, key: &RowKey) -> usize {
-        (0..self.shown().len()).find(|line| self.target_at(*line).as_ref() == Some(key)).unwrap_or(0)
+        let Some(frame) = self.frame() else { return 0 };
+        (0..frame.list_top() + frame.list.len()).find(|line| self.target_at(*line).as_ref() == Some(key)).unwrap_or(0)
     }
 
-    fn selectable_keys(&self) -> Vec<RowKey> {
+    /// 選べる木の行。
+    fn tree_keys(&self) -> Vec<RowKey> {
         if !self.ready() {
             return Vec::new();
         }
         self.with_rows(|rows| rows.iter().filter(|r| r.selectable).filter_map(|r| r.key.clone()).collect())
+    }
+
+    /// 選べる行。木の行のあとに、一覧の行が続く（選択は 1 本）。
+    fn selectable_keys(&self) -> Vec<RowKey> {
+        let mut keys = self.tree_keys();
+        if self.ready() {
+            keys.extend(self.agent_keys());
+        }
+        keys
     }
 
     fn set_hint(&mut self, hint: Option<String>) {
@@ -504,8 +607,10 @@ impl View {
         }
     }
 
-    fn is_exited(&self, name: &str) -> bool {
-        self.model.groups.iter().any(|g| g.name == name && g.exited && !g.current)
+    /// 木と一覧のヒントを両方消す（キーや押した操作が、答えになる）。
+    fn clear_hints(&mut self) {
+        self.set_hint(None);
+        self.set_agent_hint(None);
     }
 
     fn is_current(&self, name: &str) -> bool {
@@ -527,16 +632,13 @@ impl View {
         }
     }
 
-    /// 開き具合を `fold` にする（自分の操作。`Default` は、開くも畳むも外す）。
+    /// 開き具合を `fold` にする（自分の操作）。
     fn set_fold(&mut self, name: &str, fold: Fold) {
         self.dirty = true;
         self.touched = true;
-        self.open.remove(name);
-        self.closed.remove(name);
         match fold {
-            Fold::Open => self.open.insert(name.to_string()),
+            Fold::Open => self.closed.remove(name),
             Fold::Closed => self.closed.insert(name.to_string()),
-            Fold::Default => false,
         };
         self.pending_folds.push((name.to_string(), fold));
         self.settle_selection();
@@ -548,7 +650,7 @@ impl View {
         self.set_fold(name, fold);
     }
 
-    /// グループの名前のクリック。そのグループに新しいタブを足す（終わったセッションには足せないので開閉）。
+    /// グループの名前のクリック。そのグループに新しいタブを足す。
     fn add_tab(&mut self, name: &str) -> Vec<Fx> {
         let Some(group) = self.model.groups.iter().find(|g| g.name == name) else { return Vec::new() };
         if group.current {
@@ -558,9 +660,6 @@ impl View {
             }
             self.touched = true;
             vec![Fx::NewTab { cwd: None }]
-        } else if group.exited {
-            self.toggle_group(name);
-            Vec::new()
         } else {
             vec![Fx::Run(Cmd::NewTabIn { session: name.to_string() })]
         }
@@ -585,6 +684,7 @@ impl View {
                 self.model.layout.tab(*id).map(|t| vec![Fx::FocusTab { position: t.position }]).unwrap_or_default()
             }
             RowKey::Tab { session: Some(session), id } => self.go_to_tab(session, *id),
+            RowKey::Agent { session, pane_id } => self.go_to(session, *pane_id),
             // 見出し・リポジトリ・worktree の行は、メニューを開く
             RowKey::GroupsHeader | RowKey::Repo(_) | RowKey::Worktree(_) => {
                 let line = self.line_of(key);
@@ -640,18 +740,11 @@ impl View {
             }
             RowKey::Group(name) => {
                 let group = m.groups.iter().find(|g| &g.name == name)?;
-                let mut spec = if group.current {
+                Some(if group.current {
                     spec(name.clone(), vec![Action::RenameSession])
                 } else {
-                    let end = if group.exited { Action::DeleteSession } else { Action::KillSession };
-                    spec(name.clone(), vec![Action::Switch, end])
-                };
-                if group.exited {
-                    if let Some(switch) = spec.items.iter_mut().find(|i| i.id == Action::Switch.id()) {
-                        switch.label = "Switch (resurrect)".into();
-                    }
-                }
-                Some(spec)
+                    spec(name.clone(), vec![Action::Switch, Action::KillSession])
+                })
             }
             RowKey::Tab { session: None, id } => {
                 let tab = m.layout.tab(*id)?;
@@ -690,20 +783,24 @@ impl View {
                 spec.items[0].label = "New tab here".into();
                 Some(spec)
             }
+            RowKey::Agent { session, pane_id } => self.agent_menu(session, *pane_id),
         }
     }
 
     fn open_menu(&mut self, spec: Option<MenuSpec>, anchor_line: usize) -> Vec<Fx> {
         let Some(spec) = spec else { return Vec::new() };
+        // 開けなかったことは、押した行のある領域のヒントに出す
+        let in_list = self.area_at(anchor_line) == Some(Area::List);
         let layout = &self.model.layout;
         let (Some(origin), Some(pane), false) = (layout.own_id, layout.own_pane(), self.menu_unavailable) else {
-            self.set_hint(Some("menu unavailable".into()));
+            self.menu_hint(in_list);
             return Vec::new();
         };
         let Some(url) = pane.plugin_url.clone() else {
-            self.set_hint(Some("menu unavailable".into()));
+            self.menu_hint(in_list);
             return Vec::new();
         };
+        self.menu_in_list = in_list;
         let (width, height) = spec.popup_size();
         let mut line = pane.y + anchor_line;
         if self.height > 0 && line + height > pane.y + self.height {
@@ -729,6 +826,9 @@ impl View {
         let (Ok(target), Some(action)) = (serde_json::from_str::<RowKey>(&result.target), Action::from_id(&result.item)) else {
             return Vec::new();
         };
+        if let RowKey::Agent { session, pane_id } = target {
+            return self.agent_action(action, session, pane_id);
+        }
         if let (Action::NewGroup, RowKey::GroupsHeader, Some(name)) = (action, &target, &result.text) {
             return self.new_group(name.clone());
         }
@@ -756,7 +856,6 @@ impl View {
                 vec![Fx::Run(Cmd::CloseTabIn { session, tab_id: id })]
             }
             (Action::KillSession, RowKey::Group(name), _) => vec![Fx::Run(Cmd::KillSession { name })],
-            (Action::DeleteSession, RowKey::Group(name), _) => vec![Fx::Run(Cmd::DeleteSession { name })],
             (Action::NewTab, RowKey::Repo(root) | RowKey::Worktree(root), _) => vec![Fx::NewTab { cwd: Some(root) }],
             (Action::NewTab, RowKey::Tab { session: None, id }, _) => {
                 vec![Fx::NewTab { cwd: m.repos.get(&id).map(|place| place.worktree.clone().unwrap_or_else(|| place.repo.clone())) }]
@@ -771,13 +870,27 @@ impl View {
         }
         self.dirty = true;
         match cmd {
+            // keybind はセッションの全 view に届くが、新しい値を決めるのはアクティブなタブの view だけ。
+            // 他の view へは、反転ではなく決めた値を配る（反転だと、view によって結果がずれる）
             SidebarCmd::Collapse => {
                 self.collapsed = !self.collapsed;
-                vec![Fx::SetCollapsed(self.collapsed)]
+                let mut effects = vec![Fx::SetCollapsed(self.collapsed)];
+                effects.extend(self.share_collapsed());
+                effects
             }
             SidebarCmd::Focus => {
-                let (lease, effects) = FocusLease::acquire(&self.model.layout, &mut self.collapsed);
-                self.lease = Some(lease);
+                let was_collapsed = self.collapsed;
+                let (lease, mut effects) = FocusLease::acquire(&self.model.layout, &mut self.collapsed);
+                // 畳んでいたサイドバーは、借りるときに開く。開いたことも、全 view に伝える
+                if was_collapsed && !self.collapsed {
+                    effects.extend(self.share_collapsed());
+                }
+                // サイドバーにフォーカスがあるまま（借りている最中に）もう一度借りたときは、戻り先の端末が求まらないので、前の戻り先を残す。
+                // Esc を押さずに別の端末へ移ってから借りたときは、その端末を新しい戻り先にする
+                if self.lease.is_none() || self.model.layout.focused_terminal().is_some() {
+                    self.lease = Some(lease);
+                }
+                self.select_current_tab();
                 effects
             }
             // グループが分からないうちは、同じ名前のセッションがあるかも分からない
@@ -788,6 +901,28 @@ impl View {
             }
             SidebarCmd::NewWorktree => self.new_worktree_dialog(),
         }
+    }
+
+    /// 開閉を決めた view が、保存して（次に起動する view も同じになるように）、同じセッションの他の view に配る。
+    fn share_collapsed(&self) -> Vec<Fx> {
+        let mut effects = vec![Fx::Ext(Outgoing::SaveSidebar { collapsed: self.collapsed })];
+        let to = self.model.layout.siblings(crate::core::WASM);
+        if !to.is_empty() {
+            let json = serde_json::to_string(&SavedSidebar { collapsed: self.collapsed }).unwrap_or_default();
+            effects.push(Fx::Ext(Outgoing::Push { to, name: pipes::SIDEBAR, json }));
+        }
+        effects
+    }
+
+    /// 木の、今のタブの行を選ぶ（畳んだグループの中なら、そのグループの行）。フォーカスを借りたときの始まりの行。
+    /// 前に選んでいた行は引き継がない（借りるたびに、どの view も同じ行から始める）。
+    fn select_current_tab(&mut self) {
+        let Some(tab) = self.model.layout.tabs.iter().find(|t| t.active) else {
+            self.dirty |= self.list.select(None);
+            return;
+        };
+        self.list.select(Some(RowKey::Tab { session: None, id: tab.tab_id }));
+        self.settle_selection();
     }
 
     /// `ctrl+b G`。今のタブの場所（worktree の中ならその worktree、でなければリポジトリ）を元に、ブランチ名の入力から始める。
@@ -811,7 +946,7 @@ impl View {
     }
 
     /// メニューで入力したブランチの worktree を、行の場所から作り始める。元はリポジトリの行ならメインのルート、worktree の行ならその worktree。
-    /// 手順は `Cmd` が持ち回り、ホームが分かっていれば、それを尋ねる手順を飛ばす。
+    /// 手順は `Cmd` が持ち回り、ホームが分かっていれば、それを尋ねる手順を飛ばす。置き場所は固定（`worktree::DEFAULT_PATH`）。
     fn new_worktree(&mut self, target: &RowKey, branch: String) -> Vec<Fx> {
         let (src, repo) = match target {
             RowKey::Repo(root) => (root.clone(), root.clone()),
@@ -831,7 +966,16 @@ impl View {
             return Vec::new();
         }
         let job = Job { src, repo, branch };
-        vec![Fx::Run(if self.home.is_some() { Cmd::WorktreeConfig { job } } else { Cmd::Home { job } })]
+        match self.home.clone() {
+            Some(home) => vec![self.list_worktrees(job, &home)],
+            None => vec![Fx::Run(Cmd::Home { job })],
+        }
+    }
+
+    /// 置き場所を決めて、ブランチがもうどこかの worktree にあるかを問う手順へ進む。
+    fn list_worktrees(&self, job: Job, home: &std::path::Path) -> Fx {
+        let path = worktree::place(worktree::DEFAULT_PATH, &job.repo, &job.branch, home);
+        Fx::Run(Cmd::WorktreeList { job, path })
     }
 
     /// worktree を作る手順の 1 つが終わった。結果で次の手順に進む。git が断ったら、その理由をヒントにして止まる（何も消さない）。
@@ -844,15 +988,9 @@ impl View {
                     self.hint = Some("cannot tell the home directory".into());
                     return Vec::new();
                 }
+                let step = self.list_worktrees(job, &home);
                 self.home = Some(home);
-                vec![Fx::Run(Cmd::WorktreeConfig { job })]
-            }
-            // agentctl が無い・読めないときは、既定の置き場所にする
-            (Cmd::WorktreeConfig { job }, result) => {
-                let Some(home) = self.home.clone() else { return vec![Fx::Run(Cmd::Home { job })] };
-                let template = result.ok().and_then(|out| worktree::template_of(&out)).unwrap_or_else(|| worktree::DEFAULT_PATH.to_string());
-                let path = worktree::place(&template, &job.repo, &job.branch, &home);
-                vec![Fx::Run(Cmd::WorktreeList { job, path })]
+                vec![step]
             }
             // もうどこかの worktree にあるブランチは、そこにタブを開くだけ
             (Cmd::WorktreeList { job, path }, Ok(out)) => match worktree::checked_out_at(&out, &job.branch) {
@@ -901,7 +1039,7 @@ impl View {
         vec![Fx::Ext(Outgoing::QueryPaneCwds { root, pane_ids: self.terminal_panes(), force })]
     }
 
-    /// 消す前に問うたペインの cwd が届いた。中にいるペイン（知らされた cwd があればそれ、なければプロセスの cwd で見る）を持って消す。
+    /// 消す前に問うたペインの cwd が届いた。中にいるペイン（プロセスの cwd で見る）を持って消す。
     fn pane_cwds(&mut self, root: PathBuf, cwds: &BTreeMap<u32, PathBuf>, force: bool) -> Vec<Fx> {
         let Some(repo) = self.main_repo_of(&root) else { return Vec::new() };
         let close = self.inside(&root, cwds);
@@ -932,11 +1070,10 @@ impl View {
         ids.into_iter().collect()
     }
 
-    /// worktree の中にいるペイン。ペインの cwd は、知らされた cwd があればそれ、なければプロセスの cwd（`cwds`）。
+    /// worktree の中にいるペイン。ペインの cwd は、プロセスの cwd（`cwds`）。答えられなかったペインは数えない。
     fn inside(&self, root: &std::path::Path, cwds: &BTreeMap<u32, PathBuf>) -> Vec<u32> {
-        let effective: BTreeMap<u32, PathBuf> =
-            self.terminal_panes().into_iter().filter_map(|id| Some((id, self.model.effective_cwd(id, cwds.get(&id))?))).collect();
-        worktree::panes_inside(root, &effective)
+        let panes: BTreeMap<u32, PathBuf> = self.terminal_panes().into_iter().filter_map(|id| Some((id, cwds.get(&id)?.clone()))).collect();
+        worktree::panes_inside(root, &panes)
     }
 
     /// 一覧を挟まず、名前の入力から始める（キーの近道と `+ New` で同じ）。
@@ -946,7 +1083,7 @@ impl View {
     }
 
     fn on_key(&mut self, key: Key) -> Vec<Fx> {
-        self.set_hint(None);
+        self.clear_hints();
         self.last_click = None;
         match key {
             Key::Down | Key::Char('j') => self.dirty |= self.list.step(&self.selectable_keys(), true),
@@ -967,17 +1104,112 @@ impl View {
         Vec::new()
     }
 
+    /// スクロールで選択を動かす領域と行の範囲。スクロールの知らせには位置がないので、最後のポインタの行のある領域のもの。
+    /// ポインタを見ていないとき（区切りの線の上も）は、今の選択のある領域、選択もなければ木。
+    fn scroll_area(&self) -> (Area, Vec<RowKey>) {
+        if !self.ready() {
+            return (Area::Tree, Vec::new());
+        }
+        let selected = || matches!(self.list.selected, Some(RowKey::Agent { .. })).then_some(Area::List);
+        match self.pointer.and_then(|line| self.area_at(line)).or_else(selected).unwrap_or(Area::Tree) {
+            Area::Tree => (Area::Tree, self.tree_keys()),
+            Area::List => (Area::List, self.agent_keys()),
+        }
+    }
+
+    /// スクロールの 1 歩。
+    /// 借りていないときは、見えない選択を動かすだけでは端の近くで表示が動かない（基準の行は真ん中に置かれる）ので、
+    /// 表示が 1 行ずつ動くように選択を置く（端に着いたら止まる）。
+    /// 借りているあいだは、選択を 1 行ずつ動かす。選択がなければ、今見えている位置（木なら今のタブの行、一覧なら見えている先頭の行）を起点にして
+    /// そこから 1 つ動く（端の行へ飛ばない）。選択が別の領域にあるときは、起点を選ぶだけで動かさない。
+    fn scroll(&mut self, down: bool) {
+        let (area, keys) = self.scroll_area();
+        if keys.is_empty() {
+            return;
+        }
+        if self.lease.is_none() {
+            if let Some(target) = self.edge_target(area, down) {
+                self.dirty |= self.list.select(Some(target));
+            }
+            return;
+        }
+        let selected = self.list.selected.clone();
+        if selected.as_ref().is_some_and(|selected| keys.contains(selected)) {
+            self.dirty |= self.list.step(&keys, down);
+            return;
+        }
+        let start = match area {
+            Area::Tree => self.with_rows(|rows| current_row(rows).and_then(|at| rows[at].key.clone())),
+            Area::List => self.frame().and_then(|frame| {
+                frame.list.iter().find_map(|shown| match shown {
+                    Shown::Body(at) => self.model.agents.get(*at).map(RowKey::of_agent),
+                    Shown::Header(_) => None,
+                })
+            }),
+        };
+        if let Some(start) = start.filter(|start| keys.contains(start)) {
+            self.dirty |= self.list.select(Some(start));
+            // 選択が別の領域にあったときは、起点を選ぶだけ。選択がなかったときは、そこから 1 つ動かす
+            if selected.is_none() {
+                self.dirty |= self.list.step(&keys, down);
+            }
+        }
+    }
+
+    /// 借りていないときのスクロールで、表示を 1 行動かすために選ぶ行。見えている範囲（先頭 `s`、`room` 行、全部で `n` 行）の先頭を 1 つ動かした位置が
+    /// 基準の行を真ん中に置く位置になるよう、行を選ぶ（空行などで選べなければ、進む向きの次の選べる行）。全部見えている、端に着いている、のときは `None`。
+    fn edge_target(&self, area: Area, down: bool) -> Option<RowKey> {
+        let frame = self.frame()?;
+        let (shown, n, items): (&[Shown], usize, Vec<(usize, RowKey)>) = match area {
+            Area::Tree => {
+                let (n, items) = self.with_rows(|rows| {
+                    let items = rows.iter().enumerate().filter(|(_, row)| row.selectable).filter_map(|(at, row)| Some((at, row.key.clone()?))).collect();
+                    (rows.len(), items)
+                });
+                (&frame.tree, n, items)
+            }
+            Area::List => (&frame.list, self.model.agents.len(), self.model.agents.iter().enumerate().map(|(at, agent)| (at, RowKey::of_agent(agent))).collect()),
+        };
+        let bodies: Vec<usize> = shown
+            .iter()
+            .filter_map(|line| match line {
+                Shown::Body(at) => Some(*at),
+                Shown::Header(_) => None,
+            })
+            .collect();
+        let (start, room) = (*bodies.first()?, bodies.len());
+        if room >= n {
+            return None;
+        }
+        let moved = if down { (start + 1).min(n - room) } else { start.saturating_sub(1) };
+        if moved == start {
+            return None;
+        }
+        let at = moved + room / 2;
+        let picked = if down { items.iter().find(|(i, _)| *i >= at).or(items.last()) } else { items.iter().rev().find(|(i, _)| *i <= at).or(items.first()) };
+        picked.map(|(_, key)| key.clone())
+    }
+
     fn on_mouse(&mut self, mouse: Mouse) -> Vec<Fx> {
+        // ポインタが動いただけでは、ヒントも選択も変えない
+        if let Mouse::Hover { line } = mouse {
+            self.pointer = Some(line);
+            return Vec::new();
+        }
         // 押した行は、ヒントを消す前の画面の行
         let clicked = match mouse {
-            Mouse::RightClick { line } | Mouse::LeftClick { line, .. } => self.target_at(line),
-            Mouse::ScrollUp | Mouse::ScrollDown => None,
+            Mouse::RightClick { line } | Mouse::LeftClick { line, .. } => {
+                self.pointer = Some(line);
+                self.target_at(line)
+            }
+            Mouse::ScrollUp | Mouse::ScrollDown | Mouse::Hover { .. } => None,
         };
-        let footer = self.frame().1;
-        self.set_hint(None);
+        let footer = self.frame().and_then(|frame| frame.footer);
+        self.clear_hints();
         match mouse {
-            Mouse::ScrollUp => self.dirty |= self.list.step(&self.selectable_keys(), false),
-            Mouse::ScrollDown => self.dirty |= self.list.step(&self.selectable_keys(), true),
+            Mouse::ScrollUp => self.scroll(false),
+            Mouse::ScrollDown => self.scroll(true),
+            Mouse::Hover { .. } => {}
             Mouse::RightClick { line } => {
                 self.last_click = None;
                 if let Some(key) = clicked {
@@ -1002,12 +1234,7 @@ impl View {
     fn click_row(&mut self, clicked: Option<RowKey>, col: usize, at_ms: u64) -> Vec<Fx> {
         let first = self.last_click.take();
         let region = match &clicked {
-            // 終わったセッションにはタブを足せない。名前の上も矢印と同じ開閉（復活は右クリックメニューの Switch (resurrect)）
-            Some(RowKey::Group(name))
-                if (ARROW_COLS..group_label_width(name)).contains(&col.saturating_sub(PAD_COLS)) && !self.is_exited(name) =>
-            {
-                Region::Name
-            }
+            Some(RowKey::Group(name)) if (ARROW_COLS..group_label_width(name)).contains(&col.saturating_sub(PAD_COLS)) => Region::Name,
             _ => Region::Arrow,
         };
         match self.list.click(clicked, at_ms, &self.selectable_keys()) {
@@ -1016,10 +1243,10 @@ impl View {
                 let before = first.as_ref().filter(|(g, r, at, _)| *g == name && *r == region && at_ms.saturating_sub(*at) <= DOUBLE_CLICK_MS).map(|(_, _, _, before)| *before);
                 let double = before.is_some();
                 match (double, region) {
-                    // 矢印のダブルクリックは 1 回目の開閉を、押す前の開き具合（一度も操作していなければ既定）に戻し、
+                    // 矢印のダブルクリックは 1 回目の開閉を、押す前の開き具合に戻し、
                     // そのセッションへ切り替える（今のセッションなら戻すだけ）
                     (true, Region::Arrow) => {
-                        self.set_fold(&name, before.unwrap_or(Fold::Default));
+                        self.set_fold(&name, before.unwrap_or(Fold::Open));
                         if self.is_current(&name) {
                             Vec::new()
                         } else {
@@ -1055,9 +1282,7 @@ impl View {
             seq: self.seq,
             from: self.from,
             sender: self.model.layout.own_id.unwrap_or(0),
-            open: self.open.clone(),
             closed: self.closed.clone(),
-            visited: self.visited.clone(),
         }
     }
 
@@ -1071,18 +1296,17 @@ impl View {
             return Vec::new();
         }
         let mut effects = Vec::new();
-        let fold = (self.open.clone(), self.closed.clone(), self.visited.clone());
-        if fold != self.shared_fold {
+        if self.closed != self.shared_fold {
             self.seq += 1;
             self.from = own;
-            self.shared_fold = fold;
+            self.shared_fold = self.closed.clone();
             effects.extend(self.pending_folds.drain(..).map(|(name, fold)| Fx::Ext(Outgoing::SetFold { name, fold })));
         }
         self.pending_folds.clear();
         let json = serde_json::to_string(&self.folds()).unwrap_or_default();
         let to = self.pushed.plan(&json, self.model.layout.siblings(crate::core::WASM));
         if !to.is_empty() {
-            effects.push(Fx::Ext(Outgoing::PushFolds { to, json }));
+            effects.push(Fx::Ext(Outgoing::Push { to, name: pipes::FOLDS, json }));
         }
         effects
     }
@@ -1095,18 +1319,15 @@ impl View {
         let mut effects = Vec::new();
         if folds.seq > 0 && theirs > mine {
             (self.seq, self.from) = theirs;
-            self.shared_fold = (folds.open.clone(), folds.closed.clone(), folds.visited.clone());
-            self.open = folds.open;
+            self.shared_fold = folds.closed.clone();
             self.closed = folds.closed;
-            self.visited = folds.visited;
-            effects.extend(self.materialise());
             self.settle_selection();
             self.dirty = true;
             let json = serde_json::to_string(&self.folds()).unwrap_or_default();
             let _ = self.pushed.plan(&json, self.model.layout.siblings(crate::core::WASM));
         } else if theirs < mine && self.seq > 0 && self.model.layout.own_id.is_some_and(|own| own != folds.sender) {
             let json = serde_json::to_string(&self.folds()).unwrap_or_default();
-            effects.push(Fx::Ext(Outgoing::PushFolds { to: vec![folds.sender], json }));
+            effects.push(Fx::Ext(Outgoing::Push { to: vec![folds.sender], name: pipes::FOLDS, json }));
         }
         effects
     }
@@ -1114,16 +1335,36 @@ impl View {
     /// 起動時に読んだ保存済みの開き具合。番号は 0 のままなので、セッション内の新しい内容（番号が 1 以上）が届けば負ける。
     /// 自分で操作した後や、すでに他の view の内容を採用した後は使わない。
     fn adopt_saved(&mut self, saved: SavedFolds) -> Vec<Fx> {
-        if self.seq != 0 || (&saved.open, &saved.closed, &saved.visited) == (&self.open, &self.closed, &self.visited) {
+        if self.seq != 0 || saved.closed == self.closed {
             return Vec::new();
         }
-        self.shared_fold = (saved.open.clone(), saved.closed.clone(), saved.visited.clone());
-        self.open = saved.open;
+        self.shared_fold = saved.closed.clone();
         self.closed = saved.closed;
-        self.visited = saved.visited;
         self.settle_selection();
         self.dirty = true;
-        self.materialise()
+        Vec::new()
+    }
+
+    /// 起動時に読んだ保存済みのサイドバーの開閉。畳んでいたら、権限が降りたとき（`Granted`）に畳む。
+    /// 同じセッションの他の view が決めた値（`workspaces-sidebar`）が先に届いていれば、そちらが新しいので使わない。
+    fn adopt_saved_sidebar(&mut self, saved: SavedSidebar) -> Vec<Fx> {
+        if self.sidebar_told {
+            return Vec::new();
+        }
+        self.dirty |= self.collapsed != saved.collapsed;
+        self.collapsed = saved.collapsed;
+        Vec::new()
+    }
+
+    /// 同じセッションの別のタブの view が決めた、サイドバーの開閉。保存は決めた view がしたので、ここでは畳むだけ（反転ではなく、値そのもの）。
+    fn told_sidebar(&mut self, told: SavedSidebar) -> Vec<Fx> {
+        self.sidebar_told = true;
+        if self.collapsed == told.collapsed {
+            return Vec::new();
+        }
+        self.collapsed = told.collapsed;
+        self.dirty = true;
+        vec![Fx::SetCollapsed(told.collapsed)]
     }
 
     /// 名前を変えた直後は、メタデータがしばらく古い名前を持っていて、走査が古い名前を今のでないセッションとして載せる。
@@ -1157,7 +1398,7 @@ impl View {
     }
 
     /// 自分の走査の結果。
-    /// 前に生きていた group が終わった・ないと報告されたら、残して、少し遅れてもう 1 回走査する。続けて同じなら、消えたと認める。
+    /// 前に生きていた group がないと報告されたら、残して、少し遅れてもう 1 回走査する。続けて同じなら、消えたと認める。
     /// 取り込んだ一覧が変わったときは、その一覧（確かめたもの）を他の view にも配る。サーバーは走査した view にしか結果を返さず、
     /// 他の view は次の報告まで古い一覧のままなので、タブが前に出てきたときに古い木を見せないようにする。
     fn session_scan(&mut self, incoming: Listing) -> Vec<Fx> {
@@ -1169,9 +1410,10 @@ impl View {
             let mut confirmed = self.suspect.clone();
             confirmed.extend(self.renamed_from.clone());
             let (applied, kept) = keep_live(&self.raw, scan.clone(), &confirmed);
-            // 確かめの走査は、待っているものがなければ 1 つだけ予約する（kill などの予約と、続けて 2 つ鳴らさない）
-            if !kept.is_empty() && self.extra_timers == 0 {
-                self.extra_timers += 1;
+            // 確かめの走査は、予約済みの一番遅い予定が `RESCAN_DELAY_SECS` 後より前なら予約する（kill などの予約が間近でも、
+            // 確かめの走査は今から `RESCAN_DELAY_SECS` あけて 1 回。予定と `SetTimeout` は必ず対）
+            if !kept.is_empty() && self.extra_due.iter().max().is_none_or(|latest| *latest < self.rescan_at()) {
+                self.schedule_extra();
                 effects.push(Fx::SetTimeout(RESCAN_DELAY_SECS));
             }
             self.suspect = kept;
@@ -1186,7 +1428,7 @@ impl View {
         if let Some(json) = json {
             let to = self.model.layout.siblings(crate::core::WASM);
             if !to.is_empty() {
-                effects.push(Fx::Ext(Outgoing::PushSessions { to, json }));
+                effects.push(Fx::Ext(Outgoing::Push { to, name: pipes::SESSIONS, json }));
             }
         }
         effects
@@ -1214,9 +1456,8 @@ impl View {
         self.dirty |= first_scan;
         self.rebuild_listing();
         self.seed_repos();
-        let effects = self.materialise();
         self.settle_selection();
-        effects
+        Vec::new()
     }
 
     /// 届いた一覧から、描く一覧を作る。一覧に今のセッションがなければ、分かっている名前で補う。
@@ -1242,11 +1483,19 @@ impl View {
     }
 
     fn cmd_done(&mut self, cmd: Cmd, result: Result<String, String>) -> Vec<Fx> {
+        // 2 秒ごとの一覧は、答えがそろって、一覧かヒントが変わったときだけ描き直す（`listed` が決める）
+        if matches!(cmd, Cmd::ListPanes { .. } | Cmd::DumpScreen { .. }) {
+            return self.survey_answer(&cmd, result);
+        }
         self.dirty = true;
         match (cmd, result) {
+            // ペインが変わったので、次の定期を待たずに一覧を取り直す
+            (Cmd::ClosePane { .. }, result) => {
+                self.agent_hint = result.err();
+                self.refresh_agents()
+            }
             (
                 cmd @ (Cmd::Home { .. }
-                | Cmd::WorktreeConfig { .. }
                 | Cmd::WorktreeList { .. }
                 | Cmd::BranchKnown { .. }
                 | Cmd::WorktreeAdd { .. }),
@@ -1257,23 +1506,16 @@ impl View {
             // 他のセッションのメタデータは 1 秒ほどに 1 回しか書かれないので、少し遅れてもう 1 回走査する
             (Cmd::NewTabIn { session }, Ok(_)) => {
                 self.closed.remove(&session);
-                self.open.insert(session.clone());
                 self.pending_folds.push((session, Fold::Open));
                 self.touched = true;
-                self.extra_timers += 1;
-                vec![Fx::Ext(Outgoing::RefreshSessions), Fx::SetTimeout(RESCAN_DELAY_SECS)]
+                self.schedule_extra();
+                vec![self.scan(), Fx::SetTimeout(RESCAN_DELAY_SECS)]
             }
             // 消えたセッションが木から消えるよう、走査し直す。ソケットが少しのあいだ残ることがあるので、こちらも少し遅れてもう 1 回走査する。
             // 他のセッションのタブの名前変更・閉じる操作も、メタデータが 1 秒ほどに 1 回しか書かれないので、同じにする
-            (
-                Cmd::KillSession { .. }
-                | Cmd::DeleteSession { .. }
-                | Cmd::RenameTabIn { .. }
-                | Cmd::CloseTabIn { .. },
-                Ok(_),
-            ) => {
-                self.extra_timers += 1;
-                vec![Fx::Ext(Outgoing::RefreshSessions), Fx::SetTimeout(RESCAN_DELAY_SECS)]
+            (Cmd::KillSession { .. } | Cmd::RenameTabIn { .. } | Cmd::CloseTabIn { .. }, Ok(_)) => {
+                self.schedule_extra();
+                vec![self.scan(), Fx::SetTimeout(RESCAN_DELAY_SECS)]
             }
             (_, Err(error)) => {
                 self.hint = Some(error);
@@ -1288,16 +1530,32 @@ impl Role<Cmd, Incoming, Outgoing> for View {
     fn handle(&mut self, event: Ev) -> Vec<Fx> {
         let was_active = self.model.layout.is_active_tab();
         let mut key = None;
+        let replan = matches!(event, Event::Tabs(_) | Event::Panes(_));
         let mut effects = match event {
-            Event::Granted => vec![Fx::SetSelectable(false), Fx::Ext(Outgoing::RefreshSessions), Fx::SetTimeout(REFRESH_SECS)],
-            // 追加の走査のタイマーは、先に鳴ったほうを使う。周期のタイマーの鎖は 1 本のまま
-            Event::Timer if self.extra_timers > 0 => {
-                self.extra_timers -= 1;
-                vec![Fx::Ext(Outgoing::RefreshSessions)]
+            Event::Granted => {
+                let mut effects = vec![Fx::SetSelectable(false), self.scan(), Fx::SetTimeout(TICK_SECS)];
+                // 起動時に読んだ開閉を、権限が降りてから反映する（ペインは開いた状態で作られる）
+                if self.collapsed {
+                    effects.push(Fx::SetCollapsed(true));
+                }
+                effects.extend(self.refresh_agents());
+                effects
             }
+            // 追加の走査の予定時刻を過ぎて鳴ったタイマーは、追加の分（走査だけして、鳴らし直さない）。周期のタイマーの鎖は 1 本のまま
+            Event::Timer if self.extra_due.first().is_some_and(|due| self.model.layout.now_ms >= *due) => {
+                self.extra_due.remove(0);
+                vec![self.scan()]
+            }
+            // 周期のタイマーは 2 秒ごと。アクティブなタブの view だけが、一覧を問い、前の走査から `SCAN_SECS` 以上たっていれば走査する
             Event::Timer => {
-                let mut effects = if self.model.layout.is_active_tab() { vec![Fx::Ext(Outgoing::RefreshSessions)] } else { Vec::new() };
-                effects.push(Fx::SetTimeout(REFRESH_SECS));
+                let mut effects = Vec::new();
+                if self.model.layout.is_active_tab() {
+                    if self.scan_due() {
+                        effects.push(self.scan());
+                    }
+                    effects.extend(self.refresh_agents());
+                }
+                effects.push(Fx::SetTimeout(TICK_SECS));
                 effects
             }
             Event::Resize { rows, cols } => {
@@ -1317,7 +1575,15 @@ impl Role<Cmd, Incoming, Outgoing> for View {
                     self.siblings = siblings;
                     self.touched = true;
                 }
-                Vec::new()
+                // Esc 以外（`ctrl+b h` / `l`、別のペインのクリック）でフォーカスが端末へ移ったら、借りを終えて選択を消す
+                let mut effects = Vec::new();
+                if let Some(lease) = self.lease.as_mut() {
+                    if lease.on_panes(&self.model.layout, &mut effects) {
+                        self.lease = None;
+                        self.dirty |= self.list.select(None);
+                    }
+                }
+                effects
             }
             // 名前が分かったら、一覧に抜けている今のセッションを補い直す
             Event::Mode { session, .. } => {
@@ -1339,7 +1605,7 @@ impl Role<Cmd, Incoming, Outgoing> for View {
                     self.seed_repos();
                     self.rebuild_listing();
                     self.settle_selection();
-                    self.materialise()
+                    Vec::new()
                 } else {
                     Vec::new()
                 }
@@ -1348,27 +1614,22 @@ impl Role<Cmd, Incoming, Outgoing> for View {
                 self.dirty |= self.model.badges.apply(badges);
                 Vec::new()
             }
-            // 知らされた cwd は、daemon が持つものに揃える（取り消しも、この view が開く前の知らせも届く）
             Event::Ext(Incoming::Repos(repos)) => {
                 self.repos_known = true;
                 self.dirty |= self.model.repos != repos.places;
                 self.model.repos = repos.places;
-                self.model.cwd_overrides = repos.overrides;
                 Vec::new()
             }
             Event::Ext(Incoming::PaneCwds { root, cwds, force }) => self.pane_cwds(root, &cwds, force),
-            // 消した worktree の中にいるペインを閉じるのに使う。描く内容は変わらない
-            Event::Ext(Incoming::CwdOverride { pane_id, cwd }) => {
-                match cwd {
-                    Some(cwd) => self.model.cwd_overrides.insert(pane_id, cwd),
-                    None => self.model.cwd_overrides.remove(&pane_id),
-                };
-                Vec::new()
-            }
             Event::Ext(Incoming::Folds(folds)) => self.receive(folds),
             Event::Ext(Incoming::SavedFolds(saved)) => self.adopt_saved(saved),
+            Event::Ext(Incoming::SavedSidebar(saved)) => self.adopt_saved_sidebar(saved),
+            Event::Ext(Incoming::Sidebar(told)) => self.told_sidebar(told),
             Event::Ext(Incoming::SavedPlaces(places)) => self.saved_places(places),
-            Event::Ext(Incoming::Sessions { groups, tabs }) => self.session_update((groups, tabs)),
+            Event::Ext(Incoming::Sessions { groups, tabs, clients }) => {
+                self.unwatched = clients.map_or(self.unwatched, |clients| clients == 0);
+                self.session_update((groups, tabs))
+            }
             Event::Ext(Incoming::SessionPush { groups, tabs }) => self.session_push((groups, tabs)),
             Event::Ext(Incoming::SessionScan { groups, tabs }) => self.session_scan((groups, tabs)),
             Event::Ext(Incoming::SessionScanFailed) => self.scan_failed(),
@@ -1376,7 +1637,7 @@ impl Role<Cmd, Incoming, Outgoing> for View {
             Event::MenuResult(result) => self.perform(result),
             Event::MenuFailed => {
                 self.menu_unavailable = true;
-                self.set_hint(Some("menu unavailable".into()));
+                self.menu_hint(self.menu_in_list);
                 Vec::new()
             }
             Event::CmdDone { cmd, result } => self.cmd_done(cmd, result),
@@ -1388,13 +1649,29 @@ impl Role<Cmd, Incoming, Outgoing> for View {
             _ => Vec::new(),
         };
         effects.extend(self.share());
-        // タブが前に出てきたら、すぐ走査し直す
-        if !was_active && self.model.layout.is_active_tab() {
-            effects.push(Fx::Ext(Outgoing::RefreshSessions));
+        effects.extend(self.ask_if_waiting_for_sessions());
+        let active = self.model.layout.is_active_tab();
+        // タブが前に出てきたら、すぐ走査し直し、一覧も問い直す。
+        // 印の送り先は全タブで共有していて、他のタブの view が書き換えたあとなので、前に送った内容は信じず、最初の一覧で必ず送り直す
+        if !was_active && active {
+            // マウスで動かした行は、前に出てきた view では引き継がない（どの view も、今のタブの行が見える位置から始める）
+            if self.lease.is_none() {
+                self.dirty |= self.list.select(None);
+            }
+            effects.push(self.scan());
+            self.badges_pushed = Pushed::default();
+            self.loaded = false;
+            effects.extend(self.refresh_agents());
+        }
+        // バーなどの宛先が増えたら、そこにも印を送る
+        if replan && active && self.loaded {
+            effects.extend(self.push_badges(true));
         }
         if let Some(lease) = &self.lease {
             if lease.release(key, false, &mut effects) {
+                // フォーカスを返したら、選択も消す（次に借りるときは、今のタブの行から始める）
                 self.lease = None;
+                self.dirty |= self.list.select(None);
             }
         }
         effects
@@ -1406,5 +1683,29 @@ impl Role<Cmd, Incoming, Outgoing> for View {
 
     fn layout_mut(&mut self) -> &mut Layout {
         &mut self.model.layout
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_height_is_shared_about_60_40_and_both_areas_keep_a_row_as_long_as_there_is_room() {
+        assert_eq!(split_height(0), None, "an unknown height is not shared");
+        let shared = |height| split_height(height).expect("a known height");
+        assert_eq!(shared(20), Split { tree: 11, separator: true, list: 8 });
+        assert_eq!(shared(34), Split { tree: 20, separator: true, list: 13 });
+        for height in 1..120 {
+            let split = shared(height);
+            assert_eq!(split.tree + usize::from(split.separator) + split.list, height, "{height}: every row is somebody's");
+            assert!(split.tree >= 1, "{height}: the tree keeps a row");
+            assert_eq!(split.list >= 1, height >= 2, "{height}: and the list, once there are two rows");
+            assert_eq!(split.separator, height >= 3, "{height}: the line only when both areas have a row");
+            if height >= 10 {
+                let tree = split.tree as f64 / (height - 1) as f64;
+                assert!((0.55..=0.65).contains(&tree), "{height}: the tree has {tree:.2} of the rows");
+            }
+        }
     }
 }

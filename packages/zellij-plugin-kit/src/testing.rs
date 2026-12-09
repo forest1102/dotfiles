@@ -7,8 +7,10 @@ use crate::core::event::{Effect, Event, Key, Mouse};
 use crate::core::layout::{PaneRef, TabRef};
 use crate::core::popup::{Item, Kind, MenuResult, MenuSpec, Out, PopupState};
 use crate::core::role::Role;
-use crate::presentation::palette;
-use crate::presentation::text::strip_ansi;
+use crate::infrastructure::host::PluginDef;
+use crate::infrastructure::{plan, translate, Call};
+use crate::presentation::palette::{self, Rgb};
+use crate::presentation::text::{display_width, strip_ansi};
 use crate::presentation::Draw;
 
 pub fn tab(position: usize, tab_id: u64, name: &str, active: bool) -> TabRef {
@@ -20,7 +22,7 @@ pub fn tabs(active: u64) -> Vec<TabRef> {
 }
 
 pub fn terminal(id: u32, x: usize, y: usize, focused: bool) -> PaneRef {
-    PaneRef { id, is_focused: focused, x, y, title: "zsh".into(), ..PaneRef::default() }
+    PaneRef { id, is_focused: focused, x, y, ..PaneRef::default() }
 }
 
 pub fn plugin(id: u32, url: &str) -> PaneRef {
@@ -47,6 +49,37 @@ pub fn place<C, I, O>(
 
 pub fn press<C, I>(key: char) -> Event<C, I> {
     Event::Key(Key::Char(key))
+}
+
+/// `keys` を順に押して、出た効果を並べて返す。1 文字の操作を作る `press` と違い、役に押させる。
+pub fn press_keys<C, I, O>(role: &mut impl Role<C, I, O>, keys: &[Key]) -> Vec<Effect<C, O>> {
+    keys.iter().flat_map(|key| role.handle(Event::Key(*key))).collect()
+}
+
+/// 効果の中のメニューの結果。結果は、メニューを開いたペイン（`origin`）に返ること。
+pub fn result_of<C: std::fmt::Debug, O: std::fmt::Debug>(effects: &[Effect<C, O>], origin: u32) -> MenuResult {
+    effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::MenuResult { origin: to, result } => {
+                assert_eq!(*to, origin, "the result goes back to the pane that opened the menu");
+                Some(result.clone())
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no menu result in {effects:?}"))
+}
+
+/// 描かれた行が、`backgrounds` のどれかの色で塗り始められ、ちょうど `cols` 桁で、全部を戻す SGR は行末の 1 回だけであること。
+pub fn assert_painted(raw: &[String], rows: usize, cols: usize, backgrounds: &[Rgb], context: &str) {
+    assert_eq!(raw.len(), rows, "{context}: the number of rows");
+    for (i, line) in raw.iter().enumerate() {
+        let starts_with_colour = backgrounds.iter().any(|color| line.starts_with(&palette::bg(*color)));
+        assert!(starts_with_colour, "{context}: row {i} is not painted: {line:?}");
+        assert_eq!(display_width(line), cols, "{context}: row {i} is not {cols} columns: {line:?}");
+        assert_eq!(line.matches("\x1b[0m").count(), 1, "{context}: row {i} resets the background inside the line: {line:?}");
+        assert!(line.ends_with("\x1b[0m"), "{context}: row {i} does not end with the reset: {line:?}");
+    }
 }
 
 pub fn left_click<C, I>(line: usize, at_ms: u64) -> Event<C, I> {
@@ -127,7 +160,6 @@ pub fn menu() -> MenuSpec {
             Item::new("go", "Go", Kind::Run),
             Item::new("kill", "Kill it", Kind::Confirm),
             Item::new("rename", "Rename", Kind::Input { prefill: "old".into() }),
-            Item::new("check", "Check...", Kind::Query { token: "t".into() }),
         ],
     }
 }
@@ -177,4 +209,15 @@ pub fn choose(spec: &MenuSpec, label: &str, input: Option<&str>) -> Option<MenuR
         Out::Result(result) => Some(result),
         _ => None,
     })
+}
+
+/// `cmd` を走らせる依頼（`plan`）に、Zellij が `RunCommandResult(code, stdout, stderr)` を返したとして、kit の本物の `translate` に通した `CmdDone`。
+/// 失敗の理由の文字列は、実際にホストが作るもの（`failed (exit 124)`、`exit 1: <stderr の最初の行>`、`D::JSON_ERROR` が stdout から読む理由など）になる。
+pub fn command_result<D: PluginDef>(cmd: &D::Cmd, code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> Event<D::Cmd, D::In>
+where
+    D::Cmd: Clone,
+{
+    let Ok(Call::RunCommand { context, .. }) = plan::<D::Cmd, ()>(Effect::Run(cmd.clone())) else { panic!("a command is run") };
+    let result = zellij_tile::prelude::Event::RunCommandResult(code, stdout.to_vec(), stderr.to_vec(), context);
+    translate::<D::Cmd, D::In>(&result, D::JSON_ERROR).expect("a command result is translated")
 }

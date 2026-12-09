@@ -1,6 +1,5 @@
 use std::path::{Path, PathBuf};
 
-use agentctl::core::error::Kind;
 use agentctl::core::ports::files::Files;
 
 pub trait FilesHarness {
@@ -21,7 +20,6 @@ pub fn files_contract<H: FilesHarness>(make: impl Fn() -> H) {
     files.write(&file, "y = 2\n").unwrap();
     assert_eq!(files.read(&file).unwrap().as_deref(), Some("y = 2\n"));
     assert!(files.is_dir(&root.join("a/b")) && !files.is_dir(&file));
-    assert!(files.exists(&file) && files.exists(&root.join("a")) && !files.exists(&root.join("nope")));
 
     assert!(files.read(&root.join("a")).is_err());
     assert!(files.write(&root.join("a"), "x").is_err());
@@ -43,17 +41,4 @@ pub fn files_contract<H: FilesHarness>(make: impl Fn() -> H) {
     assert_eq!(files.resolve(&link.join("b")).unwrap(), target.join("b"));
     assert_eq!(files.resolve(&root.join("a/../a/b")).unwrap(), target.join("b"));
     assert!(files.is_dir(&link));
-
-    files.remove_file(&file);
-    files.remove_file(&file);
-    assert!(!files.exists(&file));
-    files.remove_file(&root.join("a"));
-    assert!(files.is_dir(&root.join("a")));
-
-    let private = root.join("x/y/private");
-    files.private_dir(&private, &root).unwrap();
-    files.private_dir(&private, &root).unwrap();
-    assert!(files.is_dir(&private));
-    files.write(&root.join("blocker"), "x").unwrap();
-    assert_eq!(files.private_dir(&root.join("blocker/s"), &root).unwrap_err().kind, Kind::Io);
 }

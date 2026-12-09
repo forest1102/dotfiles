@@ -1,9 +1,9 @@
 use std::path::{Path, PathBuf};
 
-use toml::{Table, Value};
+use toml::Table;
 
 use super::{Ctx, Output};
-use crate::core::domain::config::{expand_home, merge, restrict_repo, Config, Project, Source, UserProjects};
+use crate::core::domain::config::{expand_home, Config, Project, Source, UserProjects};
 use crate::core::error::{Error, Result};
 
 fn read_table(ctx: &Ctx, path: &Path) -> Result<Table> {
@@ -11,18 +11,15 @@ fn read_table(ctx: &Ctx, path: &Path) -> Result<Table> {
     text.parse().map_err(|error| Error::invalid(format!("failed to parse {}: {error}", path.display())))
 }
 
-pub fn load(ctx: &Ctx, main_root: Option<&Path>) -> Result<Config> {
-    let config = load_config_files(ctx, main_root)?;
+pub fn load(ctx: &Ctx) -> Result<Config> {
+    let config = load_config_files(ctx)?;
     Ok(with_user_projects(config, &read_user_projects(ctx)?))
 }
 
-/// 設定ファイル（と、リポジトリの `.agentctl.toml`）だけの設定。利用者が足したプロジェクト（`projects.toml`）は含まない。
-pub fn load_config_files(ctx: &Ctx, main_root: Option<&Path>) -> Result<Config> {
-    let mut table = read_table(ctx, ctx.config_file)?;
-    if let Some(root) = main_root {
-        merge(&mut table, restrict_repo(read_table(ctx, &root.join(".agentctl.toml"))?));
-    }
-    let mut config: Config = Value::Table(table).try_into().map_err(|error| Error::invalid(format!("invalid config: {error}")))?;
+/// 設定ファイルだけの設定。利用者が足したプロジェクト（`projects.toml`）は含まない。
+pub fn load_config_files(ctx: &Ctx) -> Result<Config> {
+    let table = read_table(ctx, ctx.config_file)?;
+    let mut config: Config = toml::Value::Table(table).try_into().map_err(|error| Error::invalid(format!("invalid config: {error}")))?;
     for project in &mut config.projects {
         let expanded = expand_home(&project.path, ctx.home);
         project.path = ctx.files.resolve(&expanded).unwrap_or(expanded);
@@ -46,11 +43,6 @@ pub fn read_user_projects(ctx: &Ctx) -> Result<UserProjects> {
     toml::from_str(&text).map_err(|error| Error::invalid(format!("failed to parse {}: {error}", path.display())))
 }
 
-pub struct Input {
-    pub cwd: PathBuf,
-}
-
-pub fn run(ctx: &Ctx, args: &Input) -> Result<Output> {
-    let repo = ctx.git.repo(&args.cwd);
-    Output::of(&load(ctx, repo.as_ref().map(|repo| repo.main_root.as_path()))?)
+pub fn run(ctx: &Ctx) -> Result<Output> {
+    Output::of(&load(ctx)?)
 }

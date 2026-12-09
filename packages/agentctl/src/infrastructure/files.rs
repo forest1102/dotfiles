@@ -1,6 +1,5 @@
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::core::error::{Error, Result};
@@ -36,22 +35,5 @@ impl Files for RealFiles {
 
     fn is_dir(&self, path: &Path) -> bool {
         path.is_dir()
-    }
-
-    fn exists(&self, path: &Path) -> bool {
-        path.exists()
-    }
-
-    fn remove_file(&self, path: &Path) {
-        let _ = fs::remove_file(path);
-    }
-
-    fn private_dir(&self, dir: &Path, like: &Path) -> Result<()> {
-        fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(|error| Error::io("create", dir, error))?;
-        let owner = |path: &Path| fs::metadata(path).map(|meta| meta.uid()).map_err(|error| Error::io("inspect", path, error));
-        if owner(dir)? != owner(like)? {
-            return Err(Error::invalid(format!("{} is not owned by you; refusing to put Neovim sockets in it", dir.display())));
-        }
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|error| Error::io("protect", dir, error))
     }
 }

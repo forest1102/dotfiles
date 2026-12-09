@@ -35,6 +35,8 @@ pub enum Mouse {
     RightClick { line: usize },
     ScrollUp,
     ScrollDown,
+    /// ポインタが動いた（押していない）。スクロールの知らせには位置がないので、スクロールがどの領域のものかは、最後のポインタの行で決める。
+    Hover { line: usize },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,8 +105,6 @@ pub enum Effect<C, O> {
     OpenPopup { spec: MenuSpec, origin: u32, url: String, line: usize, column: usize, width: usize, height: usize },
     MenuResult { origin: u32, result: MenuResult },
     MenuFailed { origin: u32 },
-    SetPopupSize { width: usize, height: usize },
     ClosePopup,
-    Log(String),
     Ext(O),
 }
