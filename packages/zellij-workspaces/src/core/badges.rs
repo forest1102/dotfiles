@@ -20,6 +20,11 @@ impl BadgeBoard {
         self.by_source.values().filter_map(|b| b.tabs.get(&tab_id)).map(String::as_str).collect::<Vec<_>>().join("")
     }
 
+    /// `source` 以外から届いたタブの印。
+    pub fn tab_except(&self, tab_id: u64, source: &str) -> String {
+        self.by_source.iter().filter(|(from, _)| from.as_str() != source).filter_map(|(_, b)| b.tabs.get(&tab_id)).map(String::as_str).collect::<Vec<_>>().join("")
+    }
+
     pub fn bar(&self) -> String {
         self.by_source.values().map(|b| b.bar.as_str()).filter(|b| !b.is_empty()).collect::<Vec<_>>().join(" ")
     }

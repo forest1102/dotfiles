@@ -95,7 +95,7 @@ claude plugin install coordinator-driven-development@agent-toolkit --scope user
 
 Zellij は Home Manager で導入しています。Ghostty を開いて `zellij` を実行すると起動します。テーマは Ghostty や Neovim に合わせて rose-pine です。
 
-Zellij のセッションを「グループ」、タブを「ワークスペース」として扱います。どのタブにも、左にサイドバー（上がグループ → リポジトリ → worktree → タブの木、下が Claude の一覧）、下に 1 行のバーが付きます。タブの本体は普通のシェルのペインで、Claude は自動では起動しません（`claude` コマンドで起動します）。終わったセッションは保存も復元もしません（`session_serialization = false`）。どのセッションも、いつも今のレイアウトで始まります。以前のレイアウトで保存されたセッションが残っているときは、切り替えのあとに一度 `zellij delete-all-sessions` で消してください（`--force` を付けなければ、動いているセッションは止まりません）。今動いているセッションは、起動し直すまで以前の作りのままです。動いている古い Claude は、以前の agentctl が足した hooks（`agentctl pane-cwd record` / `forget`）を持ったままで、新しい agentctl ではその呼び出しが失敗します。Claude を起動し直せば（hooks は足されなくなるので）消えます。Claude のアカウントをプロジェクトごとに分ける方法は [agentctl](#agentctl) を参照してください。
+Zellij のタブを「ワークスペース」として扱い、1 つのセッションの中で使います。どのタブにも、左にサイドバー（上が今のセッションのリポジトリ → worktree → タブの木、下が Claude の一覧）、下に 1 行のバーが付きます。サイドバーは他のセッションを出しません。タブはその最初のペインの cwd でリポジトリにまとまり、ペインの中で `cd` すると 5 秒ほどで木の場所も追従します。セッションを切り替えるとレイアウトがずれたりちらついたりするので、作業はリポジトリごとにタブを分けて、同じセッションの中でまとめます。タブの本体は普通のシェルのペインで、Claude は自動では起動しません（`claude` コマンドで起動します）。終わったセッションは保存も復元もしません（`session_serialization = false`）。どのセッションも、いつも今のレイアウトで始まります。以前のレイアウトで保存されたセッションが残っているときは、切り替えのあとに一度 `zellij delete-all-sessions` で消してください（`--force` を付けなければ、動いているセッションは止まりません）。今動いているセッションは、起動し直すまで以前の作りのままです。動いている古い Claude は、以前の agentctl が足した hooks（`agentctl pane-cwd record` / `forget`）を持ったままで、新しい agentctl ではその呼び出しが失敗します。Claude を起動し直せば（hooks は足されなくなるので）消えます。Claude のアカウントをプロジェクトごとに分ける方法は [agentctl](#agentctl) を参照してください。
 
 ### キーバインド
 
@@ -117,12 +117,12 @@ herdr と同じ `ctrl+b` プレフィックス方式です。Zellij の既定の
 | ワークスペース（= タブ）の新規作成 / 名前変更 / 閉じる | `N` / `W` / `D`（それぞれ `c` / `T` / `X` と同じ動き） |
 | サイドバーの開閉（全タブ・全セッション） | `b` |
 | サイドバーにフォーカス | `g`（フォーカス中は `j` `k` `Enter`、`Esc` で戻る） |
-| 新しい worktree（ブランチ名を尋ね、シェルのタブを開く） / 新しいグループ（セッション） | `G` / `o`（`o` は名前を尋ねる） |
-| セッションマネージャー（グループ = セッションの切り替え） | `w` |
+| 新しい worktree（ブランチ名を尋ね、シェルのタブを開く） / 既にある worktree を開く（一覧から選ぶ） | `G` / `O` |
+| セッションマネージャー | `w` |
 | デタッチ（起動したまま抜ける） | `q` |
 
 
-herdr にあって Zellij に対応がないもの: 設定画面（`s`）、キー一覧（`?`）、設定の再読み込み（`R`、Zellij は設定ファイルの変更を自動で反映します）、コピーモードの範囲選択（`v` `y`、Zellij ではマウスのドラッグでコピーします）、ペインの入れ替え（`H` `J` `K` `L`）。herdr の「ワークスペース」と「タブ」はどちらも Zellij のタブに対応させています（Zellij のセッションを「グループ」として扱います）。herdr の worktree の操作は、サイドバーの木（グループ → リポジトリ → worktree → タブ）の上での作成と削除に対応します。Zellij にだけあるフローティングペインやレイアウトの切り替えは、キーを割り当てていません。
+herdr にあって Zellij に対応がないもの: 設定画面（`s`）、キー一覧（`?`）、設定の再読み込み（`R`、Zellij は設定ファイルの変更を自動で反映します）、コピーモードの範囲選択（`v` `y`、Zellij ではマウスのドラッグでコピーします）、ペインの入れ替え（`H` `J` `K` `L`）。herdr の「ワークスペース」と「タブ」はどちらも Zellij のタブに対応させています。サイドバーの木は herdr のワークスペースの木と同じ形で、メインのチェックアウトのタブが親、同じリポジトリの worktree のタブがその下の子（`├─` / `└─`）になります。親の行は、右端の `▾` かメニューの `Collapse` / `Expand` で畳めます。herdr の worktree の操作は、サイドバーの木の上での作成・削除（`New worktree` / `Delete worktree checkout...`）と、既にある worktree を開く操作（`Open worktree...`、`ctrl+b O`）に対応します。Zellij にだけあるフローティングペインやレイアウトの切り替えは、キーを割り当てていません。
 
 ### サイドバーと下部のバー
 
@@ -130,15 +130,19 @@ herdr にあって Zellij に対応がないもの: 設定画面（`s`）、キ�
 
 | mode | 場所 | 役割 |
 | --- | --- | --- |
-| `view` | 左のサイドバー | 上が、グループ（セッション）→ リポジトリ → worktree → タブの木（worktree の行は、そこでタブが開いている間だけ出る）。タブの切り替え・名前変更・閉じる・リポジトリでの新規タブ・worktree の作成と削除（メニューの `New worktree` / `Delete worktree`）。下が、Zellij の中で動いている Claude の一覧と状態（作業中・許可待ち・待機）。ペインへの移動と閉じる |
-| `bar` | 下の 1 行 | 現在の入力モード、そのモードで使えるキー、右にグループ名とバッジの文字 |
-| `daemon` | セッションに 1 つ（画面なし） | タブ名の自動付けと、閉じたときの移動 |
+| `view` | 左のサイドバー | 上が、今のセッションのタブの herdr と同じ木（メインのチェックアウトのタブが親、worktree のタブがその下の子。行の頭に Claude の状態の印。子を持つ親は右端の `▾` で畳める）。親の名前の下に、ブランチと origin との差（`↑` push する数、`↓` pull する数）を灰色で出す（子は名前の後ろに差だけ）。タブの切り替え・名前変更・閉じる・そのタブのチェックアウトでの新規タブ・worktree の作成と削除と既にある worktree を開く（メニューの `New worktree` / `Delete worktree checkout...` / `Open worktree...`）。下が、今のセッションで動いている Claude の一覧と状態（作業中・許可待ち・待機）。herdr と同じく 1 つの Claude を 2 行（状態・場所・タブ / 作業のタイトル）で出す。ペインへの移動と閉じる |
+| `bar` | 下の 1 行 | 現在の入力モード、そのモードで使えるキー、右にセッション名とバッジの文字 |
+| `daemon` | セッションに 1 つ（画面なし） | タブ名の自動付け、閉じたときの移動、ブランチと origin との差の問い直し、origin からの定期の fetch |
 
 `zellij-workspaces` は agentctl に依存しません（agentctl の crate も、`agentctl` コマンドも使いません）。Claude の一覧と状態は、プラグインが Zellij のペインから直接求めます。プラグインの操作と仕組みの詳細は [packages/zellij-workspaces/README.md](packages/zellij-workspaces/README.md) にあります。
 
-worktree の作成は、リポジトリ / worktree の行のメニューの `New worktree` か `ctrl+b G` で、ブランチ名を尋ねます。そのブランチがすでに worktree にあればそこでタブを開き、ローカルか origin にあればチェックアウトし、なければ今のチェックアウトの HEAD から作ります。Claude は起動せず、シェルのタブだけを開きます。削除は worktree の行か、worktree の中のタブの `Delete worktree` で、確認のあと `git worktree remove` を実行します。変更や untracked のファイルがあって git が断ったときは、もう一度確認してから `--force` します。ブランチは消さず、メインのチェックアウトには削除を出しません。
+worktree の作成は、メインのチェックアウトのタブのメニューの `New worktree` か `ctrl+b G` で、ブランチ名を尋ねます。そのブランチがすでに worktree にあればそこでタブを開き、ローカルか origin にあればチェックアウトし、なければ今のチェックアウトの HEAD から作ります。Claude は起動せず、シェルのタブだけを開きます。削除は worktree の中のタブの `Delete worktree checkout...` で、確認のあと `git worktree remove` を実行します。変更や untracked のファイルがあって git が断ったときは、もう一度確認してから `--force` します。ブランチは消さず、メインのチェックアウトには削除を出しません。
 
-下部のバーは Zellij の status-bar ではなく、`zellij-workspaces` の `mode "bar"` で描いています。左に現在の入力モード（NORMAL / PREFIX / RESIZE / SCROLL など）、中央にそのモードで使えるキー、右にグループ名とバッジの文字を出します。キーは Zellij の実際のキー割り当てから作るので、`zellij.nix` の `keybinds` を変えれば自動で追従します。
+タブ名の下の `↓N`（pull する数）は、手元の `origin/<ブランチ>` と比べた数です。新しくしておくため、daemon がタブのあるリポジトリごとに 5 分おきに `git fetch origin` を走らせます（認証は尋ねず、60 秒で打ち切ります）。間隔は `modules/home/zellij.nix` の `fetchSecs` で変えられ、`0` にすると fetch しません。ssh エージェントが GUI で承認を求める設定だと、fetch のたびに承認を求められることがあります。そのときは `0` にしてください。比べる先は upstream、なければ origin の同じ名前のブランチです。
+
+Claude の状態（作業中・許可待ち・待機）は、herdr の Claude の判定の規則をそのまま使い、herdr と同じく、どの規則にも当たらない画面は待機、transcript の表示中などは前の状態のまま、作業中から画面に証拠のない待機へは 2 回続けて見えたときだけ移ります。
+
+下部のバーは Zellij の status-bar ではなく、`zellij-workspaces` の `mode "bar"` で描いています。左に現在の入力モード（NORMAL / PREFIX / RESIZE / SCROLL など）、中央にそのモードで使えるキー（PREFIX ではサイドバーの `b` `g` `G` `O` も）、右にセッション名とバッジの文字を出します。キーは Zellij の実際のキー割り当てから作るので、`zellij.nix` の `keybinds` を変えれば自動で追従します。
 
 ### Zellij のバージョンとサイドバープラグイン
 

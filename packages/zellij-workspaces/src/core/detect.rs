@@ -13,15 +13,15 @@ const DEFAULT_MANIFEST: &str = include_str!("detect.toml");
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Region {
     OscTitle,
+    /// herdr の OSC 9;4 の進み具合。Zellij から読む方法がないので、いつも空（この領域の規則は当たらない）。
+    OscProgress,
     AfterLastHorizontalRule,
     BottomNonEmptyLines(usize),
     PromptBoxBody,
     LastNonEmptyAbovePromptBox,
-    /// herdr と同じく、画面の下の 24 行（それより上の古い出力に当たらないため）。
+    /// herdr と同じく、画面（`dump-screen` が返すペインの見えている行）の全体。
     WholeRecent,
 }
-
-const WHOLE_RECENT_LINES: usize = 24;
 
 impl FromStr for Region {
     type Err = String;
@@ -30,6 +30,7 @@ impl FromStr for Region {
         let bottom = text.strip_prefix("bottom_non_empty_lines(").and_then(|rest| rest.strip_suffix(')'));
         match (text, bottom) {
             ("osc_title", _) => Ok(Self::OscTitle),
+            ("osc_progress", _) => Ok(Self::OscProgress),
             ("after_last_horizontal_rule", _) => Ok(Self::AfterLastHorizontalRule),
             ("prompt_box_body", _) => Ok(Self::PromptBoxBody),
             ("last_non_empty_above_prompt_box", _) => Ok(Self::LastNonEmptyAbovePromptBox),
@@ -49,8 +50,7 @@ fn is_horizontal_rule(line: &str) -> bool {
 
 #[spec(
     ensures: |ref out| match region {
-        // 古い出力に当たらないよう、下の 24 行まで。下の n 行は、空でない行が n 以下
-        Region::WholeRecent => out.lines().count() <= WHOLE_RECENT_LINES,
+        // 下の n 行は、空でない行が n 以下
         Region::BottomNonEmptyLines(n) => out.lines().filter(|line| !line.trim().is_empty()).count() <= n,
         _ => true,
     },
@@ -60,7 +60,8 @@ fn region_text(region: Region, title: &str, screen: &str) -> String {
     let rules: Vec<usize> = lines.iter().enumerate().filter(|(_, line)| is_horizontal_rule(line)).map(|(index, _)| index).collect();
     match region {
         Region::OscTitle => title.to_string(),
-        Region::WholeRecent => lines[lines.len().saturating_sub(WHOLE_RECENT_LINES)..].join("\n"),
+        Region::OscProgress => String::new(),
+        Region::WholeRecent => screen.to_string(),
         Region::AfterLastHorizontalRule => rules.last().map_or(screen.to_string(), |&last| lines[last + 1..].join("\n")),
         Region::PromptBoxBody => match rules.as_slice() {
             [.., open, close] => lines[open + 1..*close].join("\n"),
@@ -97,6 +98,16 @@ struct RawRule {
     state: AgentState,
     priority: i64,
     region: String,
+    /// 当たったら、その状態が画面に見えている証拠になる（herdr の `visible_*`。規則の状態と同じものだけが効く）。
+    #[serde(default)]
+    visible_idle: bool,
+    #[serde(default)]
+    visible_blocker: bool,
+    #[serde(default)]
+    visible_working: bool,
+    /// 当たったら、状態を変えない（前の状態のまま。herdr の `skip_state_update`）。
+    #[serde(default)]
+    skip_state_update: bool,
     #[serde(flatten)]
     cond: RawCond,
 }
@@ -155,7 +166,28 @@ struct Rule {
     state: AgentState,
     priority: i64,
     region: Region,
+    /// 当たったときの証拠の種類。
+    evidence: Evidence,
     cond: Cond,
+}
+
+/// 判定の確かさ。herdr の `visible_*` と `skip_state_update` に当たる。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Evidence {
+    /// 状態が画面に見えている（入力欄、許可の確認、作業中の行など）。
+    Visible,
+    /// 画面に証拠のない判定（証拠の印のない規則と、どの規則にも当たらなかったときの待機）。
+    #[default]
+    Plain,
+    /// 状態を変えない画面（transcript の表示、モデルの選択）。前の状態のままにする。
+    Skip,
+}
+
+/// 1 つの画面の判定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Detection {
+    pub state: AgentState,
+    pub evidence: Evidence,
 }
 
 #[derive(Debug, Deserialize)]
@@ -174,7 +206,18 @@ impl TryFrom<RawManifest> for Manifest {
             .map(|rule| {
                 let region = rule.region.parse().map_err(|error| format!("rule {}: {error}", rule.id))?;
                 let cond = Cond::try_from(rule.cond).map_err(|error| format!("rule {}: {error}", rule.id))?;
-                Ok(Rule { state: rule.state, priority: rule.priority, region, cond })
+                let visible = match rule.state {
+                    AgentState::Idle => rule.visible_idle,
+                    AgentState::Blocked => rule.visible_blocker,
+                    AgentState::Working => rule.visible_working,
+                    AgentState::Unknown => false,
+                };
+                let evidence = match (rule.skip_state_update, visible) {
+                    (true, _) => Evidence::Skip,
+                    (false, true) => Evidence::Visible,
+                    (false, false) => Evidence::Plain,
+                };
+                Ok(Rule { state: rule.state, priority: rule.priority, region, evidence, cond })
             })
             .collect::<Result<_, String>>()?;
         Ok(Self { rules })
@@ -192,8 +235,11 @@ impl Manifest {
         toml::from_str(text).map_err(|error| error.to_string())
     }
 
-    /// 優先度が最も高い規則に当たった状態。同じ優先度なら先に書いた規則。どれにも当たらなければ `Unknown`。
-    pub fn classify(&self, title: &str, screen: &str) -> AgentState {
+    /// 優先度が最も高い規則に当たった状態。同じ優先度なら先に書いた規則。
+    /// どれにも当たらなければ、herdr と同じく待機中（Claude と分かっているペインなので）とし、画面の証拠はないものとする。
+    /// 状態を変えない規則（`skip_state_update`）に当たったら、`Unknown` と `Evidence::Skip`（使う側が前の状態のままにする）。
+    #[spec(ensures: |ref out| out.evidence != Evidence::Skip || out.state == AgentState::Unknown)]
+    pub fn detect(&self, title: &str, screen: &str) -> Detection {
         let mut best: Option<&Rule> = None;
         for rule in &self.rules {
             let text = region_text(rule.region, title, screen);
@@ -202,7 +248,16 @@ impl Manifest {
                 best = Some(rule);
             }
         }
-        best.map_or(AgentState::Unknown, |rule| rule.state)
+        match best {
+            None => Detection { state: AgentState::Idle, evidence: Evidence::Plain },
+            Some(rule) if rule.evidence == Evidence::Skip => Detection { state: AgentState::Unknown, evidence: Evidence::Skip },
+            Some(rule) => Detection { state: rule.state, evidence: rule.evidence },
+        }
+    }
+
+    /// `detect` の状態だけ。
+    pub fn classify(&self, title: &str, screen: &str) -> AgentState {
+        self.detect(title, screen).state
     }
 }
 
@@ -241,7 +296,7 @@ mod tests {
         let quiet = filler.join("\n");
         let busy = format!("{}\n{WORKING_LINE}", filler[1..].join("\n"));
         for above in ["", "esc to interrupt", "thinking…\nmore\n"] {
-            assert_eq!(manifest.classify("", &format!("{above}\n{quiet}")), AgentState::Unknown, "{above:?}");
+            assert_eq!(manifest.classify("", &format!("{above}\n{quiet}")), AgentState::Idle, "{above:?}");
             assert_eq!(manifest.classify("", &format!("{above}\n{busy}")), AgentState::Working, "{above:?}");
         }
     }
@@ -263,19 +318,30 @@ mod tests {
     }
 
     #[test]
-    fn only_the_bottom_24_lines_count_and_the_ported_herdr_rules_are_present() {
+    fn the_whole_screen_counts_like_herdr_not_only_its_bottom_24_lines() {
         let manifest = Manifest::default();
         let filler: Vec<String> = (0..30).map(|i| format!("row {i}")).collect();
-        // 24 行より上にある許可の確認は、見ない
-        let old = format!("Do you want to proceed?\n❯ 1. Yes\n{}", filler.join("\n"));
-        assert_eq!(manifest.classify("", &old), AgentState::Unknown);
-        assert_eq!(manifest.classify("", &format!("{}\nDo you want to proceed?\n❯ 1. Yes", filler.join("\n"))), AgentState::Blocked);
+        // herdr は画面の行のすべてを読む。高いペインの上のほうにある許可の確認も見る
+        let tall = format!("Do you want to proceed?\nBash command\n❯ 1. Yes\n  2. No\n{}", filler.join("\n"));
+        assert_eq!(manifest.classify("", &tall), AgentState::Blocked);
+    }
 
+    #[test]
+    fn every_rule_of_herdrs_claude_manifest_is_present() {
+        let manifest = Manifest::default();
         let box_with = |above: &str| format!("{above}\n──────────\n❯ \n──────────");
         assert_eq!(manifest.classify("", &box_with("* Waiting for 2 background agents to finish")), AgentState::Working);
         let elicitation = "MCP server \"tool\" requests your input\n❯ Accept\n  Decline\nEsc to cancel";
         assert_eq!(manifest.classify("", elicitation), AgentState::Blocked);
         assert_eq!(manifest.classify("", "Run a dynamic workflow?\nEsc to cancel"), AgentState::Blocked);
+        // 簡約で落としていた規則
+        let mcp = "✻ Fetching the page… · 2 MCP tasks still running";
+        assert_eq!(manifest.classify("", mcp), AgentState::Working, "background MCP tasks");
+        assert_eq!(manifest.classify("", "/btw what is this\n  answer\nEsc to close"), AgentState::Working, "the /btw overlay");
+        let resting = "Bash command\n  rm -rf build\nDo you want to proceed?\n❯ 1. Yes\n  2. Yes, and don't ask again for: rm\n  3. No";
+        assert_eq!(manifest.classify("", resting), AgentState::Blocked, "the resting layout of a Bash approval");
+        assert_eq!(manifest.classify("", "Would you like to continue?\n❯ Yes"), AgentState::Blocked, "a legacy question");
+        assert_eq!(manifest.classify("", "Review your answers"), AgentState::Blocked);
     }
 
     #[test]
@@ -314,7 +380,7 @@ mod tests {
     }
 
     #[test]
-    fn each_state_is_reachable_and_the_transcript_viewer_is_unknown() {
+    fn each_state_is_reachable() {
         let manifest = Manifest::default();
         let box_with = |body: &str| format!("old output\n──────────\n{body}\n──────────\n  ? for shortcuts");
         let cases = [
@@ -325,12 +391,31 @@ mod tests {
             ("✳ task", "nothing here".to_string(), AgentState::Idle),
             ("", "Do you want to proceed?\n❯ 1. Yes\n  2. No".to_string(), AgentState::Blocked),
             ("", "Enter to select · ↑/↓ to navigate · Esc to cancel".replace("Enter", "──────\nEnter"), AgentState::Blocked),
-            ("", "Showing detailed transcript · ctrl+o to toggle".to_string(), AgentState::Unknown),
-            ("", "just a shell $ ".to_string(), AgentState::Unknown),
+            // herdr と同じく、Claude のペインでどの規則にも当たらなければ待機中（画面に証拠はない）
+            ("", "just a shell $ ".to_string(), AgentState::Idle),
         ];
         for (title, screen, expected) in cases {
             assert_eq!(manifest.classify(title, &screen), expected, "{title:?} {screen:?}");
         }
+    }
+
+    #[test]
+    fn a_rule_without_visible_evidence_and_no_rule_at_all_are_plain_and_a_visible_one_is_not() {
+        let manifest = Manifest::default();
+        let box_with = |body: &str| format!("old output\n──────────\n{body}\n──────────\n  ? for shortcuts");
+        assert_eq!(manifest.detect("", &box_with("❯ hello")), Detection { state: AgentState::Idle, evidence: Evidence::Visible });
+        assert_eq!(manifest.detect("", "nothing to see"), Detection { state: AgentState::Idle, evidence: Evidence::Plain });
+        assert_eq!(manifest.detect("⠋ task", ""), Detection { state: AgentState::Working, evidence: Evidence::Visible });
+        // 許可の確認の古い形（legacy）は、画面の証拠として扱わない
+        assert_eq!(manifest.detect("", "waiting for permission"), Detection { state: AgentState::Blocked, evidence: Evidence::Plain });
+    }
+
+    #[test]
+    fn the_transcript_viewer_and_the_model_picker_do_not_update_the_state() {
+        let manifest = Manifest::default();
+        let skipped = Detection { state: AgentState::Unknown, evidence: Evidence::Skip };
+        assert_eq!(manifest.detect("", "Showing detailed transcript · ctrl+o to toggle"), skipped);
+        assert_eq!(manifest.detect("", "Select model\n❯ 1. Default\nEnter to set as default · Esc to cancel"), skipped);
     }
 
     #[test]
@@ -357,13 +442,13 @@ mod tests {
     }
 
     #[test]
-    fn the_idle_screen_stays_idle_when_only_the_bottom_of_it_is_visible_and_a_shell_is_not_idle() {
+    fn the_idle_screen_stays_idle_when_only_the_bottom_of_it_is_visible_and_a_shell_has_no_evidence() {
         let manifest = Manifest::default();
         let lines: Vec<&str> = IDLE.lines().collect();
         // 下の 5 行（入力欄と、その上下）が残っていれば、上が消えても待機中
         let bottom = lines[lines.len() - 5..].join("\n");
         assert_eq!(manifest.classify("", &bottom), AgentState::Idle);
-        // 入力欄が見えなければ、判定しない（シェルの画面などを待機中にしない）
-        assert_eq!(manifest.classify("", "user@host ~ % ls\nREADME.md"), AgentState::Unknown);
+        // 入力欄が見えなければ、待機中の証拠はない（herdr と同じく待機中にするが、証拠のない待機）
+        assert_eq!(manifest.detect("", "user@host ~ % ls\nREADME.md"), Detection { state: AgentState::Idle, evidence: Evidence::Plain });
     }
 }

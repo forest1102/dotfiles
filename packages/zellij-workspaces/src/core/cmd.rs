@@ -4,7 +4,7 @@ use anodized::spec;
 use serde::{Deserialize, Serialize};
 use zellij_plugin_kit::core::event::Command;
 
-use crate::core::model::Place;
+use crate::core::model::{Branch, Place};
 use crate::core::worktree::Job;
 
 /// Claude の一覧の問い 1 つの時間切れ（秒）。固まったセッションが一覧を止めないよう、問いのプロセスを `timeout` で打ち切る。
@@ -13,6 +13,20 @@ pub const QUERY_TIMEOUT_SECS: u64 = 5;
 /// `timeout` が TERM のあと、まだ終わらない問いのプロセスを kill するまでの秒（`-k`）。TERM を無視する子も止める。
 pub const QUERY_KILL_SECS: u64 = 1;
 
+/// origin からの fetch の時間切れ（秒）と、そのあと kill するまでの秒。ネットワークが遅くても、daemon の問いを止めたままにしない。
+pub const FETCH_TIMEOUT_SECS: u64 = 60;
+pub const FETCH_KILL_SECS: u64 = 5;
+
+/// チェックアウト（`$1`）のブランチと、比べる先との差を出す。1 行目はブランチ名（detached HEAD なら何も出さない）、
+/// 2 行目は `<ahead>\t<behind>`（比べる先がなければ出さない）。比べる先は upstream、なければ `origin/<ブランチ>`。
+/// 参照を読むだけで、作業ツリーは見ない（`GIT_OPTIONAL_LOCKS=0` で、Claude などが同時に走らせる git の邪魔もしない）。
+const BRANCH_STATUS_SCRIPT: &str = r#"cd -- "$1" || exit 1
+b=$(git symbolic-ref -q --short HEAD) || exit 0
+printf '%s\n' "$b"
+u=$(git rev-parse -q --verify --symbolic-full-name '@{upstream}' 2>/dev/null) || u="refs/remotes/origin/$b"
+git rev-parse -q --verify "$u^{commit}" >/dev/null 2>&1 || exit 0
+git rev-list --left-right --count "HEAD...$u""#;
+
 /// `argv` を `timeout -k <kill> <秒>` で包む。時間切れは終了コード 124（kill したときは 137）で返る。`timeout` は PATH から引く。
 fn with_timeout(argv: Vec<String>) -> Vec<String> {
     ["timeout".to_string(), "-k".to_string(), QUERY_KILL_SECS.to_string(), QUERY_TIMEOUT_SECS.to_string()].into_iter().chain(argv).collect()
@@ -20,10 +34,6 @@ fn with_timeout(argv: Vec<String>) -> Vec<String> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Cmd {
-    KillSession { name: String },
-    RenameTabIn { session: String, tab_id: u64, name: String },
-    CloseTabIn { session: String, tab_id: u64 },
-    NewTabIn { session: String },
     /// `cwd` の git の場所（メインのリポジトリと、linked worktree ならその worktree）を問う。答えは `git_place` で読む。
     GitRoot { cwd: PathBuf },
     /// worktree を作る手順。どれも `job` を持ち、結果で次の手順に進む（view は途中の状態を持たない）。
@@ -45,20 +55,17 @@ pub enum Cmd {
     DumpScreen { session: String, pane_id: u32, generation: u64 },
     /// 別のセッションのペインも閉じられるよう、CLI で閉じる（一覧のメニューの Close pane）。
     ClosePane { session: String, pane_id: u32 },
+    /// チェックアウト `root` のブランチと origin との差（`BRANCH_STATUS_SCRIPT`）。答えは `branch_status` で読む。
+    BranchStatus { root: PathBuf },
+    /// メインのリポジトリ `repo` で、origin から fetch する。尋ねず（`GIT_TERMINAL_PROMPT=0`）、`FETCH_TIMEOUT_SECS` で打ち切る。
+    Fetch { repo: PathBuf },
+    /// `repo` の worktree の一覧（`git worktree list --porcelain`）。Open worktree の選択肢にする。
+    ListWorktrees { repo: PathBuf },
 }
 
 impl Command for Cmd {
     #[spec(
         ensures: |ref argv| match self {
-            // 位置引数になる名前は `--` の後ろに 1 つだけ置く
-            Cmd::KillSession { name } => argv[argv.len() - 2..] == ["--".to_string(), name.clone()],
-            // セッションを選ぶ名前は 1 語にくっつける。`-` で始まっても、別のオプションとは取り違えない
-            Cmd::CloseTabIn { session, .. } | Cmd::NewTabIn { session } => {
-                argv[1] == format!("--session={session}")
-            }
-            Cmd::RenameTabIn { session, name, .. } => {
-                argv[1] == format!("--session={session}") && argv[argv.len() - 2..] == ["--".to_string(), name.clone()]
-            }
             Cmd::GitRoot { .. } | Cmd::Home { .. } => true,
             // セッション名は 1 語にくっつけ、`-` で始まってもオプションと取り違えない
             Cmd::ClosePane { session, .. } => argv[0] == "zellij" && argv[1] == format!("--session={session}"),
@@ -77,7 +84,9 @@ impl Command for Cmd {
             Cmd::BranchKnown { job, .. } => {
                 argv[argv.len() - 2..] == [format!("refs/heads/{}", job.branch), format!("refs/remotes/origin/{}", job.branch)]
             }
-            Cmd::WorktreeList { .. } => argv[argv.len() - 3..] == ["worktree", "list", "--porcelain"],
+            Cmd::WorktreeList { .. } | Cmd::ListWorktrees { .. } => argv[argv.len() - 3..] == ["worktree", "list", "--porcelain"],
+            Cmd::BranchStatus { root } => argv.last() == Some(&root.display().to_string()),
+            Cmd::Fetch { .. } => argv[0] == "timeout" && argv.iter().any(|arg| arg == "GIT_TERMINAL_PROMPT=0"),
             // 消すパスは `--` の後ろ。`--force` は、頼んだときだけ `--` の前に出る
             Cmd::WorktreeRemove { path, force, .. } => {
                 argv[argv.len() - 2..] == ["--".to_string(), path.display().to_string()]
@@ -104,12 +113,6 @@ impl Command for Cmd {
             Cmd::ClosePane { session, pane_id } => {
                 [in_session(session, "close-pane"), vec![s("--pane-id"), format!("terminal_{pane_id}")]].concat()
             }
-            Cmd::KillSession { name } => vec![s("zellij"), s("kill-session"), s("--"), name.clone()],
-            Cmd::RenameTabIn { session, tab_id, name } => {
-                [in_session(session, "rename-tab"), vec![s("--tab-id"), tab_id.to_string(), s("--"), name.clone()]].concat()
-            }
-            Cmd::CloseTabIn { session, tab_id } => [in_session(session, "close-tab"), vec![s("--tab-id"), tab_id.to_string()]].concat(),
-            Cmd::NewTabIn { session } => in_session(session, "new-tab"),
             Cmd::GitRoot { cwd } => {
                 // 今の worktree の git ディレクトリ、共通の git ディレクトリ、今の worktree のルートを 1 行ずつ出す
                 vec![
@@ -125,6 +128,25 @@ impl Command for Cmd {
             }
             Cmd::Home { .. } => vec![s("printenv"), s("HOME")],
             Cmd::WorktreeList { job, .. } => [git_in(&job.src), vec![s("worktree"), s("list"), s("--porcelain")]].concat(),
+            Cmd::ListWorktrees { repo } => [git_in(repo), vec![s("worktree"), s("list"), s("--porcelain")]].concat(),
+            Cmd::BranchStatus { root } => with_timeout(vec![
+                s("env"),
+                s("LC_ALL=C"),
+                s("GIT_OPTIONAL_LOCKS=0"),
+                s("sh"),
+                s("-c"),
+                s(BRANCH_STATUS_SCRIPT),
+                s("sh"),
+                root.display().to_string(),
+            ]),
+            // 認証を尋ねるプロンプトは出さない（出せる端末がない）。ssh の設定はユーザーのものを使う
+            Cmd::Fetch { repo } => [
+                vec![s("timeout"), s("-k"), FETCH_KILL_SECS.to_string(), FETCH_TIMEOUT_SECS.to_string()],
+                vec![s("env"), s("GIT_TERMINAL_PROMPT=0"), s("GIT_ASKPASS="), s("SSH_ASKPASS=")],
+                vec![s("git"), s("-C"), repo.display().to_string()],
+                vec![s("fetch"), s("--quiet"), s("--no-write-fetch-head"), s("origin")],
+            ]
+            .concat(),
             Cmd::BranchKnown { job, .. } => {
                 let branch = &job.branch;
                 [
@@ -154,6 +176,19 @@ impl Command for Cmd {
             }
         }
     }
+}
+
+/// `Cmd::BranchStatus` の出力。1 行目がブランチ名（空なら detached HEAD で `None`）、2 行目が `<ahead>\t<behind>`（読めなければ 0 と 0）。
+#[spec(ensures: |ref branch| branch.as_ref().is_none_or(|branch| !branch.name.is_empty()))]
+pub fn branch_status(out: &str) -> Option<Branch> {
+    let mut lines = out.lines();
+    let name = lines.next().map(str::trim).filter(|name| !name.is_empty())?.to_string();
+    let counts: Vec<usize> = lines.next().map(|line| line.split_whitespace().filter_map(|n| n.parse().ok()).collect()).unwrap_or_default();
+    let (ahead, behind) = match counts.as_slice() {
+        [ahead, behind] => (*ahead, *behind),
+        _ => (0, 0),
+    };
+    Some(Branch { name, ahead, behind })
 }
 
 /// `Cmd::GitRoot` の出力（今の worktree の git ディレクトリ、共通の git ディレクトリ、worktree のルートの 3 行）を、git の場所にする。
@@ -211,14 +246,9 @@ mod tests {
             let after_separator = ["--".to_string(), name.clone()];
             let argv = |cmd: Cmd| cmd.argv();
             // 名前は、セッションを選ぶなら `--session=<名前>` の 1 語、位置引数なら `--` の後ろ
-            assert_eq!(argv(Cmd::CloseTabIn { session: name.clone(), tab_id: 3 })[1], selecting);
-            assert_eq!(argv(Cmd::NewTabIn { session: name.clone() })[1], selecting);
+            assert_eq!(argv(Cmd::ClosePane { session: name.clone(), pane_id: 3 })[1], selecting);
             assert_eq!(argv(Cmd::ListPanes { session: name.clone(), generation: 1 })[5], selecting);
             assert_eq!(argv(Cmd::DumpScreen { session: name.clone(), pane_id: 1, generation: 1 })[5], selecting);
-            let rename = argv(Cmd::RenameTabIn { session: name.clone(), tab_id: 3, name: name.clone() });
-            assert_eq!((&rename[1], &rename[rename.len() - 2..]), (&selecting, &after_separator[..]));
-            let kill = Cmd::KillSession { name: name.clone() }.argv();
-            assert_eq!(kill[kill.len() - 2..], after_separator);
             // worktree の手順: パスは `--` の後ろ。ブランチは `--` の後ろか、`-b` の値（`-` 始まりは `validate_branch` が断る）か、`refs/…` の 1 語の中
             let job = Job { src: "/w/src".into(), repo: "/w/repo".into(), branch: name.clone() };
             let path = PathBuf::from(format!("/t/{name}"));
@@ -421,6 +451,127 @@ mod tests {
         let (ok, _, stderr) = run(Cmd::WorktreeAdd { job: other, path, existing: false });
         assert!(!ok);
         assert!(stderr.lines().next().is_some_and(|line| line.starts_with("fatal:") && line.contains("already exists")), "{stderr}");
+    }
+
+    #[test]
+    fn the_branch_status_is_read_from_the_name_line_and_the_counts_line() {
+        let branch = |name: &str, ahead, behind| Some(Branch { name: name.into(), ahead, behind });
+        assert_eq!(branch_status("feat/x\n2\t1\n"), branch("feat/x", 2, 1));
+        assert_eq!(branch_status("main\n"), branch("main", 0, 0), "nothing to compare with");
+        assert_eq!(branch_status("main"), branch("main", 0, 0));
+        assert_eq!(branch_status(""), None, "a detached HEAD");
+        assert_eq!(branch_status("main\nnonsense\n"), branch("main", 0, 0));
+    }
+
+    #[test]
+    fn the_branch_and_how_far_it_is_from_origin_come_from_git_and_a_fetch_brings_in_what_was_pushed() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |cwd: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(cwd)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main"])
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        let run = |cmd: Cmd| {
+            let argv = cmd.argv();
+            let out = std::process::Command::new(&argv[0]).args(&argv[1..]).env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
+            (out.status.success(), String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
+        };
+        let origin = dir.path().join("origin.git");
+        let mine = dir.path().join("mine");
+        let theirs = dir.path().join("theirs");
+        git(dir.path(), &["init", "-q", "--bare", origin.to_str().unwrap()]);
+        git(dir.path(), &["clone", "-q", origin.to_str().unwrap(), mine.to_str().unwrap()]);
+        git(&mine, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        git(&mine, &["push", "-q", "-u", "origin", "main"]);
+        git(dir.path(), &["clone", "-q", origin.to_str().unwrap(), theirs.to_str().unwrap()]);
+        let status = |root: &std::path::Path| {
+            let (ok, out, err) = run(Cmd::BranchStatus { root: root.to_path_buf() });
+            assert!(ok, "{err}");
+            branch_status(&out)
+        };
+        let branch = |name: &str, ahead, behind| Some(Branch { name: name.into(), ahead, behind });
+
+        assert_eq!(status(&mine), branch("main", 0, 0));
+        git(&mine, &["commit", "-q", "--allow-empty", "-m", "two"]);
+        assert_eq!(status(&mine), branch("main", 1, 0), "a commit not pushed yet");
+
+        // 誰かが push しても、fetch するまでは数に出ない
+        git(&theirs, &["commit", "-q", "--allow-empty", "-m", "theirs"]);
+        git(&theirs, &["push", "-q", "origin", "main"]);
+        assert_eq!(status(&mine), branch("main", 1, 0));
+        let (ok, _, err) = run(Cmd::Fetch { repo: mine.clone() });
+        assert!(ok, "{err}");
+        assert_eq!(status(&mine), branch("main", 1, 1), "after the fetch, one to pull");
+
+        // upstream のないブランチ（このプラグインの New worktree が作るもの）は、origin の同じ名前のブランチと比べる
+        git(&theirs, &["switch", "-q", "-c", "feat/x"]);
+        git(&theirs, &["push", "-q", "origin", "feat/x"]);
+        run(Cmd::Fetch { repo: mine.clone() });
+        git(&mine, &["branch", "-q", "--no-track", "feat/x", "main~1"]);
+        let linked = dir.path().join("linked");
+        git(&mine, &["worktree", "add", "-q", linked.to_str().unwrap(), "feat/x"]);
+        assert_eq!(status(&linked), branch("feat/x", 0, 1), "compared with origin/feat/x");
+        // origin にもないブランチは、比べる先がない
+        git(&linked, &["switch", "-q", "-c", "local-only"]);
+        assert_eq!(status(&linked), branch("local-only", 0, 0));
+        git(&linked, &["switch", "-q", "--detach"]);
+        assert_eq!(status(&linked), None, "a detached HEAD has no branch");
+
+        // origin のないリポジトリの fetch は失敗するだけ（尋ねない）
+        let (ok, _, _) = run(Cmd::Fetch { repo: origin.clone() });
+        assert!(!ok);
+    }
+
+    #[test]
+    fn a_fetch_never_prompts_and_is_cut_off_and_the_status_reads_refs_without_taking_locks() {
+        let fetch = Cmd::Fetch { repo: "/w/-odd".into() }.argv();
+        assert_eq!(fetch[..4], ["timeout", "-k", &FETCH_KILL_SECS.to_string(), &FETCH_TIMEOUT_SECS.to_string()]);
+        assert!(fetch.contains(&"GIT_TERMINAL_PROMPT=0".to_string()));
+        assert_eq!(fetch[fetch.len() - 4..], ["fetch", "--quiet", "--no-write-fetch-head", "origin"]);
+        assert!(fetch.windows(2).any(|w| w == ["-C", "/w/-odd"]));
+        let status = Cmd::BranchStatus { root: "/w/-odd".into() }.argv();
+        assert!(status.contains(&"GIT_OPTIONAL_LOCKS=0".to_string()));
+        assert_eq!(status.last().map(String::as_str), Some("/w/-odd"), "the checkout is a positional argument of the script");
+    }
+
+    #[test]
+    fn the_worktree_listing_names_each_checkout_by_the_same_path_the_place_of_a_tab_in_it_has() {
+        // Open worktree は、一覧のパスとタブの場所（`git_place` の checkout）を文字列で比べて、タブのあるチェックアウトを見つける
+        use crate::core::worktree::checkouts;
+        let dir = tempfile::tempdir().unwrap();
+        let git = |cwd: &std::path::Path, args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(cwd)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        let run = |cmd: Cmd| {
+            let argv = cmd.argv();
+            let out = std::process::Command::new(&argv[0]).args(&argv[1..]).env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        };
+        // macOS の一時ディレクトリはシンボリックリンク越し（/var → /private/var）。作ったときの道筋のまま渡す
+        let main = dir.path().join("main");
+        let linked = dir.path().join("linked");
+        git(dir.path(), &["init", "-q", "main"]);
+        git(&main, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        git(&main, &["worktree", "add", "-q", "-b", "feat", linked.to_str().unwrap()]);
+        let listed: Vec<PathBuf> = checkouts(&run(Cmd::ListWorktrees { repo: main.clone() })).into_iter().map(|c| c.path).collect();
+        for cwd in [&main, &linked] {
+            let place = git_place(&run(Cmd::GitRoot { cwd: cwd.clone() })).expect("a place");
+            assert!(listed.iter().any(|path| path == place.checkout()), "{:?} is listed as {listed:?}", place.checkout());
+        }
     }
 
     #[test]

@@ -1,16 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use anodized::spec;
 
+use crate::core::agents::{most_urgent, AgentState};
 use crate::core::keys::RowKey;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GroupLine {
-    pub name: String,
-    pub current: bool,
-    pub expanded: bool,
-}
+use crate::core::model::Branch;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TabLine {
@@ -18,122 +13,106 @@ pub struct TabLine {
     pub tab_id: u64,
     pub name: String,
     pub active: bool,
-    pub session: Option<String>,
     pub repo: Option<PathBuf>,
     /// リンクした worktree のルート。メインのチェックアウトとリポジトリの外では `None`。
     pub worktree: Option<PathBuf>,
+    /// 外から `workspaces-badges` で届いた印（一覧の Claude の印は入らない。それは `state`）。
     pub badge: String,
+    /// タブがいるチェックアウトのブランチと origin との差。分からないとき（git の外、detached HEAD、まだ問うていない）は `None`。
+    pub branch: Option<Branch>,
+    /// タブの中で、いちばん急ぐ Claude の状態。Claude がいなければ `None`。
+    pub state: Option<AgentState>,
 }
 
 impl TabLine {
     pub fn key(&self) -> RowKey {
-        RowKey::Tab { session: self.session.clone(), id: self.tab_id }
+        RowKey::Tab { session: None, id: self.tab_id }
     }
+}
+
+/// タブの行の置き場所（herdr のワークスペースの行と同じ）。メインのチェックアウトのタブが親で上の段、
+/// 同じリポジトリのリンクした worktree のタブが、その下に `├─` / `└─` でぶら下がる子。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Nest {
+    Top,
+    /// `last` は、親の下の最後の子（`└─`）。
+    Child { last: bool },
+}
+
+#[derive(Debug, Clone)]
+pub struct TabRow<'a> {
+    pub tab: &'a TabLine,
+    pub nest: Nest,
+    /// 行の名前。親はリポジトリ名、子はブランチ名（`worktree/` を除く）、リポジトリの外のタブはタブ名。
+    pub title: String,
+    /// 名前の後ろに添えるタブ名。タブ名がチェックアウトのディレクトリ名とも行の名前とも違うとき（名前を付け直した、`cd` した）だけ。
+    pub note: Option<String>,
+    /// 畳む印。worktree の子を持つ親だけが持ち、`true` は開いている。
+    pub fold: Option<bool>,
+    /// 行の頭に出す状態。畳んだ親は、隠れた子も含めたグループの中でいちばん急ぐもの。
+    pub state: Option<AgentState>,
 }
 
 #[derive(Debug, Clone)]
 pub enum RowKind<'a> {
-    GroupsHeader,
-    Group(GroupLine),
-    Repo(String),
-    /// リンクした worktree の行。ラベルはルートの basename。
-    Worktree(String),
-    Tab(&'a TabLine),
-    OtherHeader,
-    /// グループとグループの間の空行。選べず、押しても何も起きない。
-    Gap,
+    Tab(TabRow<'a>),
+    /// 親の段のタブの行のすぐ下の、そのタブのブランチの行（herdr の 2 行目）。選べないが、鍵はタブのもの（押すとタブを押したのと同じ）。
+    Branch(&'a TabLine),
 }
 
 #[derive(Debug, Clone)]
 pub struct Row<'a> {
     pub kind: RowKind<'a>,
-    pub depth: usize,
     pub key: Option<RowKey>,
     pub selectable: bool,
 }
 
-fn row(kind: RowKind<'_>, depth: usize, key: Option<RowKey>, selectable: bool) -> Row<'_> {
-    Row { kind, depth, key, selectable }
+/// リポジトリの開き具合を覚えるときの名前（`Folds::closed` に入る）。リポジトリのルートのパス。
+pub fn fold_name(repo: &Path) -> String {
+    repo.to_string_lossy().into_owned()
+}
+
+fn basename(path: &Path) -> String {
+    path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
 }
 
 /// 同じ basename のリポジトリがあるときは親ディレクトリ名を添える。
 fn repo_label(root: &Path, duplicated: bool) -> String {
-    let name = root.file_name().map_or_else(|| root.display().to_string(), |n| n.to_string_lossy().into_owned());
+    let name = basename(root);
     match root.parent().and_then(Path::file_name) {
         Some(parent) if duplicated => format!("{name} ({})", parent.to_string_lossy()),
         _ => name,
     }
 }
 
-/// 1 つのリポジトリの下に並べるもの。メインのチェックアウトのタブと、リンクした worktree ごとのタブ（最初に現れた順）。
-#[derive(Default)]
-struct RepoTabs<'a> {
-    main: Vec<&'a TabLine>,
-    worktrees: Vec<(&'a Path, Vec<&'a TabLine>)>,
-}
-
-/// worktree のラベル。ルートの basename。
-fn worktree_label(root: &Path) -> String {
-    root.file_name().map_or_else(|| root.display().to_string(), |n| n.to_string_lossy().into_owned())
-}
-
-/// タブをリポジトリごとにまとめる。リポジトリの直下にメインのタブ、その後ろに worktree の行とその子のタブを置く。
-/// リポジトリのないタブは、リポジトリがあるときだけ `other` の下に置く。
-/// 他のセッションのタブ（`own` でない）も同じ形にするが、リポジトリと worktree の行は選べず、鍵も持たない
-/// （同じリポジトリが今のセッションにもあると鍵が重なり、メニューの操作も今のセッションにしか効かないため）。
-fn tab_rows<'a>(tabs: &'a [TabLine], base: usize, own: bool, out: &mut Vec<Row<'a>>) {
-    let mut order: Vec<&Path> = Vec::new();
-    let mut by_repo: HashMap<&Path, RepoTabs<'a>> = HashMap::new();
-    // worktree が置かれたリポジトリ。同じ worktree の行は 1 つだけにする（選べる行の鍵を重ねない）
-    let mut placed: HashMap<&Path, &Path> = HashMap::new();
-    for tab in tabs {
-        let Some(repo) = tab.repo.as_deref() else { continue };
-        let repo = tab.worktree.as_deref().and_then(|root| placed.get(root).copied()).unwrap_or(repo);
-        let group = by_repo.entry(repo).or_insert_with(|| {
-            order.push(repo);
-            RepoTabs::default()
-        });
-        match tab.worktree.as_deref() {
-            None => group.main.push(tab),
-            Some(root) => match group.worktrees.iter_mut().find(|(other, _)| *other == root) {
-                Some((_, children)) => children.push(tab),
-                None => {
-                    placed.insert(root, repo);
-                    group.worktrees.push((root, vec![tab]));
-                }
-            },
+/// 行の名前と、添えるタブ名。
+fn label(tab: &TabLine, child: bool, duplicated: impl Fn(&Path) -> bool) -> (String, Option<String>) {
+    let (title, dir) = match (tab.repo.as_deref(), tab.worktree.as_deref()) {
+        (None, _) => return (tab.name.clone(), None),
+        (Some(repo), None) => (repo_label(repo, duplicated(repo)), basename(repo)),
+        (Some(_), Some(root)) if child => {
+            let branch = tab.branch.as_ref().map(|branch| branch.name.strip_prefix("worktree/").unwrap_or(&branch.name).to_string());
+            (branch.unwrap_or_else(|| basename(root)), basename(root))
         }
-    }
-    let mut names: HashMap<&std::ffi::OsStr, usize> = HashMap::new();
-    for repo in &order {
-        *names.entry(repo.file_name().unwrap_or_default()).or_default() += 1;
-    }
-    for repo in &order {
-        let duplicated = names[repo.file_name().unwrap_or_default()] > 1;
-        out.push(row(RowKind::Repo(repo_label(repo, duplicated)), base, own.then(|| RowKey::Repo(repo.to_path_buf())), own));
-        let group = &by_repo[repo];
-        for tab in &group.main {
-            out.push(row(RowKind::Tab(tab), base + 1, Some(tab.key()), true));
-        }
-        for (root, children) in &group.worktrees {
-            out.push(row(RowKind::Worktree(worktree_label(root)), base + 1, own.then(|| RowKey::Worktree(root.to_path_buf())), own));
-            for tab in children {
-                out.push(row(RowKind::Tab(tab), base + 2, Some(tab.key()), true));
-            }
-        }
-    }
-    let loose: Vec<&TabLine> = tabs.iter().filter(|t| t.repo.is_none()).collect();
-    let depth = if order.is_empty() {
-        base
-    } else {
-        if !loose.is_empty() {
-            out.push(row(RowKind::OtherHeader, base, None, false));
-        }
-        base + 1
+        (Some(_), Some(root)) => (basename(root), basename(root)),
     };
-    out.extend(loose.into_iter().map(|tab| row(RowKind::Tab(tab), depth, Some(tab.key()), true)));
+    let note = (!tab.name.is_empty() && tab.name != dir && tab.name != title).then(|| tab.name.clone());
+    (title, note)
 }
 
+/// 親の段のタブの行と、ブランチが分かっていれば、そのすぐ下のブランチの行。
+fn push_top<'a>(out: &mut Vec<Row<'a>>, tab: &'a TabLine, (title, note): (String, Option<String>), fold: Option<bool>, state: Option<AgentState>) {
+    let line = TabRow { tab, nest: Nest::Top, title, note, fold, state };
+    out.push(Row { kind: RowKind::Tab(line), key: Some(tab.key()), selectable: true });
+    if tab.branch.is_some() {
+        out.push(Row { kind: RowKind::Branch(tab), key: Some(tab.key()), selectable: false });
+    }
+}
+
+/// 今のセッションのタブを、herdr のワークスペースの木にする。並びはタブの順で、リポジトリのまとまりは、その最初のタブの場所に出る。
+/// メインのチェックアウトのタブとリンクした worktree のタブの両方があるリポジトリだけがまとまり、親（メイン）を並べたあとに子（worktree）を置く。
+/// まとまらないタブ（片方しかないリポジトリ、リポジトリの外）は、どれも親の段に出る。
+/// 畳んだリポジトリ（`closed` にある）は子を隠すが、アクティブなタブは隠さない（最後の子として残す）。
 #[spec(
     ensures: |ref rows| [
         rows.iter().filter(|row| row.selectable).all(|row| row.key.is_some()),
@@ -141,37 +120,64 @@ fn tab_rows<'a>(tabs: &'a [TabLine], base: usize, own: bool, out: &mut Vec<Row<'
             let keys: Vec<&RowKey> = rows.iter().filter(|row| row.selectable).filter_map(|row| row.key.as_ref()).collect();
             keys.iter().enumerate().all(|(i, key)| !keys[..i].contains(key))
         },
-        // 今のセッションのタブは、そのグループを開いているときだけ、1 つ残らず出る
-        rows.iter().filter(|row| matches!(&row.kind, RowKind::Tab(tab) if tab.session.is_none())).count()
-            == if groups.is_empty() || groups.iter().any(|group| group.current && group.expanded) { current.len() } else { 0 },
+        // タブの行はどれも選べ、ブランチの行は選べず、すぐ上のタブの鍵を持つ
+        rows.iter().enumerate().all(|(i, row)| match &row.kind {
+            RowKind::Tab(_) => row.selectable,
+            RowKind::Branch(tab) => !row.selectable && i > 0 && matches!(&rows[i - 1].kind, RowKind::Tab(line) if line.tab.tab_id == tab.tab_id),
+        }),
+        // アクティブなタブは、畳んでいても出る
+        tabs.iter().filter(|tab| tab.active).all(|tab| rows.iter().any(|row| matches!(&row.kind, RowKind::Tab(line) if line.tab.tab_id == tab.tab_id))),
+        // 何も畳んでいなければ、タブは 1 つ残らず出る
+        !closed.is_empty() || rows.iter().filter(|row| matches!(row.kind, RowKind::Tab(_))).count() == tabs.len(),
+        // 子を持たないリポジトリは畳めない（`closed` にあっても、そのタブは出る）
+        tabs.iter()
+            .filter(|tab| tab.repo.as_ref().is_none_or(|repo| tabs.iter().all(|other| other.repo.as_ref() != Some(repo) || other.worktree.is_none())))
+            .all(|tab| rows.iter().any(|row| matches!(&row.kind, RowKind::Tab(line) if line.tab.tab_id == tab.tab_id))),
     ],
 )]
-pub fn build<'a>(groups: &[GroupLine], current: &'a [TabLine], others: &'a [(String, Vec<TabLine>)]) -> Vec<Row<'a>> {
-    let mut rows = Vec::new();
-    if groups.is_empty() {
-        tab_rows(current, 0, true, &mut rows);
-        return rows;
+pub fn build<'a>(tabs: &'a [TabLine], closed: &BTreeSet<String>) -> Vec<Row<'a>> {
+    fn in_repo<'t>(tabs: &'t [TabLine], repo: &'t Path) -> impl Iterator<Item = &'t TabLine> {
+        tabs.iter().filter(move |tab| tab.repo.as_deref() == Some(repo))
     }
-    rows.push(row(RowKind::GroupsHeader, 0, Some(RowKey::GroupsHeader), true));
-    for (i, group) in groups.iter().enumerate() {
-        if i > 0 {
-            rows.push(row(RowKind::Gap, 0, None, false));
+    // メインのタブとリンクした worktree のタブの両方があるリポジトリだけがまとまる
+    let grouped = |repo: &Path| in_repo(tabs, repo).any(|tab| tab.worktree.is_none()) && in_repo(tabs, repo).any(|tab| tab.worktree.is_some());
+    let mut names: HashMap<&std::ffi::OsStr, BTreeSet<&Path>> = HashMap::new();
+    for repo in tabs.iter().filter_map(|tab| tab.repo.as_deref()) {
+        names.entry(repo.file_name().unwrap_or_default()).or_default().insert(repo);
+    }
+    let duplicated = |repo: &Path| names.get(repo.file_name().unwrap_or_default()).is_some_and(|repos| repos.len() > 1);
+    let mut out = Vec::new();
+    let mut emitted: BTreeSet<&Path> = BTreeSet::new();
+    for tab in tabs {
+        let Some(repo) = tab.repo.as_deref().filter(|repo| grouped(repo)) else {
+            push_top(&mut out, tab, label(tab, false, duplicated), None, tab.state);
+            continue;
+        };
+        if !emitted.insert(repo) {
+            continue;
         }
-        rows.push(row(RowKind::Group(group.clone()), 0, Some(RowKey::Group(group.name.clone())), true));
-        if group.current {
-            if group.expanded {
-                tab_rows(current, 1, true, &mut rows);
-            }
-        } else if let Some((_, tabs)) = others.iter().find(|(name, _)| *name == group.name) {
-            tab_rows(tabs, 1, false, &mut rows);
+        let expanded = !closed.contains(&fold_name(repo));
+        // 畳んだ親は、隠れた子の Claude も知らせる
+        let group = most_urgent(in_repo(tabs, repo).filter_map(|tab| tab.state));
+        for parent in in_repo(tabs, repo).filter(|tab| tab.worktree.is_none()) {
+            let state = if expanded { parent.state } else { group };
+            push_top(&mut out, parent, label(parent, false, duplicated), Some(expanded), state);
+        }
+        let children: Vec<&TabLine> = in_repo(tabs, repo).filter(|tab| tab.worktree.is_some() && (expanded || tab.active)).collect();
+        for (i, child) in children.iter().enumerate() {
+            let (title, note) = label(child, true, duplicated);
+            let line = TabRow { tab: child, nest: Nest::Child { last: i + 1 == children.len() }, title, note, fold: None, state: child.state };
+            out.push(Row { kind: RowKind::Tab(line), key: Some(child.key()), selectable: true });
         }
     }
-    rows
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::core::model::Branch;
 
     fn tab(position: usize, id: u64, repo: Option<&str>) -> TabLine {
         TabLine {
@@ -179,10 +185,11 @@ mod tests {
             tab_id: id,
             name: format!("t{id}"),
             active: position == 0,
-            session: None,
             repo: repo.map(PathBuf::from),
             worktree: None,
             badge: String::new(),
+            branch: None,
+            state: None,
         }
     }
 
@@ -191,168 +198,147 @@ mod tests {
         TabLine { worktree: Some(PathBuf::from(worktree)), ..tab(position, id, Some(repo)) }
     }
 
-    fn kinds(tabs: &[TabLine]) -> Vec<String> {
-        build(&[], tabs, &[])
+    fn with_branch(tab: TabLine, name: &str) -> TabLine {
+        TabLine { branch: Some(Branch { name: name.into(), ahead: 0, behind: 0 }), ..tab }
+    }
+
+    /// 行の形。タブの行はタブ名と段（`top` / `child` / `last`）と畳む印、ブランチの行は `branch`。
+    fn shape_with(tabs: &[TabLine], closed: &BTreeSet<String>) -> Vec<String> {
+        build(tabs, closed)
             .iter()
             .map(|r| match &r.kind {
-                RowKind::Repo(n) => format!("repo {n}"),
-                RowKind::Worktree(n) => format!("wt {n} @{}", r.depth),
-                RowKind::Tab(t) => format!("tab {} @{}", t.name, r.depth),
-                RowKind::OtherHeader => "other".to_string(),
-                _ => "?".to_string(),
+                RowKind::Tab(line) => {
+                    let nest = match line.nest {
+                        Nest::Top => "top",
+                        Nest::Child { last: false } => "child",
+                        Nest::Child { last: true } => "last",
+                    };
+                    let fold = match line.fold {
+                        Some(true) => " open",
+                        Some(false) => " closed",
+                        None => "",
+                    };
+                    format!("{nest} {}{fold}", line.tab.name)
+                }
+                RowKind::Branch(tab) => format!("branch {}", tab.name),
             })
             .collect()
     }
 
-    #[test]
-    fn tabs_are_grouped_by_repo_and_loose_ones_go_under_other() {
-        let tabs = [tab(0, 1, Some("/r/a")), tab(1, 2, None), tab(2, 3, Some("/r/a")), tab(3, 4, Some("/r/b"))];
-        assert_eq!(kinds(&tabs), ["repo a", "tab t1 @1", "tab t3 @1", "repo b", "tab t4 @1", "other", "tab t2 @1"]);
+    fn shape(tabs: &[TabLine]) -> Vec<String> {
+        shape_with(tabs, &BTreeSet::new())
+    }
+
+    fn closed(repo: &str) -> BTreeSet<String> {
+        [fold_name(Path::new(repo))].into()
+    }
+
+    /// タブ `id` の行の、名前と添えるタブ名。
+    fn label_of(tabs: &[TabLine], id: u64) -> (String, Option<String>) {
+        build(tabs, &BTreeSet::new())
+            .iter()
+            .find_map(|r| match &r.kind {
+                RowKind::Tab(line) if line.tab.tab_id == id => Some((line.title.clone(), line.note.clone())),
+                _ => None,
+            })
+            .unwrap()
     }
 
     #[test]
-    fn worktrees_nest_under_their_repo_after_the_main_tabs() {
-        let tabs = [tab(0, 1, Some("/r/a")), wt_tab(1, 2, "/r/a", "/t/x"), tab(2, 3, Some("/r/a")), wt_tab(3, 4, "/r/a", "/t/x")];
-        assert_eq!(kinds(&tabs), ["repo a", "tab t1 @1", "tab t3 @1", "wt x @1", "tab t2 @2", "tab t4 @2"]);
+    fn the_main_checkout_tabs_are_parents_and_the_worktree_tabs_of_the_same_repo_hang_under_them() {
+        let tabs = [tab(0, 1, Some("/r/a")), wt_tab(1, 2, "/r/a", "/t/x"), tab(2, 3, Some("/r/a")), wt_tab(3, 4, "/r/a", "/t/y")];
+        assert_eq!(shape(&tabs), ["top t1 open", "top t3 open", "child t2", "last t4"]);
     }
 
     #[test]
-    fn worktrees_keep_the_order_they_first_appear_in_and_a_repo_with_only_worktree_tabs_still_has_its_row() {
-        let tabs = [wt_tab(0, 1, "/r/a", "/t/y"), wt_tab(1, 2, "/r/a", "/t/x"), wt_tab(2, 3, "/r/a", "/t/y")];
-        assert_eq!(kinds(&tabs), ["repo a", "wt y @1", "tab t1 @2", "tab t3 @2", "wt x @1", "tab t2 @2"]);
+    fn a_group_shows_where_its_first_tab_is_and_other_tabs_keep_their_order() {
+        let tabs = [tab(0, 1, None), wt_tab(1, 2, "/r/a", "/t/x"), tab(2, 3, Some("/r/b")), tab(3, 4, Some("/r/a"))];
+        assert_eq!(shape(&tabs), ["top t1", "top t4 open", "last t2", "top t3"]);
     }
 
     #[test]
-    fn repo_and_worktree_rows_are_selectable_and_keyed() {
-        let tabs = [tab(0, 1, Some("/r/a")), wt_tab(1, 2, "/r/a", "/t/x"), tab(2, 3, None)];
-        let rows = build(&[], &tabs, &[]);
-        let keys: Vec<Option<RowKey>> = rows.iter().filter(|r| r.selectable).map(|r| r.key.clone()).collect();
-        assert_eq!(
-            keys,
-            [
-                Some(RowKey::Repo("/r/a".into())),
-                Some(RowKey::Tab { session: None, id: 1 }),
-                Some(RowKey::Worktree("/t/x".into())),
-                Some(RowKey::Tab { session: None, id: 2 }),
-                Some(RowKey::Tab { session: None, id: 3 }),
-            ]
-        );
-        // `other` の見出しは選べないまま
-        assert!(rows.iter().filter(|r| matches!(r.kind, RowKind::OtherHeader)).all(|r| !r.selectable && r.key.is_none()));
+    fn a_repo_with_only_main_tabs_or_only_worktree_tabs_does_not_group_and_has_no_fold() {
+        let tabs = [tab(0, 1, Some("/r/a")), tab(1, 2, Some("/r/a")), wt_tab(2, 3, "/r/b", "/t/x"), wt_tab(3, 4, "/r/b", "/t/y")];
+        assert_eq!(shape(&tabs), ["top t1", "top t2", "top t3", "top t4"]);
     }
 
     #[test]
-    fn one_worktree_is_listed_once_even_if_its_tabs_disagree_about_the_repo() {
-        // 同じ worktree の行は 1 つだけ（選べる行の鍵が重ならない）。最初に現れたリポジトリの下に置く
-        let tabs = [wt_tab(0, 1, "/r/a", "/t/x"), wt_tab(1, 2, "/r/b", "/t/x")];
-        assert_eq!(kinds(&tabs), ["repo a", "wt x @1", "tab t1 @2", "tab t2 @2"]);
+    fn a_parent_has_its_branch_on_a_second_row_and_a_child_does_not() {
+        let tabs = [with_branch(tab(0, 1, Some("/r/a")), "main"), with_branch(wt_tab(1, 2, "/r/a", "/t/x"), "feat/x"), with_branch(tab(2, 3, None), "x")];
+        assert_eq!(shape(&tabs), ["top t1 open", "branch t1", "last t2", "top t3", "branch t3"]);
+        let rows = build(&tabs, &BTreeSet::new());
+        assert_eq!((rows[1].key.clone(), rows[1].selectable), (Some(RowKey::Tab { session: None, id: 1 }), false), "a click on it is a click on the tab");
     }
 
     #[test]
-    fn without_any_repo_the_tabs_are_listed_flat_and_with_none_there_are_no_rows() {
-        assert_eq!(kinds(&[tab(0, 1, None), tab(1, 2, None)]), ["tab t1 @0", "tab t2 @0"]);
-        assert!(kinds(&[]).is_empty());
+    fn a_folded_repo_hides_its_children_but_not_the_active_one_which_becomes_the_last() {
+        let mut tabs = [tab(0, 1, Some("/r/a")), wt_tab(1, 2, "/r/a", "/t/x"), wt_tab(2, 3, "/r/a", "/t/y"), wt_tab(3, 4, "/r/a", "/t/z")];
+        tabs[0].active = false;
+        assert_eq!(shape_with(&tabs, &closed("/r/a")), ["top t1 closed"]);
+        tabs[2].active = true;
+        assert_eq!(shape_with(&tabs, &closed("/r/a")), ["top t1 closed", "last t3"]);
+    }
+
+    #[test]
+    fn a_repo_without_children_cannot_be_folded() {
+        let tabs = [tab(0, 1, Some("/r/a")), wt_tab(1, 2, "/r/b", "/t/x"), tab(2, 3, None)];
+        let all: BTreeSet<String> = ["/r/a", "/r/b"].iter().map(|repo| fold_name(Path::new(repo))).collect();
+        assert_eq!(shape_with(&tabs, &all), ["top t1", "top t2", "top t3"]);
+    }
+
+    #[test]
+    fn a_row_shows_its_tabs_most_urgent_agent_and_a_folded_parent_the_most_urgent_of_its_group() {
+        let tabs = [
+            TabLine { state: Some(AgentState::Idle), ..tab(0, 1, Some("/r/a")) },
+            TabLine { state: Some(AgentState::Blocked), ..wt_tab(1, 2, "/r/a", "/t/x") },
+            wt_tab(2, 3, "/r/a", "/t/y"),
+        ];
+        let states = |closed: &BTreeSet<String>| -> Vec<Option<AgentState>> {
+            build(&tabs, closed)
+                .iter()
+                .filter_map(|r| match &r.kind {
+                    RowKind::Tab(line) => Some(line.state),
+                    RowKind::Branch(_) => None,
+                })
+                .collect()
+        };
+        assert_eq!(states(&BTreeSet::new()), [Some(AgentState::Idle), Some(AgentState::Blocked), None]);
+        assert_eq!(states(&closed("/r/a")), [Some(AgentState::Blocked)], "the blocked child is hidden, so its parent tells");
+    }
+
+    #[test]
+    fn a_parent_is_named_after_its_repo_and_a_child_after_its_branch_and_a_different_tab_name_is_added() {
+        let named = |tab: TabLine, name: &str| TabLine { name: name.into(), ..tab };
+        let tabs = [
+            named(tab(0, 1, Some("/r/dotfiles")), "dotfiles"),
+            named(tab(1, 2, Some("/r/dotfiles")), "src"),
+            named(with_branch(wt_tab(2, 3, "/r/dotfiles", "/t/feat-x"), "worktree/feat/x"), "feat-x"),
+            named(with_branch(wt_tab(3, 4, "/r/dotfiles", "/t/feat-y"), "feat/y"), "review"),
+            named(wt_tab(4, 5, "/r/dotfiles", "/t/feat-z"), "feat-z"),
+            named(tab(5, 6, None), "notes"),
+            named(wt_tab(6, 7, "/r/other", "/t/lone"), "lone"),
+        ];
+        assert_eq!(label_of(&tabs, 1), ("dotfiles".into(), None));
+        assert_eq!(label_of(&tabs, 2), ("dotfiles".into(), Some("src".into())), "a cd or a rename shows");
+        assert_eq!(label_of(&tabs, 3), ("feat/x".into(), None), "the branch, without worktree/");
+        assert_eq!(label_of(&tabs, 4), ("feat/y".into(), Some("review".into())));
+        assert_eq!(label_of(&tabs, 5), ("feat-z".into(), None), "branch not known yet: the directory");
+        assert_eq!(label_of(&tabs, 6), ("notes".into(), None));
+        assert_eq!(label_of(&tabs, 7), ("lone".into(), None), "a worktree tab that does not group: its directory");
     }
 
     #[test]
     fn repos_with_the_same_name_are_told_apart() {
         let tabs = [tab(0, 1, Some("/x/app")), tab(1, 2, Some("/y/app")), tab(2, 3, Some("/x/other"))];
-        let repos: Vec<String> = kinds(&tabs).into_iter().filter(|k| k.starts_with("repo")).collect();
-        assert_eq!(repos, ["repo app (x)", "repo app (y)", "repo other"]);
+        let titles: Vec<String> = (1..=3).map(|id| label_of(&tabs, id).0).collect();
+        assert_eq!(titles, ["app (x)", "app (y)", "other"]);
     }
 
     #[test]
-    fn groups_expand_to_their_own_tabs_and_a_folded_one_shows_only_its_row() {
-        let groups = [
-            GroupLine { name: "g1".into(), current: true, expanded: true },
-            GroupLine { name: "g2".into(), current: false, expanded: true },
-            GroupLine { name: "g3".into(), current: false, expanded: false },
-        ];
-        let current = [tab(0, 1, None)];
-        let others = [("g2".to_string(), vec![TabLine { session: Some("g2".into()), ..tab(0, 9, None) }])];
-        let rows = build(&groups, &current, &others);
-        let keys: Vec<Option<RowKey>> = rows.iter().filter(|r| r.selectable).map(|r| r.key.clone()).collect();
-        assert_eq!(
-            keys,
-            [
-                Some(RowKey::GroupsHeader),
-                Some(RowKey::Group("g1".into())),
-                Some(RowKey::Tab { session: None, id: 1 }),
-                Some(RowKey::Group("g2".into())),
-                Some(RowKey::Tab { session: Some("g2".into()), id: 9 }),
-                Some(RowKey::Group("g3".into())),
-            ]
-        );
-    }
-
-    #[test]
-    fn another_sessions_tabs_take_the_same_shape_but_its_repository_and_worktree_rows_are_not_selectable() {
-        let group = |name: &str, current| GroupLine { name: name.into(), current, expanded: true };
-        let other = |tab: TabLine| TabLine { session: Some("g2".into()), ..tab };
-        let current = [tab(0, 1, Some("/r/a")), wt_tab(1, 2, "/r/a", "/t/x")];
-        // 今のセッションと同じリポジトリ・worktree（鍵が重なってはいけない）
-        let others =
-            [("g2".to_string(), vec![other(tab(0, 1, Some("/r/a"))), other(wt_tab(1, 2, "/r/a", "/t/x")), other(tab(2, 3, None))])];
-        let rows = build(&[group("g1", true), group("g2", false)], &current, &others);
-        let shape = |from: usize| -> Vec<String> {
-            rows[from..]
-                .iter()
-                .map(|r| match &r.kind {
-                    RowKind::Repo(n) => format!("repo {n} @{}", r.depth),
-                    RowKind::Worktree(n) => format!("wt {n} @{}", r.depth),
-                    RowKind::Tab(t) => format!("tab {} @{}", t.name, r.depth),
-                    RowKind::OtherHeader => format!("other @{}", r.depth),
-                    RowKind::Group(g) => format!("group {}", g.name),
-                    RowKind::Gap => "gap".to_string(),
-                    _ => "?".to_string(),
-                })
-                .collect()
-        };
-        let at = rows.iter().position(|r| matches!(&r.kind, RowKind::Group(g) if g.name == "g2")).unwrap();
-        assert_eq!(shape(1)[1..5], ["repo a @1", "tab t1 @2", "wt x @2", "tab t2 @3"], "the current session");
-        assert_eq!(
-            shape(at),
-            ["group g2", "repo a @1", "tab t1 @2", "wt x @2", "tab t2 @3", "other @1", "tab t3 @2"],
-            "the same shape in another one"
-        );
-        let keyless: Vec<bool> = rows[at..]
-            .iter()
-            .filter(|r| matches!(r.kind, RowKind::Repo(_) | RowKind::Worktree(_)))
-            .map(|r| r.selectable || r.key.is_some())
-            .collect();
-        assert_eq!(keyless, [false, false]);
-        assert!(rows[at..].iter().filter(|r| matches!(r.kind, RowKind::Tab(_))).all(|r| r.selectable), "its tabs can still be chosen");
-    }
-
-    #[test]
-    fn a_gap_row_separates_the_groups_and_is_neither_selectable_nor_keyed() {
-        let group = |name: &str, current| GroupLine { name: name.into(), current, expanded: false };
-        let rows = build(&[group("g1", true), group("g2", false), group("g3", false)], &[], &[]);
-        let shape: Vec<&str> = rows
-            .iter()
-            .map(|r| match &r.kind {
-                RowKind::GroupsHeader => "header",
-                RowKind::Group(_) => "group",
-                RowKind::Gap => "gap",
-                _ => "?",
-            })
-            .collect();
-        // 見出しとグループの間、最後のグループの後ろには入れない。グループの間だけ
-        assert_eq!(shape, ["header", "group", "gap", "group", "gap", "group"]);
-        for gap in rows.iter().filter(|r| matches!(r.kind, RowKind::Gap)) {
-            assert!(!gap.selectable && gap.key.is_none());
-        }
-        // 1 つのグループなら空行はない
-        let one = build(&[group("g1", true)], &[], &[]);
-        assert!(one.iter().all(|r| !matches!(r.kind, RowKind::Gap)));
-    }
-
-    #[test]
-    fn the_current_group_can_be_folded_and_then_hides_its_tabs() {
-        let groups = [GroupLine { name: "g1".into(), current: true, expanded: false }];
-        let current = [tab(0, 1, Some("/r/a")), tab(1, 2, None)];
-        let rows = build(&groups, &current, &[]);
-        assert_eq!(rows.len(), 2, "only the header and the group");
-        assert!(matches!(&rows[1].kind, RowKind::Group(g) if g.name == "g1") && rows[1].selectable);
+    fn every_tab_row_is_selectable_and_keyed_by_its_tab() {
+        let tabs = [with_branch(tab(0, 1, Some("/r/a")), "main"), wt_tab(1, 2, "/r/a", "/t/x"), tab(2, 3, None)];
+        let keys: Vec<RowKey> = build(&tabs, &BTreeSet::new()).iter().filter(|r| r.selectable).filter_map(|r| r.key.clone()).collect();
+        assert_eq!(keys, [1, 2, 3].map(|id| RowKey::Tab { session: None, id }));
+        assert!(shape(&[]).is_empty());
     }
 }

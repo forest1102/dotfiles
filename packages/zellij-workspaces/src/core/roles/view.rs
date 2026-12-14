@@ -7,96 +7,86 @@ use zellij_plugin_kit::core::badges::PIPE as BADGES_PIPE;
 use zellij_plugin_kit::core::event::{Event, Key, Mouse, SidebarCmd};
 use zellij_plugin_kit::core::layout::{successor_id, Layout, TabRef};
 use zellij_plugin_kit::core::lease::FocusLease;
-use zellij_plugin_kit::core::list::{visible, Click, ListState, Shown, DOUBLE_CLICK_MS};
+use zellij_plugin_kit::core::list::{visible, Click, ListState, Shown};
 use zellij_plugin_kit::core::popup::{Item, Kind, MenuResult, MenuSpec};
 use zellij_plugin_kit::core::push::Pushed;
 use zellij_plugin_kit::core::role::Role;
 
-use crate::core::agents::Observation;
+use crate::core::agents::{tab_states, Observation, SOURCE as AGENTS_SOURCE};
 use crate::core::cmd::Cmd;
 use crate::core::keys::RowKey;
-use crate::core::model::{ensure_current, keep_live, validate_group_name, Fold, Folds, Listing, Model, Places, SavedFolds, SavedRepos, SavedSidebar};
+use crate::core::model::{Fold, Folds, Listing, Model, SavedFolds, SavedRepos, SavedSidebar};
 use crate::core::roles::TICK_SECS;
 use crate::core::survey::Survey;
-use crate::core::tree::{build, GroupLine, Row, RowKind, TabLine};
+use crate::core::tree::{build, fold_name, Row, RowKind, TabLine};
 use crate::core::worktree::{self, Job};
 use crate::core::{pipes, Ev, Fx, Incoming, Outgoing};
 
 mod agent_list;
 
-/// 追加の走査までの秒数。`NewTabIn`・kill・delete のあと、残した group の消失を確かめるときに使う。
-/// 他のセッションのメタデータは 1 秒ほどに 1 回しか書かれないので、すぐの走査では変化が見えないことがある。
-const RESCAN_DELAY_SECS: f64 = 1.5;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Action {
     Switch,
-    GoToTab,
     RenameTab,
-    RenameSession,
     CloseTab,
-    KillSession,
     NewTab,
-    NewGroup,
     NewWorktree,
+    /// リポジトリの既にある worktree の一覧を出して、選んだものを開く（herdr の Open worktree...）。
+    OpenWorktree,
     DeleteWorktree,
     ForceDeleteWorktree,
     /// 一覧の Claude のペインへ移る。
     Focus,
     /// 一覧の Claude のペインを閉じる。
     ClosePane,
+    /// worktree の子を持つ親のタブの行を畳む・開く（herdr の Collapse / Expand）。ラベルは今の開き具合で変わる。
+    ToggleFold,
 }
 
 impl Action {
-    const ALL: [Action; 13] = [
+    const ALL: [Action; 11] = [
         Action::Switch,
-        Action::GoToTab,
         Action::RenameTab,
-        Action::RenameSession,
         Action::CloseTab,
-        Action::KillSession,
         Action::NewTab,
-        Action::NewGroup,
         Action::NewWorktree,
+        Action::OpenWorktree,
         Action::DeleteWorktree,
         Action::ForceDeleteWorktree,
         Action::Focus,
         Action::ClosePane,
+        Action::ToggleFold,
     ];
 
     fn id(self) -> &'static str {
         match self {
             Action::Switch => "switch",
-            Action::GoToTab => "go_to_tab",
             Action::RenameTab => "rename_tab",
-            Action::RenameSession => "rename_session",
             Action::CloseTab => "close_tab",
-            Action::KillSession => "kill_session",
             Action::NewTab => "new_tab",
-            Action::NewGroup => "new_group",
             Action::NewWorktree => "new_worktree",
+            Action::OpenWorktree => "open_worktree",
             Action::DeleteWorktree => "delete_worktree",
             Action::ForceDeleteWorktree => "force_delete_worktree",
             Action::Focus => "focus",
             Action::ClosePane => "close_pane",
+            Action::ToggleFold => "toggle_fold",
         }
     }
 
     fn label(self) -> &'static str {
         match self {
             Action::Switch => "Switch",
-            Action::GoToTab => "Go to tab",
-            Action::RenameTab => "Rename tab",
-            Action::RenameSession => "Rename session",
-            Action::CloseTab => "Close tab",
-            Action::KillSession => "Kill session",
-            Action::NewTab => "New tab in this repo",
-            Action::NewGroup => "New group",
+            Action::RenameTab => "Rename",
+            Action::CloseTab => "Close",
+            Action::NewTab => "New tab",
             Action::NewWorktree => "New worktree",
-            Action::DeleteWorktree => "Delete worktree",
+            Action::OpenWorktree => "Open worktree...",
+            Action::DeleteWorktree => "Delete worktree checkout...",
             Action::ForceDeleteWorktree => "Force delete (discard changes)",
             Action::Focus => "Focus",
             Action::ClosePane => "Close pane",
+            Action::ToggleFold => "Collapse",
         }
     }
 
@@ -106,7 +96,7 @@ impl Action {
 
     fn item(self, title: &str) -> Item {
         let kind = match self {
-            Action::RenameTab | Action::RenameSession => Kind::Input { prefill: title.to_string() },
+            Action::RenameTab => Kind::Input { prefill: title.to_string() },
             Action::NewWorktree => Kind::Input { prefill: String::new() },
             Action::DeleteWorktree => Kind::Confirm,
             _ => Kind::Run,
@@ -115,49 +105,25 @@ impl Action {
     }
 }
 
-/// 開いているグループの矢印（Nerd Font の chevron-down）と、そのあとの空白 1 桁。
-pub const ARROW_OPEN: &str = "\u{f078} ";
-/// 畳んだグループの矢印（Nerd Font の chevron-right）と、そのあとの空白 1 桁。
-pub const ARROW_CLOSED: &str = "\u{f054} ";
+/// 開いている親の行の、右端の畳む印（herdr と同じ字）。
+pub const FOLD_OPEN: &str = "\u{25be}";
+/// 畳んだ親の行の、右端の畳む印。
+pub const FOLD_CLOSED: &str = "\u{25b8}";
 
 /// どの行も、左端に空ける余白の桁数。描画とクリックの当たり判定が、この 1 か所を使う。
-/// 余白のクリックは、その行の左端（グループなら矢印）を押したのと同じ。
 pub const PAD_COLS: usize = 1;
 
-/// グループ行の、余白を除いた左端から矢印（`ARROW_OPEN` / `ARROW_CLOSED`）が占める桁数。ここまでのクリックは開閉、その右の名前はタブの追加になる。
-/// 描画側の矢印の桁と一致させる。
-pub const ARROW_COLS: usize = 2;
+/// 親の行の右端から、畳む印（とその前の空白 1 桁）が占める桁数。描画は印を最後の桁に置き、名前をその手前で切る。
+/// クリックは、ここに当たれば開閉になる。
+pub const FOLD_COLS: usize = 2;
 
-/// グループ行の矢印と名前。描画と、クリックが名前に当たったかどうかの幅が、この 1 か所を使う。
-pub fn group_label(expanded: bool, name: &str) -> String {
-    format!("{}{name}", if expanded { ARROW_OPEN } else { ARROW_CLOSED })
+/// 幅 `cols` のペインで、桁 `col` のクリックが畳む印に当たったか。幅が分からない（0）ときは当たらない。
+pub fn on_fold(col: usize, cols: usize) -> bool {
+    cols >= FOLD_COLS && col + FOLD_COLS >= cols && col < cols
 }
 
-/// `group_label` の表示幅。この桁より右の空白は、名前ではなく矢印と同じ扱いになる。
-pub fn group_label_width(name: &str) -> usize {
-    ARROW_COLS + name.width()
-}
-
-/// グループ行のどこを押したか。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Region {
-    Arrow,
-    Name,
-}
-
-/// ペインの一番下に固定する、新しいグループを作る行。
-pub const NEW_LABEL: &str = "+ New";
-
-/// 本文（ヒントと木）に回せる高さと、本文を出すか。`+ New` を出すときは、その 1 行を譲る。
-/// 高さが 0（不明）なら本文は全部出し、`+ New` はその後ろに続く。高さが 1 なら `+ New` だけ。
-pub fn body_height(height: usize, footer: bool) -> (usize, bool) {
-    match (height, footer) {
-        (0, _) => (0, true),
-        (1, true) => (0, false),
-        (h, true) => (h - 1, true),
-        (h, false) => (h, true),
-    }
-}
+/// Open worktree の選択肢の項目の id の頭。後ろに開くチェックアウトのパスが続く（メニューの対象は 1 つなので、項目ごとの値は id に載せる）。
+const OPEN_ITEM: &str = "open:";
 
 /// 高さの配り方。木の領域・区切りの線・一覧の領域の行数。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,22 +153,45 @@ pub fn split_height(height: usize) -> Option<Split> {
     Some(Split { tree, separator, list: usable - tree })
 }
 
-/// 描画に要る、今の画面の中身。`footer` は木の領域の一番下に `+ New` を出すか。
+/// 描画に要る、今の画面の中身。
 pub enum Screen<'a> {
     Collapsed,
-    /// グループがまだ分からない。木の一部だけを先に出さないよう、文字は描かない（ペインはパネルの色で塗る。一覧も出さない）。
+    /// 今のセッションの形がまだ分からない。木の一部だけを先に出さないよう、文字は描かない（ペインはパネルの色で塗る。一覧も出さない）。
     Pending,
     /// `selected` は選択の帯を出す行（フォーカスを借りているあいだだけ）。`anchor` は、スクロールで見える範囲に入れる行
     /// （選択があればその行、なければ今のタブの行）。
-    Tree { hint: Option<&'a str>, rows: &'a [Row<'a>], selected: Option<usize>, anchor: Option<usize>, footer: bool },
+    Tree { hint: Option<&'a str>, rows: &'a [Row<'a>], selected: Option<usize>, anchor: Option<usize> },
 }
 
-/// 一覧の領域の、描画に要る中身。`selected` は選択の帯を出す Claude の行の位置（フォーカスを借りているあいだだけ。
-/// Claude がいないときの `(no agents)` の 1 行は選べない）。`anchor` は、スクロールで見える範囲に入れる行（選択のある行）。
+/// 一覧の Claude 1 つが占める行の数（herdr の既定と同じ 2 行。状態・場所・タブの行と、エージェントの行）。
+/// 描画と、行から Claude への当たり判定・スクロールが、この 1 か所を使う。
+pub const AGENT_ROWS: usize = 2;
+
+/// 一覧の本文の行 `line` にいる Claude の位置。
+pub fn agent_at(line: usize) -> usize {
+    line / AGENT_ROWS
+}
+
+/// 一覧の見える範囲を決める基準の行。`first` は選んだ Claude の 1 行目。見える範囲は基準の行を真ん中（本文の `room / 2` 行目）に置く。
+/// ふつうは 1 行目を基準にする。1 行目を真ん中に置くと選んだ Claude の最後の行がはみ出す高さ（`AGENT_ROWS` 行は入るのに
+/// `room / 2 + AGENT_ROWS > room` のとき。2 行のとき、前の Claude の 2 行目と選んだ Claude の 1 行目が見えてしまう）だけ、最後の行を基準にする。
+/// `AGENT_ROWS` 行も入らなければ 1 行目（状態の行）。`height` が 0（不明）なら全部出るので、そのまま。
+/// 描画・クリックの当たり判定・スクロールが、この 1 か所を使う。
+#[spec(
+    ensures: |ref out| out.is_none_or(|line| first.is_some_and(|first| (first..first + AGENT_ROWS).contains(&line))),
+)]
+pub fn agent_anchor(first: Option<usize>, header: usize, height: usize) -> Option<usize> {
+    let room = if height == 0 { usize::MAX } else { height.saturating_sub(header) };
+    let overflows = room >= AGENT_ROWS && room != usize::MAX && room / 2 + AGENT_ROWS > room;
+    first.map(|first| if overflows { first + AGENT_ROWS - 1 } else { first })
+}
+
+/// 一覧の領域の、描画に要る中身。`selected` は選択の帯を出す Claude の位置（フォーカスを借りているあいだだけ。
+/// Claude がいないときの `(no agents)` の 1 行は選べない）。`anchor` は、スクロールで見える範囲に入れる本文の行（選択のある Claude の 1 行目）。
 pub struct AgentScreen<'a> {
     pub hint: Option<&'a str>,
-    /// Claude と、今のセッションのものか。
-    pub agents: Vec<(&'a Observation, bool)>,
+    /// 今のセッションの Claude。
+    pub agents: Vec<&'a Observation>,
     pub selected: Option<usize>,
     pub anchor: Option<usize>,
 }
@@ -211,8 +200,6 @@ pub struct AgentScreen<'a> {
 pub struct Frame {
     /// 木の領域に出る本文の行（領域の先頭からの位置が、そのままペインの行）。
     pub tree: Vec<Shown>,
-    /// `+ New` の行。
-    pub footer: Option<usize>,
     /// 木の領域の行数（高さが不明のときは、出ている行のぶん）。
     pub tree_rows: usize,
     pub separator: bool,
@@ -234,11 +221,9 @@ enum Area {
     List,
 }
 
-/// 今のタブの行（今のセッションのアクティブなタブ。そのグループが畳まれていて出ていなければ、そのグループの行）。
-/// 選択がないとき、スクロールはこの行が見える位置にする。
+/// 今のタブの行（アクティブなタブ。畳んでいても出る）。選択がないとき、スクロールはこの行が見える位置にする。
 fn current_row(rows: &[Row]) -> Option<usize> {
-    let tab = rows.iter().position(|row| matches!(&row.kind, RowKind::Tab(tab) if tab.active && tab.session.is_none()));
-    tab.or_else(|| rows.iter().position(|row| matches!(&row.kind, RowKind::Group(group) if group.current)))
+    rows.iter().position(|row| matches!(&row.kind, RowKind::Tab(line) if line.tab.active))
 }
 
 /// パスの最後の名前（行の表示と同じ）。
@@ -272,9 +257,9 @@ fn delete_confirmation(root: &std::path::Path) -> MenuSpec {
     let action = Action::DeleteWorktree;
     MenuSpec {
         target: serde_json::to_string(&RowKey::Worktree(root.to_path_buf())).unwrap_or_default(),
-        title: format!("{} {name}?", action.label()),
+        title: format!("Delete worktree checkout {name}?"),
         notes: notes.iter().flat_map(|note| wrap(note, NOTE_COLS)).collect(),
-        items: vec![Item::new("", "Cancel", Kind::Cancel), Item::new(action.id(), action.label(), Kind::Run)],
+        items: vec![Item::new("", "Cancel", Kind::Cancel), Item::new(action.id(), "Delete", Kind::Run)],
         dialog: false,
     }
 }
@@ -297,49 +282,34 @@ fn force_confirmation(root: &std::path::Path) -> MenuSpec {
 pub struct View {
     model: Model,
     list: ListState<RowKey>,
-    /// 畳んでいるグループ。セッションに依らず、セッションを移っても引き継ぐ。グループは、ここになければ開いて見える。
+    /// 畳んでいるリポジトリ（`tree::fold_name` の名前）。リポジトリは、ここになければ開いて見える。
     closed: BTreeSet<String>,
     /// 走査（`SessionScan`）の結果を受け取ったか（失敗したときは、最後の `SessionUpdate` で代える）。
     /// 最初に届く `SessionUpdate` は、サーバーが持つ古い一覧のことがあるので、描く根拠にしない。
     scanned: bool,
     /// `TabUpdate` を受け取ったか。受け取るまでは、今のセッションのタブが分からない。
     tabs_known: bool,
-    /// 届いた一覧そのまま（今のセッションの補いを入れる前）。`Mode` で名前が分かったときに、補い直す。
-    raw: Listing,
     /// 最初の走査より前に届いた最後の `SessionUpdate` の一覧。最初の走査が失敗したときの代わりにする。
-    /// 最初の走査のあとは、`SessionUpdate` は使わない（自分の走査と、他の view が配る一覧のほうが新しい）。
     last_update: Option<Listing>,
-    /// 名前が変わる前の、今のセッションの名前。新しい名前を今のセッションとして報告する一覧（自分の走査か、配られた一覧）が届くまで、
-    /// 届く一覧から外す（メタデータが 1 秒ほど古い名前を持ち続けるので、古い名前が今のでないセッションとして載ってしまう）。
-    renamed_from: Option<String>,
-    /// 前の走査で、生きていたはずの group がないと報告されたので、残してある名前。
-    /// 次の自分の走査でも同じなら、消えたと認める（書き込み中のメタデータを 1 回読んだだけでは、消えたと決めない）。
-    suspect: BTreeSet<String>,
-    /// 前の自分の走査にない、畳んだ印か保存済みの git の場所を持っている名前。次の走査にもなければ、消えたセッションとして忘れる。
+    /// 前の自分の走査にない、保存済みの git の場所を持っている名前。次の走査にもなければ、消えたセッションとして忘れる。
     absent_last: BTreeSet<String>,
     /// 最後に読んだ、保存済みの git の場所（`/cache/places.json`）。daemon が配るまでの、今のセッションの初期値に使う。
     saved_places: SavedRepos,
     /// daemon から今のセッションの git の場所（`workspaces-repos`）を受け取ったか。受け取ったら、保存済みの場所は使わない。
     repos_known: bool,
-    /// 追加の走査（`NewTabIn`・kill・delete のあと、残した group の確かめ）の予定時刻（ミリ秒。早い順）。
-    /// Zellij の `Timer` はどのタイマーか区別できないので、鳴った時刻が予定を過ぎていれば追加の分、過ぎていなければ周期の分として扱う。
-    /// 周期のタイマーの鎖は 1 本に保つ。
-    extra_due: Vec<u64>,
-    /// 自分の操作で変えた開き具合（グループ、変えたあとの開き具合）。番号を進めるときに `SetFold` として出す。
+    /// 自分の操作で変えた開き具合（リポジトリ、変えたあとの開き具合）。番号を進めるときに `SetFold` として出す。
     pending_folds: Vec<(String, Fold)>,
-    /// 最後に一覧にあった今のセッションの名前。一覧から抜けたときの補いに使う。
+    /// 最後に走査の一覧にあった今のセッションの名前。`ModeUpdate` が名前を知らせるまでの代わりに使う。
     current_name: Option<String>,
     /// 開き具合を変えた回数。他の view へ配る内容の新しさになる。
     seq: u64,
     /// `seq` を付けた view の plugin id。同じ `seq` の競合は、`(seq, from)` の大きいほうに全員が揃える。
     from: u32,
-    /// 最後に番号を付けたときの、畳んでいるグループ。変わったら番号を進める。
+    /// 最後に番号を付けたときの、畳んでいるリポジトリ。変わったら番号を進める。
     shared_fold: BTreeSet<String>,
     /// 配る内容を調べ直す必要があるか（開き具合を変えたとき、view の並びが変わったとき）。
     touched: bool,
     pushed: Pushed,
-    /// 直前のグループ行のクリック（グループ、領域、時刻、押す前の開き具合）。同じ領域がすぐ続けて押されたときだけ、ダブルクリックとして扱う。
-    last_click: Option<(String, Region, u64, Fold)>,
     /// 前回の `siblings()`。変わったときだけ、配る先を調べ直す。
     siblings: Vec<u32>,
     hint: Option<String>,
@@ -349,7 +319,7 @@ pub struct View {
     survey: Option<Survey>,
     /// 最後に始めた問い合わせの世代。始めるたびに 1 進め、答えを今の問い合わせのものと突き合わせるのに使う。
     survey_generation: u64,
-    /// 問おうとしたとき、生きているセッションがまだ 1 つも分からなかった。分かったら、すぐ問う。
+    /// 問おうとしたとき、今のセッションの名前がまだ分からなかった。分かったら、すぐ問う。
     ask_when_known: bool,
     /// 今のセッションに繋がっているクライアントがいない（誰も見ていない背景のセッション）。このあいだは Claude の一覧を問わない。
     unwatched: bool,
@@ -373,67 +343,42 @@ pub struct View {
     height: usize,
     menu_unavailable: bool,
     dirty: bool,
-    group_layout: Option<String>,
     /// worktree の置き場所の `~` に使うホーム。最初の worktree を作るときに `Cmd::Home` で尋ね、あとは覚えておく。
     home: Option<PathBuf>,
 }
 
-const DEFAULT_GROUP_LAYOUT: &str = "workspace";
-
 impl View {
-    pub fn new(config: &BTreeMap<String, String>) -> View {
-        View { group_layout: config.get("layout").cloned(), ..View::default() }
+    pub fn new(_config: &BTreeMap<String, String>) -> View {
+        View::default()
     }
 
-    fn active_repo(&self) -> Option<&PathBuf> {
-        self.model.layout.tabs.iter().find(|t| t.active).and_then(|t| self.model.repos.get(&t.tab_id)).map(|place| &place.repo)
-    }
-
-    /// 開いて見えるグループか。自分で畳んだもの（`closed`）でなければ開いて見える（今のセッションに依らない）。
+    /// 開いて見えるリポジトリか（`name` は `tree::fold_name`）。自分で畳んだもの（`closed`）でなければ開いて見える。
     fn is_open(&self, name: &str) -> bool {
         !self.closed.contains(name)
     }
 
-    /// 自分の操作の跡。畳んでいるか、開いて見えるか。
-    fn fold_of(&self, name: &str) -> Fold {
-        if self.is_open(name) {
-            Fold::Open
-        } else {
-            Fold::Closed
-        }
-    }
-
     /// 自分の走査の一覧にまったくない名前が、2 回続けてなければ、消えたセッション。
-    /// 畳んだ印から忘れる。同じ名前で作り直したセッションが、古い開き具合を引き継がない。保存済みの内容からも、1 回の差分で忘れる。
-    /// 開き具合の変化なので、番号を進めて他の view にも配る（`share` が、基準との違いから進める）。
-    /// 保存済みの git の場所も、同じ決め方で忘れる（作り直したセッションのタブを、古い場所でまとめない）。
-    /// 一覧が変わらなくても、自分の走査のたびに調べる。
+    /// 保存済みの git の場所から忘れる（作り直したセッションのタブを、古い場所でまとめない）。一覧が変わらなくても、自分の走査のたびに調べる。
     fn forget_deleted(&mut self, scan: &Listing) -> Vec<Fx> {
         if scan.0.is_empty() {
             return Vec::new();
         }
-        let present = |name: &String| scan.0.iter().any(|g| &g.name == name) || self.model.groups.iter().any(|g| g.current && &g.name == name);
-        let known = self.closed.iter().chain(self.saved_places.keys());
-        let absent: BTreeSet<String> = known.filter(|name| !present(name)).cloned().collect();
-        // 一覧にまだ残してある group（確かめ中）の名前は、忘れない
-        let gone: Vec<String> = absent.intersection(&self.absent_last).filter(|name| !self.model.groups.iter().any(|g| &g.name == *name)).cloned().collect();
+        let current = self.session_name().cloned();
+        let present = |name: &String| scan.0.iter().any(|g| &g.name == name) || current.as_ref() == Some(name);
+        let absent: BTreeSet<String> = self.saved_places.keys().filter(|name| !present(name)).cloned().collect();
+        let gone: Vec<String> = absent.intersection(&self.absent_last).cloned().collect();
         self.absent_last = absent.into_iter().filter(|name| !gone.contains(name)).collect();
-        let mut effects = Vec::new();
-        let places: Vec<String> = gone.iter().filter(|name| self.saved_places.remove(*name).is_some()).cloned().collect();
-        if !places.is_empty() {
-            effects.push(Fx::Ext(Outgoing::ForgetPlaces { names: places }));
+        let places: Vec<String> = gone.into_iter().filter(|name| self.saved_places.remove(name).is_some()).collect();
+        if places.is_empty() {
+            Vec::new()
+        } else {
+            vec![Fx::Ext(Outgoing::ForgetPlaces { names: places })]
         }
-        let gone: Vec<String> = gone.into_iter().filter(|name| self.closed.contains(name)).collect();
-        if gone.is_empty() {
-            return effects;
-        }
-        for name in &gone {
-            self.closed.remove(name);
-        }
-        self.touched = true;
-        self.dirty = true;
-        effects.push(Fx::Ext(Outgoing::ForgetFolds { names: gone }));
-        effects
+    }
+
+    /// 今のセッションの名前。`ModeUpdate` のものか、まだ届いていなければ走査の一覧にある今のセッションのもの。
+    fn session_name(&self) -> Option<&String> {
+        self.model.layout.session.as_ref().or(self.current_name.as_ref())
     }
 
     /// 保存済みの git の場所を読んだ（起動時と、走査のたび）。daemon が今のセッションの場所を配るまでは、その初期値にする。
@@ -450,58 +395,44 @@ impl View {
         if self.repos_known {
             return;
         }
-        let Some(session) = self.model.layout.session.as_ref().or(self.current_name.as_ref()) else { return };
+        let Some(session) = self.session_name() else { return };
         let seed = self.saved_places.get(session).cloned().unwrap_or_default();
-        self.dirty |= self.model.repos != seed.places;
+        self.dirty |= self.model.repos != seed.places || self.model.branches != seed.branches;
         self.model.repos = seed.places;
+        self.model.branches = seed.branches;
     }
 
-    /// 木を描いてよいか。走査が届き、今のセッションのタブが届き、一覧に今のセッションがあるとき。
-    /// どれかが欠けると、タブの行だけ・group だけの木が先に出て、形が変わる。
+    /// 木を描いてよいか。走査（保存済みの git の場所も、これと一緒に読む）が届き、今のセッションのタブと名前が分かったとき。
+    /// どれかが欠けると、リポジトリでまとまる前の木が先に出て、形が変わる。
     fn ready(&self) -> bool {
-        self.scanned && self.tabs_known && self.model.groups.iter().any(|g| g.current)
+        self.scanned && self.tabs_known && self.session_name().is_some()
     }
 
     fn with_rows<R>(&self, f: impl FnOnce(&[Row<'_>]) -> R) -> R {
         let m = &self.model;
-        // 他のセッションのタブも、そのセッションの daemon が保存した場所で、今のセッションと同じ形にまとめる
-        let tab_lines = |tabs: &[TabRef], session: Option<&str>| {
-            let places = match session {
-                None => Some(&m.repos),
-                Some(name) => m.other_places.get(name),
-            };
-            let mut lines: Vec<TabLine> = tabs
-                .iter()
-                .map(|t| TabLine {
-                    position: t.position,
-                    tab_id: t.tab_id,
-                    name: t.name.clone(),
-                    active: t.active,
-                    session: session.map(str::to_string),
-                    repo: places.and_then(|places| places.get(&t.tab_id)).map(|place| place.repo.clone()),
-                    worktree: places.and_then(|places| places.get(&t.tab_id)).and_then(|place| place.worktree.clone()),
-                    badge: if session.is_none() { m.badges.tab(t.tab_id) } else { String::new() },
-                })
-                .collect();
-            lines.sort_by_key(|t| t.position);
-            lines
+        let branch_of = |id: u64| {
+            let place = m.repos.get(&id)?;
+            m.branches.get(place.checkout()).cloned()
         };
-        let groups: Vec<GroupLine> = m
-            .groups
+        let states = tab_states(&m.agents, self.session_name().map(String::as_str));
+        let mut tabs: Vec<TabLine> = m
+            .layout
+            .tabs
             .iter()
-            .map(|g| GroupLine {
-                name: g.name.clone(),
-                current: g.current,
-                expanded: self.is_open(&g.name),
+            .map(|t| TabLine {
+                position: t.position,
+                tab_id: t.tab_id,
+                name: t.name.clone(),
+                active: t.active,
+                repo: m.repos.get(&t.tab_id).map(|place| place.repo.clone()),
+                worktree: m.repos.get(&t.tab_id).and_then(|place| place.worktree.clone()),
+                badge: m.badges.tab_except(t.tab_id, AGENTS_SOURCE),
+                branch: branch_of(t.tab_id),
+                state: states.get(&t.tab_id).copied(),
             })
             .collect();
-        let current = tab_lines(&m.layout.tabs, None);
-        let others: Vec<(String, Vec<TabLine>)> = groups
-            .iter()
-            .filter(|g| !g.current && g.expanded)
-            .map(|g| (g.name.clone(), tab_lines(m.other_tabs.get(&g.name).map_or(&[][..], Vec::as_slice), Some(&g.name))))
-            .collect();
-        let rows = build(&groups, &current, &others);
+        tabs.sort_by_key(|t| t.position);
+        let rows = build(&tabs, &self.closed);
         f(&rows)
     }
 
@@ -517,39 +448,34 @@ impl View {
             let cursor = rows.iter().position(|row| row.selectable && row.key.is_some() && row.key == self.list.selected);
             // 選択の帯は、フォーカスを借りているあいだだけ。借りていないときは、どの view も同じ描き方（今のタブの帯と棒だけ）
             let selected = cursor.filter(|_| self.lease.is_some());
-            f(Screen::Tree { hint: self.hint.as_deref(), rows, selected, anchor: cursor.or_else(|| current_row(rows)), footer: self.has_footer() })
+            f(Screen::Tree { hint: self.hint.as_deref(), rows, selected, anchor: cursor.or_else(|| current_row(rows)) })
         })
-    }
-
-    /// 木の領域の一番下に `+ New` を出すか。グループが分かっていて、畳んでいないとき。
-    pub fn has_footer(&self) -> bool {
-        !self.collapsed && !self.model.groups.is_empty()
     }
 
     /// ペインの行の割り当て。クリックの当たり判定と描画が、同じ並びを使う。畳んでいるときと、木がまだ描けないときは `None`（何も当たらない）。
     pub fn frame(&self) -> Option<Frame> {
-        let (hint, len, anchor, footer) = self.with_screen(|screen| match screen {
+        let (hint, len, anchor) = self.with_screen(|screen| match screen {
             Screen::Collapsed | Screen::Pending => None,
-            Screen::Tree { hint, rows, anchor, footer, .. } => Some((usize::from(hint.is_some()), rows.len().max(1), anchor, footer)),
+            Screen::Tree { hint, rows, anchor, .. } => Some((usize::from(hint.is_some()), rows.len().max(1), anchor)),
         })?;
         let split = split_height(self.height);
         let tree_height = split.map_or(0, |split| split.tree);
-        let (room, show) = body_height(tree_height, footer);
-        let tree = if show { visible(hint, len, anchor, room) } else { Vec::new() };
-        // `+ New` は領域の一番下に固定する。高さが分からないときだけ、本文の後ろに続ける
-        let footer_at = footer.then(|| if tree_height == 0 { tree.len() } else { tree_height - 1 });
-        let tree_rows = if tree_height == 0 { tree.len() + usize::from(footer) } else { tree_height };
+        let tree = visible(hint, len, anchor, tree_height);
+        let tree_rows = if tree_height == 0 { tree.len() } else { tree_height };
         let agents = self.agent_screen();
-        let list_len = agents.agents.len().max(1);
+        let list_len = (agents.agents.len() * AGENT_ROWS).max(1);
         let list = match split {
             None => visible(usize::from(agents.hint.is_some()), list_len, agents.anchor, 0),
             Some(split) if split.list == 0 => Vec::new(),
-            Some(split) => visible(usize::from(agents.hint.is_some()), list_len, agents.anchor, split.list),
+            Some(split) => {
+                let header = usize::from(agents.hint.is_some());
+                visible(header, list_len, agent_anchor(agents.anchor, header, split.list), split.list)
+            }
         };
-        Some(Frame { tree, footer: footer_at, tree_rows, separator: split.is_none_or(|split| split.separator), list })
+        Some(Frame { tree, tree_rows, separator: split.is_none_or(|split| split.separator), list })
     }
 
-    /// 押した行が、木の行か、一覧の行か。区切りの線、ヒント、空の行、`+ New` は `None`。
+    /// 押した行が、木の行か、一覧の行か。区切りの線、ヒント、空の行は `None`。
     fn target_at(&self, line: usize) -> Option<RowKey> {
         let frame = self.frame()?;
         if line < frame.tree_rows {
@@ -563,7 +489,7 @@ impl View {
         }
         match frame.list.get(line.checked_sub(frame.list_top())?)? {
             Shown::Header(_) => None,
-            Shown::Body(at) => self.model.agents.get(*at).map(RowKey::of_agent),
+            Shown::Body(at) => self.model.agents.get(agent_at(*at)).map(RowKey::of_agent),
         }
     }
 
@@ -613,22 +539,42 @@ impl View {
         self.set_agent_hint(None);
     }
 
-    fn is_current(&self, name: &str) -> bool {
-        self.model.groups.iter().any(|g| g.name == name && g.current)
+    /// 行がいるリポジトリ（タブはその場所、worktree はそれを持つタブの場所から）。
+    fn repo_of(&self, key: &RowKey) -> Option<PathBuf> {
+        let places = &self.model.repos;
+        match key {
+            RowKey::Tab { id, .. } => places.get(id).map(|place| place.repo.clone()),
+            RowKey::Worktree(root) => places.values().find(|place| place.worktree.as_ref() == Some(root)).map(|place| place.repo.clone()),
+            _ => None,
+        }
     }
 
-    /// 畳んだグループの中の行が選ばれていたら、選択をそのグループの行へ移す。
-    /// リポジトリと worktree の行は、今のセッションのタブにだけ出る。
+    /// リポジトリ `repo` の親（メインのチェックアウトのタブ）のうち、いちばん左のもの。
+    fn parent_tab(&self, repo: &std::path::Path) -> Option<&TabRef> {
+        let m = &self.model;
+        let mut parents: Vec<&TabRef> =
+            m.layout.tabs.iter().filter(|t| m.repos.get(&t.tab_id).is_some_and(|place| place.repo == repo && place.worktree.is_none())).collect();
+        parents.sort_by_key(|t| t.position);
+        parents.into_iter().next()
+    }
+
+    /// worktree の子を持つ親のタブか（そのリポジトリは畳める）。畳む・開く対象のリポジトリを返す。
+    fn fold_of(&self, id: u64) -> Option<PathBuf> {
+        let m = &self.model;
+        let place = m.repos.get(&id).filter(|place| place.worktree.is_none())?;
+        let has_child = m.layout.tabs.iter().any(|t| m.repos.get(&t.tab_id).is_some_and(|other| other.repo == place.repo && other.worktree.is_some()));
+        has_child.then(|| place.repo.clone())
+    }
+
+    /// 畳んだリポジトリの中のタブが選ばれていたら、選択をそのリポジトリの親のタブへ移す。
     fn settle_selection(&mut self) {
-        let hidden = match &self.list.selected {
-            Some(RowKey::Tab { session: None, .. } | RowKey::Repo(_) | RowKey::Worktree(_)) => {
-                self.model.groups.iter().find(|g| g.current && !self.is_open(&g.name))
-            }
-            Some(RowKey::Tab { session: Some(name), .. }) if !self.is_open(name) => self.model.groups.iter().find(|g| &g.name == name),
-            _ => None,
-        };
-        if let Some(group) = hidden {
-            self.dirty |= self.list.select(Some(RowKey::Group(group.name.clone())));
+        let Some(selected) = self.list.selected.clone() else { return };
+        if self.tree_keys().contains(&selected) {
+            return;
+        }
+        let repo = self.repo_of(&selected).filter(|repo| !self.is_open(&fold_name(repo)));
+        if let Some(parent) = repo.and_then(|repo| self.parent_tab(&repo)).map(|t| RowKey::Tab { session: None, id: t.tab_id }) {
+            self.dirty |= self.list.select(Some(parent));
         }
     }
 
@@ -644,69 +590,20 @@ impl View {
         self.settle_selection();
     }
 
-    /// 開いて見えるなら畳み、畳んで見えるなら開く。
-    fn toggle_group(&mut self, name: &str) {
-        let fold = if self.is_open(name) { Fold::Closed } else { Fold::Open };
-        self.set_fold(name, fold);
-    }
-
-    /// グループの名前のクリック。そのグループに新しいタブを足す。
-    fn add_tab(&mut self, name: &str) -> Vec<Fx> {
-        let Some(group) = self.model.groups.iter().find(|g| g.name == name) else { return Vec::new() };
-        if group.current {
-            // 畳んだままでは足したタブが見えない
-            if !self.is_open(name) {
-                self.toggle_group(name);
-            }
-            self.touched = true;
-            vec![Fx::NewTab { cwd: None }]
-        } else {
-            vec![Fx::Run(Cmd::NewTabIn { session: name.to_string() })]
-        }
-    }
-
-    fn go_to_tab(&self, session: &str, id: u64) -> Vec<Fx> {
-        self.model
-            .other_tabs
-            .get(session)
-            .and_then(|tabs| tabs.iter().find(|t| t.tab_id == id))
-            .map(|t| vec![Fx::SwitchSessionTab { name: session.to_string(), position: t.position }])
-            .unwrap_or_default()
+    /// リポジトリが開いて見えるなら畳み、畳んで見えるなら開く。
+    fn toggle_repo(&mut self, repo: &std::path::Path) {
+        let name = fold_name(repo);
+        let fold = if self.is_open(&name) { Fold::Closed } else { Fold::Open };
+        self.set_fold(&name, fold);
     }
 
     fn activate(&mut self, key: &RowKey) -> Vec<Fx> {
         match key {
-            RowKey::Group(name) => {
-                self.toggle_group(&name.clone());
-                Vec::new()
-            }
             RowKey::Tab { session: None, id } => {
                 self.model.layout.tab(*id).map(|t| vec![Fx::FocusTab { position: t.position }]).unwrap_or_default()
             }
-            RowKey::Tab { session: Some(session), id } => self.go_to_tab(session, *id),
             RowKey::Agent { session, pane_id } => self.go_to(session, *pane_id),
-            // 見出し・リポジトリ・worktree の行は、メニューを開く
-            RowKey::GroupsHeader | RowKey::Repo(_) | RowKey::Worktree(_) => {
-                let line = self.line_of(key);
-                self.open_menu(self.menu_spec(key), line)
-            }
-        }
-    }
-
-    fn new_group(&mut self, name: String) -> Vec<Fx> {
-        if self.model.groups.iter().any(|group| group.name == name) {
-            return vec![Fx::SwitchSession { name }];
-        }
-        match validate_group_name(&name) {
-            Ok(()) => {
-                let cwd = self.active_repo().cloned();
-                let layout = self.group_layout.clone().unwrap_or_else(|| DEFAULT_GROUP_LAYOUT.to_string());
-                vec![Fx::Ext(Outgoing::SwitchSessionWithLayout { name, cwd, layout })]
-            }
-            Err(hint) => {
-                self.set_hint(Some(hint));
-                Vec::new()
-            }
+            _ => Vec::new(),
         }
     }
 
@@ -732,58 +629,46 @@ impl View {
             dialog: false,
         };
         match key {
-            RowKey::GroupsHeader => {
-                let mut spec = spec("Groups".into(), vec![Action::NewGroup]);
-                let prefill = self.active_repo().and_then(|repo| repo.file_name()).map(|n| n.to_string_lossy().into_owned());
-                spec.items[0].kind = Kind::Input { prefill: prefill.unwrap_or_default() };
-                Some(spec)
-            }
-            RowKey::Group(name) => {
-                let group = m.groups.iter().find(|g| &g.name == name)?;
-                Some(if group.current {
-                    spec(name.clone(), vec![Action::RenameSession])
-                } else {
-                    spec(name.clone(), vec![Action::Switch, Action::KillSession])
-                })
-            }
+            // herdr のワークスペースのメニュー。メインのチェックアウトは Rename / Close / New worktree / Open worktree... と、子があれば Collapse、
+            // リンクした worktree は Rename / Close / Delete worktree checkout...。こちらはタブなので、Switch と New tab を足す
             RowKey::Tab { session: None, id } => {
                 let tab = m.layout.tab(*id)?;
+                let place = m.repos.get(id);
                 let mut actions = Vec::new();
                 // アクティブなタブへの Switch は意味がない
                 if !tab.active {
                     actions.push(Action::Switch);
                 }
-                actions.extend([Action::RenameTab, Action::CloseTab]);
-                // worktree の中のタブだけ（メインのチェックアウトは消さない）
-                if m.repos.get(id).is_some_and(|place| place.worktree.is_some()) {
-                    actions.push(Action::DeleteWorktree);
-                }
-                if m.repos.contains_key(id) {
+                // 新しいタブは、このタブのチェックアウト（worktree の中ならその worktree）に開く
+                if place.is_some() {
                     actions.push(Action::NewTab);
                 }
+                actions.extend([Action::RenameTab, Action::CloseTab]);
+                match place {
+                    // メインのチェックアウトは消さない
+                    Some(place) if place.worktree.is_none() => {
+                        actions.extend([Action::NewWorktree, Action::OpenWorktree]);
+                        if self.fold_of(*id).is_some() {
+                            actions.push(Action::ToggleFold);
+                        }
+                    }
+                    Some(_) => actions.push(Action::DeleteWorktree),
+                    None => {}
+                }
                 let mut spec = spec(tab.name.clone(), actions);
-                // worktree の中のタブなら、新しいタブもその worktree に開く
-                if m.repos.get(id).is_some_and(|place| place.worktree.is_some()) {
-                    spec.items.iter_mut().filter(|item| item.id == Action::NewTab.id()).for_each(|item| item.label = "New tab here".into());
+                if self.fold_of(*id).is_some_and(|repo| !self.is_open(&fold_name(&repo))) {
+                    spec.items.iter_mut().filter(|item| item.id == Action::ToggleFold.id()).for_each(|item| item.label = "Expand".into());
                 }
                 Some(spec)
             }
-            RowKey::Tab { session: Some(session), id } => {
-                let tab = m.other_tabs.get(session)?.iter().find(|t| t.tab_id == *id)?;
-                Some(spec(tab.name.clone(), vec![Action::GoToTab, Action::RenameTab, Action::CloseTab]))
-            }
-            RowKey::Repo(root) => {
-                let title = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                Some(spec(title, vec![Action::NewTab, Action::NewWorktree]))
-            }
+            // チェックアウトそのもの（木の行ではない。`ctrl+b G` の入力と Open worktree の一覧の対象）
+            RowKey::Repo(root) => Some(spec(leaf(root), vec![Action::NewTab, Action::NewWorktree, Action::OpenWorktree])),
+            // 開くタブの cwd は worktree のルート（リポジトリのルートではない）
             RowKey::Worktree(root) => {
-                let title = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                let mut spec = spec(title, vec![Action::NewTab, Action::NewWorktree, Action::DeleteWorktree]);
-                // 開くタブの cwd は worktree のルート（リポジトリのルートではない）
-                spec.items[0].label = "New tab here".into();
-                Some(spec)
+                Some(spec(leaf(root), vec![Action::NewTab, Action::NewWorktree, Action::OpenWorktree, Action::DeleteWorktree]))
             }
             RowKey::Agent { session, pane_id } => self.agent_menu(session, *pane_id),
+            _ => None,
         }
     }
 
@@ -823,14 +708,31 @@ impl View {
             }
             return self.open_menu(Some(next), line);
         }
+        if let Some(path) = result.item.strip_prefix(OPEN_ITEM) {
+            return self.open_checkout(PathBuf::from(path));
+        }
         let (Ok(target), Some(action)) = (serde_json::from_str::<RowKey>(&result.target), Action::from_id(&result.item)) else {
             return Vec::new();
         };
+        if let (Action::ToggleFold, RowKey::Tab { session: None, id }) = (action, &target) {
+            if let Some(repo) = self.fold_of(*id) {
+                self.toggle_repo(&repo);
+            }
+            return Vec::new();
+        }
+        // タブの行から選んだ worktree の操作は、そのタブのチェックアウト（リポジトリか worktree）から選んだのと同じ
+        let target = match (action, target) {
+            (Action::NewWorktree | Action::OpenWorktree, RowKey::Tab { session: None, id }) => match self.checkout_key(id) {
+                Some(key) => key,
+                None => return Vec::new(),
+            },
+            (_, target) => target,
+        };
+        if action == Action::OpenWorktree {
+            return self.list_checkouts(&target);
+        }
         if let RowKey::Agent { session, pane_id } = target {
             return self.agent_action(action, session, pane_id);
-        }
-        if let (Action::NewGroup, RowKey::GroupsHeader, Some(name)) = (action, &target, &result.text) {
-            return self.new_group(name.clone());
         }
         if let (Action::NewWorktree, Some(branch)) = (action, &result.text) {
             return self.new_worktree(&target, branch.clone());
@@ -841,21 +743,11 @@ impl View {
         }
         let m = &self.model;
         match (action, target, result.text) {
-            (Action::Switch, RowKey::Group(name), _) => vec![Fx::SwitchSession { name }],
             (Action::Switch, RowKey::Tab { session: None, id }, _) => {
                 m.layout.tab(id).map(|t| vec![Fx::FocusTab { position: t.position }]).unwrap_or_default()
             }
-            (Action::GoToTab, RowKey::Tab { session: Some(session), id }, _) => self.go_to_tab(&session, id),
             (Action::RenameTab, RowKey::Tab { session: None, id }, Some(name)) => vec![Fx::RenameTab { tab_id: id, name }],
-            (Action::RenameTab, RowKey::Tab { session: Some(session), id }, Some(name)) => {
-                vec![Fx::Run(Cmd::RenameTabIn { session, tab_id: id, name })]
-            }
-            (Action::RenameSession, RowKey::Group(_), Some(name)) => vec![Fx::RenameSession { name }],
             (Action::CloseTab, RowKey::Tab { session: None, id }, _) => self.close_tab(id),
-            (Action::CloseTab, RowKey::Tab { session: Some(session), id }, _) => {
-                vec![Fx::Run(Cmd::CloseTabIn { session, tab_id: id })]
-            }
-            (Action::KillSession, RowKey::Group(name), _) => vec![Fx::Run(Cmd::KillSession { name })],
             (Action::NewTab, RowKey::Repo(root) | RowKey::Worktree(root), _) => vec![Fx::NewTab { cwd: Some(root) }],
             (Action::NewTab, RowKey::Tab { session: None, id }, _) => {
                 vec![Fx::NewTab { cwd: m.repos.get(&id).map(|place| place.worktree.clone().unwrap_or_else(|| place.repo.clone())) }]
@@ -893,13 +785,8 @@ impl View {
                 self.select_current_tab();
                 effects
             }
-            // グループが分からないうちは、同じ名前のセッションがあるかも分からない
-            SidebarCmd::NewGroup if !self.ready() => Vec::new(),
-            SidebarCmd::NewGroup => {
-                let line = self.line_of(&RowKey::GroupsHeader);
-                self.new_group_dialog(line)
-            }
             SidebarCmd::NewWorktree => self.new_worktree_dialog(),
+            SidebarCmd::OpenWorktree => self.open_worktree_dialog(),
         }
     }
 
@@ -914,7 +801,7 @@ impl View {
         effects
     }
 
-    /// 木の、今のタブの行を選ぶ（畳んだグループの中なら、そのグループの行）。フォーカスを借りたときの始まりの行。
+    /// 木の、今のタブの行を選ぶ（畳んだリポジトリの中なら、そのリポジトリの行）。フォーカスを借りたときの始まりの行。
     /// 前に選んでいた行は引き継がない（借りるたびに、どの view も同じ行から始める）。
     fn select_current_tab(&mut self) {
         let Some(tab) = self.model.layout.tabs.iter().find(|t| t.active) else {
@@ -925,23 +812,28 @@ impl View {
         self.settle_selection();
     }
 
-    /// `ctrl+b G`。今のタブの場所（worktree の中ならその worktree、でなければリポジトリ）を元に、ブランチ名の入力から始める。
-    fn new_worktree_dialog(&mut self) -> Vec<Fx> {
-        let place = self.model.layout.tabs.iter().find(|t| t.active).and_then(|t| self.model.repos.get(&t.tab_id));
-        let Some(place) = place else {
-            self.set_hint(Some("no repository known for this tab yet".into()));
-            return Vec::new();
-        };
-        let key = match &place.worktree {
+    /// タブのチェックアウト。worktree の中ならその worktree、メインのチェックアウトならリポジトリ。
+    fn checkout_key(&self, id: u64) -> Option<RowKey> {
+        let place = self.model.repos.get(&id)?;
+        Some(match &place.worktree {
             Some(worktree) => RowKey::Worktree(worktree.clone()),
             None => RowKey::Repo(place.repo.clone()),
+        })
+    }
+
+    /// `ctrl+b G`。今のタブの場所（worktree の中ならその worktree、でなければリポジトリ）を元に、ブランチ名の入力から始める。
+    fn new_worktree_dialog(&mut self) -> Vec<Fx> {
+        let active = self.model.layout.tabs.iter().find(|t| t.active).map(|t| t.tab_id);
+        let Some((id, key)) = active.and_then(|id| self.checkout_key(id).map(|key| (id, key))) else {
+            self.set_hint(Some("no repository known for this tab yet".into()));
+            return Vec::new();
         };
         let dialog = self.menu_spec(&key).map(|spec| MenuSpec {
             dialog: true,
             items: spec.items.into_iter().filter(|item| item.id == Action::NewWorktree.id()).collect(),
             ..spec
         });
-        let line = self.line_of(&key);
+        let line = self.line_of(&RowKey::Tab { session: None, id });
         self.open_menu(dialog, line)
     }
 
@@ -1010,6 +902,81 @@ impl View {
         }
     }
 
+    /// Open worktree。行のリポジトリ（worktree の行なら、そのメインのリポジトリ）の worktree の一覧を問う。
+    fn list_checkouts(&mut self, target: &RowKey) -> Vec<Fx> {
+        let repo = match target {
+            RowKey::Repo(root) => Some(root.clone()),
+            RowKey::Worktree(root) => self.main_repo_of(root),
+            _ => None,
+        };
+        repo.map(|repo| vec![Fx::Run(Cmd::ListWorktrees { repo })]).unwrap_or_default()
+    }
+
+    /// `ctrl+b O`。今のタブのリポジトリの worktree の一覧から始める。
+    fn open_worktree_dialog(&mut self) -> Vec<Fx> {
+        let place = self.model.layout.tabs.iter().find(|t| t.active).and_then(|t| self.model.repos.get(&t.tab_id));
+        match place {
+            Some(place) => vec![Fx::Run(Cmd::ListWorktrees { repo: place.repo.clone() })],
+            None => {
+                self.set_hint(Some("no repository known for this tab yet".into()));
+                Vec::new()
+            }
+        }
+    }
+
+    /// 今のセッションで、チェックアウト `path` にいるタブ（あれば、いちばん左）。
+    fn tab_in_checkout(&self, path: &std::path::Path) -> Option<&TabRef> {
+        let mut tabs: Vec<&TabRef> = self
+            .model
+            .repos
+            .iter()
+            .filter(|(_, place)| place.checkout() == path)
+            .filter_map(|(id, _)| self.model.layout.tab(*id))
+            .collect();
+        tabs.sort_by_key(|tab| tab.position);
+        tabs.into_iter().next()
+    }
+
+    /// worktree の一覧が届いた。選択肢の浮動メニューを開く（herdr の open worktree の一覧）。
+    /// 項目は `<ディレクトリ名> · <ブランチ>`（detached HEAD は `detached`）で、今のセッションにタブがあれば ` · open` が付く。
+    /// 浮動メニューはスクロールしないので、サイドバーの高さに収まらない分は出さず、注記で数を知らせる。
+    fn checkout_picker(&mut self, repo: PathBuf, out: &str) -> Vec<Fx> {
+        let all = worktree::checkouts(out);
+        // 浮動メニューの高さは、注記と項目の数に 4 を足したもの
+        let room = if self.height == 0 || all.len() + 4 <= self.height { all.len() } else { self.height.saturating_sub(5).max(1) };
+        let left_out = all.len() - room.min(all.len());
+        let items = all
+            .iter()
+            .take(room)
+            .map(|checkout| {
+                let mut label = format!("{} · {}", leaf(&checkout.path), checkout.branch.as_deref().unwrap_or("detached"));
+                if self.tab_in_checkout(&checkout.path).is_some() {
+                    label.push_str(" · open");
+                }
+                Item::new(format!("{OPEN_ITEM}{}", checkout.path.display()), label, Kind::Run)
+            })
+            .collect();
+        let key = RowKey::Repo(repo.clone());
+        let spec = MenuSpec {
+            target: serde_json::to_string(&key).unwrap_or_default(),
+            title: format!("Open worktree in {}", leaf(&repo)),
+            notes: (left_out > 0).then(|| format!("{left_out} more not shown")).into_iter().collect(),
+            items,
+            dialog: false,
+        };
+        // 一覧は、そのリポジトリの親のタブの行の高さに開く（リポジトリそのものの行はない）
+        let line = self.parent_tab(&repo).map_or(0, |t| self.line_of(&RowKey::Tab { session: None, id: t.tab_id }));
+        self.open_menu(Some(spec), line)
+    }
+
+    /// 選んだチェックアウトを開く。今のセッションにそこにいるタブがあればそこへ移り、なければシェルのタブを開く。
+    fn open_checkout(&mut self, path: PathBuf) -> Vec<Fx> {
+        match self.tab_in_checkout(&path) {
+            Some(tab) => vec![Fx::FocusTab { position: tab.position }],
+            None => vec![Fx::NewTab { cwd: Some(path) }],
+        }
+    }
+
     /// 行が指す linked worktree のルート。worktree の行か、worktree の中にある今のセッションのタブ。メインのチェックアウトは `None`。
     fn worktree_of(&self, key: &RowKey) -> Option<PathBuf> {
         match key {
@@ -1053,7 +1020,7 @@ impl View {
             Ok(_) if close.is_empty() => Vec::new(),
             Ok(_) => vec![Fx::Ext(Outgoing::ClosePanes { pane_ids: close })],
             Err(error) if !force && worktree::refused_for_changes(&error) => {
-                let line = self.line_of(&RowKey::Worktree(path.clone()));
+                let line = self.tab_in_checkout(&path).map_or(0, |t| self.line_of(&RowKey::Tab { session: None, id: t.tab_id }));
                 self.open_menu(Some(force_confirmation(&path)), line)
             }
             Err(error) => {
@@ -1076,15 +1043,8 @@ impl View {
         worktree::panes_inside(root, &panes)
     }
 
-    /// 一覧を挟まず、名前の入力から始める（キーの近道と `+ New` で同じ）。
-    fn new_group_dialog(&mut self, line: usize) -> Vec<Fx> {
-        let dialog = self.menu_spec(&RowKey::GroupsHeader).map(|spec| MenuSpec { dialog: true, ..spec });
-        self.open_menu(dialog, line)
-    }
-
     fn on_key(&mut self, key: Key) -> Vec<Fx> {
         self.clear_hints();
-        self.last_click = None;
         match key {
             Key::Down | Key::Char('j') => self.dirty |= self.list.step(&self.selectable_keys(), true),
             Key::Up | Key::Char('k') => self.dirty |= self.list.step(&self.selectable_keys(), false),
@@ -1142,7 +1102,7 @@ impl View {
             Area::Tree => self.with_rows(|rows| current_row(rows).and_then(|at| rows[at].key.clone())),
             Area::List => self.frame().and_then(|frame| {
                 frame.list.iter().find_map(|shown| match shown {
-                    Shown::Body(at) => self.model.agents.get(*at).map(RowKey::of_agent),
+                    Shown::Body(at) => self.model.agents.get(agent_at(*at)).map(RowKey::of_agent),
                     Shown::Header(_) => None,
                 })
             }),
@@ -1168,7 +1128,10 @@ impl View {
                 });
                 (&frame.tree, n, items)
             }
-            Area::List => (&frame.list, self.model.agents.len(), self.model.agents.iter().enumerate().map(|(at, agent)| (at, RowKey::of_agent(agent))).collect()),
+            Area::List => {
+                let items = self.model.agents.iter().enumerate().map(|(at, agent)| (at * AGENT_ROWS, RowKey::of_agent(agent))).collect();
+                (&frame.list, self.model.agents.len() * AGENT_ROWS, items)
+            }
         };
         let bodies: Vec<usize> = shown
             .iter()
@@ -1185,7 +1148,9 @@ impl View {
         if moved == start {
             return None;
         }
-        let at = moved + room / 2;
+        // 一覧では、基準の行が Claude の 1 行目からずれることがある（`agent_anchor`）。選ぶのは、その基準の行を持つ Claude
+        let shift = if area == Area::List { agent_anchor(Some(0), 0, room).unwrap_or(0) } else { 0 };
+        let at = (moved + room / 2).saturating_sub(shift);
         let picked = if down { items.iter().find(|(i, _)| *i >= at).or(items.last()) } else { items.iter().rev().find(|(i, _)| *i <= at).or(items.first()) };
         picked.map(|(_, key)| key.clone())
     }
@@ -1204,14 +1169,12 @@ impl View {
             }
             Mouse::ScrollUp | Mouse::ScrollDown | Mouse::Hover { .. } => None,
         };
-        let footer = self.frame().and_then(|frame| frame.footer);
         self.clear_hints();
         match mouse {
             Mouse::ScrollUp => self.scroll(false),
             Mouse::ScrollDown => self.scroll(true),
             Mouse::Hover { .. } => {}
             Mouse::RightClick { line } => {
-                self.last_click = None;
                 if let Some(key) = clicked {
                     let selectable = self.selectable_keys();
                     self.dirty |= self.list.select(Some(key.clone()).filter(|k| selectable.contains(k)));
@@ -1220,60 +1183,40 @@ impl View {
             }
             Mouse::LeftClick { line, col, at_ms } => {
                 self.dirty = true;
-                if footer == Some(line) {
-                    self.last_click = None;
-                    return self.new_group_dialog(line);
-                }
-                return self.click_row(clicked, col, at_ms);
+                return self.click_row(line, clicked, col, at_ms);
             }
         }
         Vec::new()
     }
 
-    /// 行の左クリック。グループの行は、矢印（と名前より右の空白）なら開閉、名前ならそのグループへのタブの追加。
-    fn click_row(&mut self, clicked: Option<RowKey>, col: usize, at_ms: u64) -> Vec<Fx> {
-        let first = self.last_click.take();
-        let region = match &clicked {
-            Some(RowKey::Group(name)) if (ARROW_COLS..group_label_width(name)).contains(&col.saturating_sub(PAD_COLS)) => Region::Name,
-            _ => Region::Arrow,
-        };
+    /// 木の行 `line` が、畳む印を持つ親のタブの行なら、そのタブと畳む対象のリポジトリ（ブランチの行は、鍵は同じでも印がない）。
+    fn fold_at(&self, line: usize) -> Option<(RowKey, PathBuf)> {
+        let frame = self.frame()?;
+        let Shown::Body(at) = frame.tree.get(line).filter(|_| line < frame.tree_rows)? else { return None };
+        let id = self.with_screen(|screen| match screen {
+            Screen::Tree { rows, .. } => match &rows.get(*at)?.kind {
+                RowKind::Tab(row) if row.fold.is_some() => Some(row.tab.tab_id),
+                _ => None,
+            },
+            _ => None,
+        })?;
+        Some((RowKey::Tab { session: None, id }, self.fold_of(id)?))
+    }
+
+    /// 行の左クリック。親の行の右端の畳む印は開閉（続けて押しても、そのたびに開閉するだけ）。
+    /// それ以外は選んで、ダブルクリックならその行を開く（タブへ移る）。
+    fn click_row(&mut self, line: usize, clicked: Option<RowKey>, col: usize, at_ms: u64) -> Vec<Fx> {
+        if let Some((key, repo)) = self.fold_at(line).filter(|_| on_fold(col, self.width)) {
+            self.dirty |= self.list.select(Some(key));
+            // 印の前の名前のクリックと、あとの名前のクリックを、ダブルクリックとして合わせない
+            self.list.forget_click();
+            self.toggle_repo(&repo);
+            return Vec::new();
+        }
         match self.list.click(clicked, at_ms, &self.selectable_keys()) {
-            // グループ行のダブルクリックは、同じグループの同じ領域が続けて押されたときだけ（領域が違えば、これは最初のクリック）
-            Some(Click::Single(RowKey::Group(name)) | Click::Double(RowKey::Group(name))) => {
-                let before = first.as_ref().filter(|(g, r, at, _)| *g == name && *r == region && at_ms.saturating_sub(*at) <= DOUBLE_CLICK_MS).map(|(_, _, _, before)| *before);
-                let double = before.is_some();
-                match (double, region) {
-                    // 矢印のダブルクリックは 1 回目の開閉を、押す前の開き具合に戻し、
-                    // そのセッションへ切り替える（今のセッションなら戻すだけ）
-                    (true, Region::Arrow) => {
-                        self.set_fold(&name, before.unwrap_or(Fold::Open));
-                        if self.is_current(&name) {
-                            Vec::new()
-                        } else {
-                            vec![Fx::SwitchSession { name }]
-                        }
-                    }
-                    // 名前の 2 回目の素早いクリックは何もしない（タブを 2 つ作らない）
-                    (true, Region::Name) => Vec::new(),
-                    (false, _) => self.group_click(name, region, at_ms),
-                }
-            }
             Some(Click::Double(key)) => self.activate(&key),
             _ => Vec::new(),
         }
-    }
-
-    fn group_click(&mut self, name: String, region: Region, at_ms: u64) -> Vec<Fx> {
-        let before = self.fold_of(&name);
-        let effects = match region {
-            Region::Arrow => {
-                self.toggle_group(&name);
-                Vec::new()
-            }
-            Region::Name => self.add_tab(&name),
-        };
-        self.last_click = Some((name, region, at_ms, before));
-        effects
     }
 
     /// 配る内容。
@@ -1367,21 +1310,7 @@ impl View {
         vec![Fx::SetCollapsed(told.collapsed)]
     }
 
-    /// 名前を変えた直後は、メタデータがしばらく古い名前を持っていて、走査が古い名前を今のでないセッションとして載せる。
-    /// 新しい名前を今のセッションとして報告する一覧が届くまで、古い名前を（タブも）一覧から外す。報告されたら、外すのをやめる。
-    fn drop_renamed(&mut self, listing: &mut Listing) {
-        let Some(old) = self.renamed_from.clone() else { return };
-        let reported = self.model.layout.session.as_ref().is_some_and(|new| listing.0.iter().any(|g| g.current && &g.name == new));
-        if reported {
-            self.renamed_from = None;
-            return;
-        }
-        listing.0.retain(|g| g.name != old);
-        listing.1.remove(&old);
-    }
-
     /// `SessionUpdate`（サーバーが持つ一覧）。最初の走査より前のものだけ、走査が失敗したときの代わりに取っておく。
-    /// 最初の走査のあとは使わない（書き込み中のメタデータを読んだ古い一覧のことがあり、自分の走査と他の view が配る一覧のほうが新しい）。
     fn session_update(&mut self, listing: Listing) -> Vec<Fx> {
         if !self.scanned {
             self.last_update = Some(listing);
@@ -1389,97 +1318,32 @@ impl View {
         Vec::new()
     }
 
-    /// 他の view が配った一覧。送り手が確かめた一覧なので、group の消失も受け入れる。
-    fn session_push(&mut self, mut listing: Listing) -> Vec<Fx> {
-        self.drop_renamed(&mut listing);
-        // 確かめ済みの一覧に取って代わられたので、前の走査で残した名前の疑いは持ち越さない
-        self.suspect.clear();
-        self.apply_listing(listing, false)
-    }
-
-    /// 自分の走査の結果。
-    /// 前に生きていた group がないと報告されたら、残して、少し遅れてもう 1 回走査する。続けて同じなら、消えたと認める。
-    /// 取り込んだ一覧が変わったときは、その一覧（確かめたもの）を他の view にも配る。サーバーは走査した view にしか結果を返さず、
-    /// 他の view は次の報告まで古い一覧のままなので、タブが前に出てきたときに古い木を見せないようにする。
-    fn session_scan(&mut self, incoming: Listing) -> Vec<Fx> {
-        let mut scan = incoming;
-        let was_scanned = self.scanned;
-        self.drop_renamed(&mut scan);
-        let mut effects = Vec::new();
-        let applied = if self.scanned {
-            let mut confirmed = self.suspect.clone();
-            confirmed.extend(self.renamed_from.clone());
-            let (applied, kept) = keep_live(&self.raw, scan.clone(), &confirmed);
-            // 確かめの走査は、予約済みの一番遅い予定が `RESCAN_DELAY_SECS` 後より前なら予約する（kill などの予約が間近でも、
-            // 確かめの走査は今から `RESCAN_DELAY_SECS` あけて 1 回。予定と `SetTimeout` は必ず対）
-            if !kept.is_empty() && self.extra_due.iter().max().is_none_or(|latest| *latest < self.rescan_at()) {
-                self.schedule_extra();
-                effects.push(Fx::SetTimeout(RESCAN_DELAY_SECS));
-            }
-            self.suspect = kept;
-            applied
-        } else {
-            scan.clone()
-        };
-        // 最初の走査は、まだ確かめていないので配らない（配られた側は、送り手が確かめたものとして、消失も受け入れる）
-        let json = (was_scanned && applied != self.raw).then(|| serde_json::to_string(&applied).unwrap_or_default());
-        effects.extend(self.apply_listing(applied, true));
+    /// 自分の走査の結果。今のセッションの名前を覚え、消えたセッションの保存済みの git の場所を忘れる。
+    /// 他のセッションは描かない（サイドバーに出すのは今のセッションだけ）。
+    fn session_scan(&mut self, scan: Listing) -> Vec<Fx> {
+        let mut effects = self.apply_listing(&scan);
         effects.extend(self.forget_deleted(&scan));
-        if let Some(json) = json {
-            let to = self.model.layout.siblings(crate::core::WASM);
-            if !to.is_empty() {
-                effects.push(Fx::Ext(Outgoing::Push { to, name: pipes::SESSIONS, json }));
-            }
-        }
         effects
     }
 
     /// 走査が失敗した。最初の走査の代わりに、それまでに届いた最後の `SessionUpdate` で描き始める（なければ、次を待つ）。
     fn scan_failed(&mut self) -> Vec<Fx> {
-        match (self.scanned, self.last_update.clone()) {
-            (false, Some(mut listing)) => {
-                self.drop_renamed(&mut listing);
-                self.apply_listing(listing, true)
-            }
+        match (self.scanned, self.last_update.take()) {
+            (false, Some(listing)) => self.apply_listing(&listing),
             _ => Vec::new(),
         }
     }
 
-    /// 届いた一覧を取り込む。一覧が変わらなければ何もしない。描いてよくなるのは、最初の走査（か、その代わり）が届いてから。
-    fn apply_listing(&mut self, listing: Listing, scanned: bool) -> Vec<Fx> {
-        let first_scan = scanned && !self.scanned;
-        if listing == self.raw && !first_scan {
-            return Vec::new();
+    /// 届いた一覧を取り込む。描いてよくなるのは、最初の走査（か、その代わり）が届いてから。
+    fn apply_listing(&mut self, listing: &Listing) -> Vec<Fx> {
+        if let Some(current) = listing.0.iter().find(|g| g.current) {
+            self.current_name = Some(current.name.clone());
         }
-        self.raw = listing;
-        self.scanned |= scanned;
-        self.dirty |= first_scan;
-        self.rebuild_listing();
+        self.dirty |= !self.scanned;
+        self.scanned = true;
         self.seed_repos();
         self.settle_selection();
         Vec::new()
-    }
-
-    /// 届いた一覧から、描く一覧を作る。一覧に今のセッションがなければ、分かっている名前で補う。
-    fn rebuild_listing(&mut self) {
-        let (mut groups, mut tabs) = self.raw.clone();
-        match groups.iter().find(|g| g.current) {
-            Some(current) => self.current_name = Some(current.name.clone()),
-            None => {
-                let name = self.model.layout.session.clone().or_else(|| self.current_name.clone());
-                ensure_current(&mut groups, &mut tabs, name.as_deref());
-            }
-        }
-        let places: Places = tabs
-            .iter()
-            .map(|(session, tabs)| (session.clone(), tabs.iter().filter_map(|t| Some((t.tab_id, t.place.clone()?))).collect()))
-            .collect();
-        let tabs: BTreeMap<String, Vec<TabRef>> =
-            tabs.into_iter().map(|(session, tabs)| (session, tabs.into_iter().map(TabRef::from).collect())).collect();
-        self.dirty |= self.model.groups != groups || self.model.other_tabs != tabs || self.model.other_places != places;
-        self.model.groups = groups;
-        self.model.other_tabs = tabs;
-        self.model.other_places = places;
     }
 
     fn cmd_done(&mut self, cmd: Cmd, result: Result<String, String>) -> Vec<Fx> {
@@ -1502,20 +1366,10 @@ impl View {
                 result,
             ) => self.worktree_step(cmd, result),
             (Cmd::WorktreeRemove { path, force, close, .. }, result) => self.removed(path, force, close, result),
-            // 足したタブが木に出るよう、そのグループを開いて、走査し直す
-            // 他のセッションのメタデータは 1 秒ほどに 1 回しか書かれないので、少し遅れてもう 1 回走査する
-            (Cmd::NewTabIn { session }, Ok(_)) => {
-                self.closed.remove(&session);
-                self.pending_folds.push((session, Fold::Open));
-                self.touched = true;
-                self.schedule_extra();
-                vec![self.scan(), Fx::SetTimeout(RESCAN_DELAY_SECS)]
-            }
-            // 消えたセッションが木から消えるよう、走査し直す。ソケットが少しのあいだ残ることがあるので、こちらも少し遅れてもう 1 回走査する。
-            // 他のセッションのタブの名前変更・閉じる操作も、メタデータが 1 秒ほどに 1 回しか書かれないので、同じにする
-            (Cmd::KillSession { .. } | Cmd::RenameTabIn { .. } | Cmd::CloseTabIn { .. }, Ok(_)) => {
-                self.schedule_extra();
-                vec![self.scan(), Fx::SetTimeout(RESCAN_DELAY_SECS)]
+            (Cmd::ListWorktrees { repo }, Ok(out)) => self.checkout_picker(repo, &out),
+            (Cmd::ListWorktrees { .. }, Err(error)) => {
+                self.hint = Some(worktree::refusal(&error));
+                Vec::new()
             }
             (_, Err(error)) => {
                 self.hint = Some(error);
@@ -1540,11 +1394,6 @@ impl Role<Cmd, Incoming, Outgoing> for View {
                 }
                 effects.extend(self.refresh_agents());
                 effects
-            }
-            // 追加の走査の予定時刻を過ぎて鳴ったタイマーは、追加の分（走査だけして、鳴らし直さない）。周期のタイマーの鎖は 1 本のまま
-            Event::Timer if self.extra_due.first().is_some_and(|due| self.model.layout.now_ms >= *due) => {
-                self.extra_due.remove(0);
-                vec![self.scan()]
             }
             // 周期のタイマーは 2 秒ごと。アクティブなタブの view だけが、一覧を問い、前の走査から `SCAN_SECS` 以上たっていれば走査する
             Event::Timer => {
@@ -1585,30 +1434,15 @@ impl Role<Cmd, Incoming, Outgoing> for View {
                 }
                 effects
             }
-            // 名前が分かったら、一覧に抜けている今のセッションを補い直す
+            // 名前が分かったら（変わったら）、その名前の保存済みの git の場所で描き始める
             Event::Mode { session, .. } => {
-                let previous = self.model.layout.session.clone();
-                let changed = previous != session;
-                self.model.layout.session = session.clone();
-                if let (Some(old), Some(new)) = (previous, session) {
-                    if changed {
-                        // 名前を変えた。取り込んだ一覧の今の group の名前を、新しい名前にして、古い名前は報告されるまで外す
-                        for group in self.raw.0.iter_mut().filter(|g| g.current && g.name == old) {
-                            group.name = new.clone();
-                        }
-                        self.current_name = Some(new);
-                        self.renamed_from = Some(old);
-                    }
-                }
-                if changed {
+                if self.model.layout.session != session {
+                    self.model.layout.session = session;
                     self.dirty = true;
                     self.seed_repos();
-                    self.rebuild_listing();
                     self.settle_selection();
-                    Vec::new()
-                } else {
-                    Vec::new()
                 }
+                Vec::new()
             }
             Event::Ext(Incoming::Badges(badges)) => {
                 self.dirty |= self.model.badges.apply(badges);
@@ -1616,8 +1450,11 @@ impl Role<Cmd, Incoming, Outgoing> for View {
             }
             Event::Ext(Incoming::Repos(repos)) => {
                 self.repos_known = true;
-                self.dirty |= self.model.repos != repos.places;
+                self.dirty |= self.model.repos != repos.places || self.model.branches != repos.branches;
                 self.model.repos = repos.places;
+                self.model.branches = repos.branches;
+                // 選んでいたタブが、畳んだリポジトリへ移った（`cd` した）ときは、選択をそのリポジトリの行へ移す
+                self.settle_selection();
                 Vec::new()
             }
             Event::Ext(Incoming::PaneCwds { root, cwds, force }) => self.pane_cwds(root, &cwds, force),
@@ -1630,7 +1467,6 @@ impl Role<Cmd, Incoming, Outgoing> for View {
                 self.unwatched = clients.map_or(self.unwatched, |clients| clients == 0);
                 self.session_update((groups, tabs))
             }
-            Event::Ext(Incoming::SessionPush { groups, tabs }) => self.session_push((groups, tabs)),
             Event::Ext(Incoming::SessionScan { groups, tabs }) => self.session_scan((groups, tabs)),
             Event::Ext(Incoming::SessionScanFailed) => self.scan_failed(),
             Event::Sidebar(cmd) => self.sidebar_cmd(cmd),

@@ -82,6 +82,36 @@ pub fn checked_out_at(porcelain: &str, branch: &str) -> Option<PathBuf> {
     })
 }
 
+/// `git worktree list --porcelain` の 1 項目（Open worktree の選択肢）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Checkout {
+    pub path: PathBuf,
+    /// 取り出しているブランチ。detached HEAD なら `None`。
+    pub branch: Option<String>,
+}
+
+/// `git worktree list --porcelain` の、開けるチェックアウト（並びは git のまま。先頭がメインのチェックアウト）。
+/// bare の項目（作業ツリーがない）と、prunable の項目（ディレクトリが消えた）は除く。
+pub fn checkouts(porcelain: &str) -> Vec<Checkout> {
+    porcelain
+        .split("\n\n")
+        .filter_map(|entry| {
+            let mut path = None;
+            let mut branch = None;
+            for line in entry.lines() {
+                let (key, value) = line.split_once(' ').unwrap_or((line, ""));
+                match key {
+                    "worktree" => path = Some(PathBuf::from(value)),
+                    "branch" => branch = Some(value.strip_prefix("refs/heads/").unwrap_or(value).to_string()),
+                    "bare" | "prunable" => return None,
+                    _ => {}
+                }
+            }
+            Some(Checkout { path: path?, branch })
+        })
+        .collect()
+}
+
 /// `git for-each-ref --format=%(refname) refs/heads/<b> refs/remotes/origin/<b>` の出力に、ちょうどそのブランチがあるか。
 /// `for-each-ref` は `/` の区切りまでの前方一致でも並べる（`refs/heads/feat` で `refs/heads/feat/login` も出る）ので、行ごとに比べる。
 pub fn known_branch(refs: &str, branch: &str) -> bool {
@@ -144,6 +174,23 @@ mod tests {
             let refused = validate_branch(name);
             assert!(refused.as_ref().is_err_and(|reason| reason.starts_with("invalid branch name: ")), "{name:?}: {refused:?}");
         }
+    }
+
+    #[test]
+    fn the_listing_gives_every_checkout_with_its_branch_but_not_a_bare_or_prunable_entry() {
+        let text = "worktree /r\nHEAD a\nbranch refs/heads/main\n\nworktree /t/a b\nHEAD b\nbranch refs/heads/feat/x\n\n\
+worktree /t/d\nHEAD c\ndetached\n\nworktree /t/gone\nHEAD d\nbranch refs/heads/g\nprunable gitdir file points to non-existent location\n\n\
+worktree /srv/x.git\nbare\n";
+        let found: Vec<(PathBuf, Option<String>)> = checkouts(text).into_iter().map(|c| (c.path, c.branch)).collect();
+        assert_eq!(
+            found,
+            [
+                (PathBuf::from("/r"), Some("main".to_string())),
+                (PathBuf::from("/t/a b"), Some("feat/x".to_string())),
+                (PathBuf::from("/t/d"), None),
+            ]
+        );
+        assert!(checkouts("").is_empty());
     }
 
     #[test]

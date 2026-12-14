@@ -1,5 +1,5 @@
-//! view の下半分（Claude の一覧）の状態機械を、ランダムな操作の列で確かめる。木は前に置いてある固定の行（選べる行が 6 つ）で、
-//! 1 本の選択は木の行から一覧の行へ続く。
+//! view の下半分（Claude の一覧）の状態機械を、ランダムな操作の列で確かめる。木は前に置いてある固定の行（今のセッションのタブ 3 つ）で、
+//! 1 本の選択は木の行から一覧の行へ続く。Claude 1 つは一覧の 2 行（状態・場所・タブの行と、タイトルの行）を占める。
 //!
 //! 操作: 一覧の答えの到着（問い合わせの全部に答える `Listed` と `ListFailed`、残っている問いを 1 つずつ成功か失敗で答える `AnswerOne`、
 //! 前の世代の問いの遅れた答え `StaleAnswer`）、j・k・Enter・Esc、区切りの線と一覧の行のクリック、ポインタの移動とマウスのスクロール、
@@ -7,10 +7,11 @@
 //! 参照モデル: 受け取った一覧、選択（木の何番目の行か、Claude の識別子）、ポインタの最後の行、
 //! 2 段の問い合わせ（段、答えのない問い、答えのあった分、始めた時刻）、時計（ミリ秒）、一覧のヒントの有無（クリックの行の数え方が変わる）を、実装を呼ばずに別に持つ。
 //! 不変条件: 一覧の領域は先頭にヒント（あれば）が固定され、Claude の行が増えて収まらなくても、
-//! 残りの行の中で表示範囲がずれて、選択中の Claude はいつも見える／並んでいる Claude は（セッション、タブ、ペイン）の順の続きの範囲で、1 回ずつ／
-//! 反転しているのは、選択中の 1 行だけ（一覧から消えた Claude の選択は消える）／
+//! 残りの行の中で表示範囲が行単位でずれて、選択中の Claude は 2 行とも見える／並んでいる Claude は（タブ、ペイン）の順の続きの範囲で、1 回ずつ／
+//! 一覧に出るのは今のセッションの Claude だけで、問うのも今のセッションだけ（Zellij に他のセッションの Claude がいても）／
+//! どちらの行を押しても同じ Claude／帯が出ているのは、選択中の木の 1 行か、選択中の Claude の 2 行だけ（一覧から消えた Claude の選択は消える）／
 //! 答え待ちが 10 秒（ミリ秒で数える）より若いあいだは新しい問い合わせを頼まない。10 秒を過ぎたら、答えのない問いを失敗として締める（最後の保険。1 つの問いの時間切れは、問いのプロセスが `timeout` で持つ）。
-//! 締めたあとの新しい問い合わせは、すべてのセッションを問う。出す問いの対象は、参照モデルと完全に一致する／
+//! 締めたあとの新しい問い合わせも、今のセッションを問う。出す問いの対象は、参照モデルと完全に一致する／
 //! 出ている問いは、どの対象についても 1 本までで、同じ世代のもの／全部が失敗したあとは、一覧の領域の先頭にそのヒントがある／
 //! スクロールは、ポインタのある領域（木か一覧）の行の中だけで選択を動かす／
 //! 画面が変わったら「見た目が変わった」と言う。
@@ -31,10 +32,10 @@ use zellij_workspaces::core::cmd::Cmd;
 use zellij_workspaces::core::roles::view::View;
 use zellij_workspaces::core::{Ev, Fx};
 
-/// (セッション、タブ、ペイン)。ペイン 7・8・10 は画面の配置にあり、99 はない。
-const POOL: [(&str, u64, u32); 6] = [("main", 2, 7), ("main", 2, 8), ("main", 1, 10), ("other", 5, 1), ("other", 5, 2), ("main", 3, 99)];
-/// 画面の行数。木の領域は 8 行（木の本文が全部入り、`+ New` が 8 行目）、区切りの線が 9 行目、一覧は 5 行。
-/// Claude が 6 つ並ぶと一覧に入りきらず、スクロールとメニューが下にはみ出して上へずれる場合を通る。
+/// (セッション、タブ、ペイン)。ペイン 7・8・10 は画面の配置にあり、99 と 20 はない。`other` の Claude は、問わないので一覧に出ない。
+const POOL: [(&str, u64, u32); 6] = [("main", 2, 7), ("main", 2, 8), ("main", 1, 10), ("other", 5, 1), ("main", 3, 20), ("main", 3, 99)];
+/// 画面の行数。木の領域は 8 行（木の本文 3 行が全部入る）、区切りの線が 9 行目、一覧は 5 行（Claude 2 つ半）。
+/// Claude が 3 つ以上並ぶと一覧に入りきらず、スクロールとメニューが下にはみ出して上へずれる場合を通る。
 const ROWS: usize = 14;
 const TREE_ROWS: usize = 8;
 const SEPARATOR: usize = TREE_ROWS;
@@ -42,7 +43,9 @@ const LIST_TOP: usize = SEPARATOR + 1;
 const LIST_ROWS: usize = ROWS - LIST_TOP;
 const LOCAL_PANES: [u32; 3] = [7, 8, 10];
 /// 木の選べる行（上から）。画面での表示（`screen` が読みやすくしたもの）。
-const TREE_KEYS: [&str; 6] = ["Groups", "▼ main", "t1", "t2", "t3", "▶ other"];
+const TREE_KEYS: [&str; 3] = ["t1", "t2", "t3"];
+/// Claude 1 つが占める、一覧の行の数。
+const AGENT_ROWS: usize = zellij_workspaces::core::roles::view::AGENT_ROWS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Outcome {
@@ -136,7 +139,6 @@ struct Model {
 struct Expect {
     /// 出すはずの問い（1 段目か 2 段目）の対象。
     asks: Vec<Target>,
-    switch_to: Option<(String, u32)>,
     focus_pane: Option<u32>,
     close: Option<(String, u32)>,
 }
@@ -161,14 +163,23 @@ impl Model {
         self.agent_keys().iter().position(|key| key == selected)
     }
 
-    /// 本体（Claude の行）の見える範囲の先頭。見出し（ヒント）は固定。
+    /// 本体（Claude の行。1 つが `AGENT_ROWS` 行）の行の数。
+    fn body_lines(&self) -> usize {
+        self.agents.len() * AGENT_ROWS
+    }
+
+    /// 本体の見える行の数。見出し（ヒント）は固定。
+    fn room(&self) -> usize {
+        LIST_ROWS - usize::from(self.hint)
+    }
+
+    /// 本体の見える範囲の先頭の行。選択中の Claude の 1 行目を基準に置く。
     fn first_visible(&self) -> usize {
-        let room = LIST_ROWS - usize::from(self.hint);
-        let n = self.agents.len();
+        let (room, n) = (self.room(), self.body_lines());
         if room >= n {
             return 0;
         }
-        self.selected_position().unwrap_or(0).saturating_sub(room / 2).min(n - room)
+        (self.selected_position().unwrap_or(0) * AGENT_ROWS).saturating_sub(room / 2).min(n - room)
     }
 
     fn selected_exists(&self) -> bool {
@@ -189,6 +200,7 @@ impl Model {
     /// 問い合わせの一覧を、見つけた Claude にする。ヒントは消え、一覧から消えた Claude の選択も消える。
     fn finish(&mut self, found: &[(usize, AgentState)]) {
         self.agents = found.iter().map(|(i, state)| agent(POOL[*i].0, POOL[*i].1, POOL[*i].2, *state)).collect();
+        assert!(self.agents.iter().all(|agent| agent.zellij_session == "main"), "only the current session is asked");
         // 並びは、問い合わせが決める（セッション、タブ、ペインの順）
         self.agents.sort_by(|a, b| (&a.zellij_session, a.tab_id, a.pane_id).cmp(&(&b.zellij_session, b.tab_id, b.pane_id)));
         if matches!(self.selected, Some(Sel::Agent(..))) && !self.selected_exists() {
@@ -287,7 +299,8 @@ impl Model {
             assert!(self.now - q.started < 10_000, "a query older than the limit of a stage is still out");
             return Vec::new();
         }
-        let live: BTreeSet<String> = ["main", "other"].into_iter().map(String::from).collect();
+        // 問うのは今のセッションだけ（走査が他のセッションを知っていても）
+        let live: BTreeSet<String> = ["main"].into_iter().map(String::from).collect();
         let asks = live.iter().map(|session| (session.clone(), None)).collect();
         self.survey = Some(Q { started: self.now, stage: Stage::One { waiting: live, listed: BTreeMap::new() } });
         asks
@@ -353,17 +366,15 @@ impl Model {
                         }
                     }
                     Pick::Enter => {
-                        if let Some((session, pane)) = self.selected_agent() {
-                            if session != "main" {
-                                expect.switch_to = Some((session, pane));
-                            } else if LOCAL_PANES.contains(&pane) {
+                        if let Some((_, pane)) = self.selected_agent() {
+                            if LOCAL_PANES.contains(&pane) {
                                 expect.focus_pane = Some(pane);
                             } else {
                                 self.hint = true;
                                 self.failed_hint = None;
                             }
-                            // 別のペインやセッションへ移ると、借りていたフォーカスは返る
-                            if self.leased && (expect.switch_to.is_some() || expect.focus_pane.is_some()) {
+                            // 別のペインへ移ると、借りていたフォーカスは返る
+                            if self.leased && expect.focus_pane.is_some() {
                                 self.leased = false;
                                 self.selected = None;
                             }
@@ -381,13 +392,21 @@ impl Model {
                     Area::List => self.agent_keys(),
                 };
                 if !self.leased {
-                    // 借りていないときは、表示が 1 行ずつ動くように選択を置く（木は全部見えているので動かない）
-                    let (n, room) = (self.agents.len(), LIST_ROWS - usize::from(self.hint));
+                    // 借りていないときは、表示の先頭を 1 行動かした位置が基準の行を真ん中に置く位置になるよう、Claude を選ぶ
+                    // （Claude の 1 行目だけが選べる。進む向きの次の 1 行目、なければ端の Claude）。木は全部見えているので動かない
+                    let (n, room) = (self.body_lines(), self.room());
                     if matches!(area, Area::List) && n > 0 && room < n {
                         let start = self.first_visible();
                         let moved = if *down { (start + 1).min(n - room) } else { start.saturating_sub(1) };
                         if moved != start {
-                            let a = &self.agents[(moved + room / 2).min(n - 1)];
+                            let at = moved + room / 2;
+                            let count = self.agents.len();
+                            let index = if *down {
+                                (0..count).find(|i| i * AGENT_ROWS >= at).unwrap_or(count - 1)
+                            } else {
+                                (0..count).rev().find(|i| i * AGENT_ROWS <= at).unwrap_or(0)
+                            };
+                            let a = &self.agents[index];
                             self.selected = Some(Sel::Agent(a.zellij_session.clone(), a.pane_id));
                         }
                     }
@@ -397,8 +416,10 @@ impl Model {
                     // 借りているときは、選択がなければ今見えている位置から 1 つ動き、別の領域にあれば起点を選ぶだけ
                     let none = self.selected.is_none();
                     let start = match area {
-                        Area::Tree => Some(Sel::Tree(if self.active { 2 } else { 3 })),
-                        Area::List => self.agents.get(self.first_visible()).map(|a| Sel::Agent(a.zellij_session.clone(), a.pane_id)),
+                        // 今のタブの行（アクティブなら t1、そうでなければ t2 がアクティブなタブ）
+                        Area::Tree => Some(Sel::Tree(if self.active { 0 } else { 1 })),
+                        // 見えている先頭の行の Claude（2 行目から見えていれば、その Claude）
+                        Area::List => self.agents.get(self.first_visible() / AGENT_ROWS).map(|a| Sel::Agent(a.zellij_session.clone(), a.pane_id)),
                     };
                     if let Some(start) = start.filter(|start| keys.contains(start)) {
                         self.selected = Some(start);
@@ -411,12 +432,12 @@ impl Model {
             Step::ClickLine(line) => {
                 self.clicks += 1;
                 self.pointer = Some(*line);
-                // 区切りの線より上は木。そこから先頭がヒント（あれば）、そのあとに Claude の行
+                // 区切りの線より上は木。そこから先頭がヒント（あれば）、そのあとに Claude の行（1 つが 2 行。どちらの行でも同じ Claude）
                 let row = line.checked_sub(LIST_TOP).and_then(|local| local.checked_sub(usize::from(self.hint))).filter(|_| *line < ROWS);
                 let first = self.first_visible();
                 self.hint = false;
                 self.failed_hint = None;
-                let target = row.and_then(|n| self.agents.get(first + n).map(|a| Sel::Agent(a.zellij_session.clone(), a.pane_id)));
+                let target = row.and_then(|n| self.agents.get((first + n) / AGENT_ROWS).map(|a| Sel::Agent(a.zellij_session.clone(), a.pane_id)));
                 self.selected = target.or(self.selected.take());
             }
             Step::Timer => expect.asks = if self.active { self.poll() } else { Vec::new() },
@@ -433,7 +454,7 @@ impl Model {
             Step::Watched(watched) => self.unwatched = !watched,
             Step::Focus => {
                 self.leased = true;
-                self.selected = Some(Sel::Tree(2));
+                self.selected = Some(Sel::Tree(0));
             }
             Step::CloseSelected => {
                 self.hint = false;
@@ -734,13 +755,6 @@ impl StateMachineTest for Sut {
         if !matches!(step, Step::CloseSelected) {
             assert_eq!(
                 effect_of(&effects, |fx| match fx {
-                    Effect::SwitchSessionPane { name, pane_id } => Some((name.clone(), *pane_id)),
-                    _ => None,
-                }),
-                expect.switch_to
-            );
-            assert_eq!(
-                effect_of(&effects, |fx| match fx {
                     Effect::FocusPane { pane_id } => Some(*pane_id),
                     _ => None,
                 }),
@@ -770,33 +784,39 @@ impl StateMachineTest for Sut {
             ),
         }
         let top = LIST_TOP + usize::from(sut.model.hint);
-        let panes: Vec<u32> = shown.lines[top..]
-            .iter()
-            .filter_map(|line| line.split("proj").nth(1))
-            .map(|rest| rest.chars().take_while(char::is_ascii_digit).collect::<String>().parse().unwrap())
-            .collect();
-        let all: Vec<u32> = sut.model.agents.iter().map(|a| a.pane_id).collect();
+        // 見えている本文の行（`first` から `room` 行）。Claude の 1 行目はペインの番号、2 行目はタイトル（ここでは `claude`）
         let first = sut.model.first_visible();
         let room = ROWS - top;
-        assert_eq!(
-            panes,
-            all[first..(first + room).min(all.len())],
-            "the agents ordered by session, tab and pane, from where the selection stays in view"
-        );
-        assert!(sut.model.selected_position().is_none_or(|at| (first..first + room).contains(&at)), "the selected agent is in view");
-        // 反転しているのは、選択中の 1 行だけ
-        let highlighted = shown.selected_line().map(str::to_string);
-        // 帯が出るのは、フォーカスを借りているあいだだけ
-        let wanted = match &sut.model.selected {
-            _ if !sut.model.leased => None,
-            Some(Sel::Tree(i)) => Some(TREE_KEYS[*i].to_string()),
-            Some(Sel::Agent(_, pane)) if sut.model.selected_exists() => Some(format!("proj{pane}")),
-            _ => None,
-        };
-        assert_eq!(highlighted.is_some(), wanted.is_some(), "{:?}", shown.lines);
-        if let (Some(line), Some(wanted)) = (&highlighted, &wanted) {
-            assert!(line.contains(wanted.as_str()), "{line} should be {wanted}");
+        let model = &sut.model;
+        let wanted_lines: Vec<String> = (first..(first + room).min(model.body_lines()))
+            .map(|line| {
+                let agent = &model.agents[line / AGENT_ROWS];
+                if line % AGENT_ROWS == 0 {
+                    format!("proj{} \u{b7} tab{}", agent.pane_id, agent.tab_id)
+                } else {
+                    "claude".to_string()
+                }
+            })
+            .collect();
+        let body: Vec<String> = shown.lines[top..].iter().filter(|line| !line.is_empty()).map(|line| line.trim_start().chars().skip_while(|c| *c != 'p' && *c != 'c').collect()).collect();
+        if !model.agents.is_empty() {
+            assert_eq!(body, wanted_lines, "the agents ordered by tab and pane, two rows each, from where the selection stays in view: {:?}", shown.lines);
         }
+        assert!(
+            model.selected_position().is_none_or(|at| first <= at * AGENT_ROWS && at * AGENT_ROWS + AGENT_ROWS <= first + room),
+            "both rows of the selected agent are in view"
+        );
+        // 帯が出るのは、フォーカスを借りているあいだだけ。木の行なら 1 行、Claude なら 2 行
+        let wanted: Vec<usize> = match &model.selected {
+            _ if !model.leased => Vec::new(),
+            Some(Sel::Tree(i)) => vec![shown.line_of(TREE_KEYS[*i])],
+            Some(Sel::Agent(_, pane)) if model.selected_exists() => {
+                let line = shown.lines.iter().position(|line| line.contains(&format!("proj{pane} "))).expect("the selected agent is drawn");
+                vec![line, line + 1]
+            }
+            _ => Vec::new(),
+        };
+        assert_eq!(shown.selected, wanted, "the band after {step:?}: {:?}", shown.lines);
         sut
     }
 }
@@ -812,12 +832,14 @@ prop_state_machine! {
     fn the_agent_list_keeps_its_order_selection_and_polling_rules_whatever_the_user_and_zellij_do(sequential 1..40 => Sut);
 }
 
-/// この状態機械が前提にする、木の選べる行（6 つ、上から `TREE_KEYS`）と領域の分け方（木 8 行、線 1 行、一覧 5 行）が、実装の描画と合っていること。
+/// この状態機械が前提にする、木の選べる行（3 つ、上から `TREE_KEYS`）と領域の分け方（木 8 行、線 1 行、一覧 5 行）が、実装の描画と合っていること。
 #[test]
 fn the_tree_in_front_has_the_selectable_rows_and_the_areas_the_model_assumes() {
     let mut view = sidebar();
     let shown = screen(&mut view, ROWS, 40);
-    assert_eq!(shown.line_of("+ New"), TREE_ROWS - 1);
+    assert_eq!(shown.lines[..TREE_KEYS.len()], ["▌· t1", "· t2", "· t3"]);
+    assert!(shown.lines[TREE_KEYS.len()..TREE_ROWS].iter().all(String::is_empty));
+    assert_eq!(shown.lines[SEPARATOR], "─".repeat(40));
     assert_eq!(shown.line_of("(no agents)"), LIST_TOP);
     assert_eq!(shown.lines.len(), LIST_TOP + LIST_ROWS);
     // 借りたときの始まりは今のタブ（t1）の行。そこから上へ送って、先頭から数える
@@ -830,9 +852,6 @@ fn the_tree_in_front_has_the_selectable_rows_and_the_areas_the_model_assumes() {
         assert!(selected.is_some_and(|line| line.contains(label)), "row {i} is {label}");
     }
     view.handle(press('j'));
-    assert!(selected_is_other(&mut view), "with no agents the selection stops at the last row of the tree");
-}
-
-fn selected_is_other(view: &mut View) -> bool {
-    screen(view, ROWS, 40).selected_line().is_some_and(|line| line.contains("▶ other"))
+    let last = screen(&mut view, ROWS, 40).selected_line().map(str::to_string);
+    assert!(last.is_some_and(|line| line.contains("t3")), "with no agents the selection stops at the last row of the tree");
 }

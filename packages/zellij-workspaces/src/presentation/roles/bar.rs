@@ -1,7 +1,7 @@
 use anodized::spec;
 use unicode_width::UnicodeWidthStr;
 
-use zellij_plugin_kit::core::event::Keymap;
+use zellij_plugin_kit::core::event::{Keymap, MESSAGE_PLUGIN_ACTION};
 use zellij_plugin_kit::presentation::palette::{
     bg, fg, Rgb, BASE, CURRENT, FOAM, GOLD, IRIS, LOVE, MUTED, PANEL, PINE, ROSE, SUBTLE, TEXT,
 };
@@ -34,8 +34,16 @@ const fn hint(keys: &'static [&'static str], label: &'static str, action: &'stat
     Hint { keys, label, action }
 }
 
-const PREFIX_GROUPS: [&[Hint]; 3] = [
+/// prefix のあとのヒント。グループの間は ` │ `。サイドバーの操作は、どれも同じ `MessagePlugin`（Zellij の名前は `KeybindPipe`。payload は読めない）なので、キーで見分ける。
+const PREFIX_GROUPS: [&[Hint]; 4] = [
     &[hint(&["N"], "new ws", "NewTab"), hint(&["W"], "rename", "SwitchToMode:RenameTab"), hint(&["D"], "close", "CloseTab")],
+    // herdr の help の "new worktree" / "open worktree"
+    &[
+        hint(&["b"], "sidebar", MESSAGE_PLUGIN_ACTION),
+        hint(&["g"], "focus", MESSAGE_PLUGIN_ACTION),
+        hint(&["G"], "new worktree", MESSAGE_PLUGIN_ACTION),
+        hint(&["O"], "open worktree", MESSAGE_PLUGIN_ACTION),
+    ],
     &[
         hint(&["v", "-"], "split", "NewPane"),
         hint(&["h", "j", "k", "l"], "move", "MoveFocus"),
@@ -43,7 +51,7 @@ const PREFIX_GROUPS: [&[Hint]; 3] = [
         hint(&["x"], "close", "CloseFocus"),
     ],
     &[
-        hint(&["w"], "groups", "LaunchOrFocusPlugin"),
+        hint(&["w"], "sessions", "LaunchOrFocusPlugin"),
         hint(&["q"], "detach", "Detach"),
         hint(&["["], "scroll", "SwitchToMode:Scroll"),
         hint(&["r"], "resize", "SwitchToMode:Resize"),
@@ -223,6 +231,10 @@ mod tests {
             ("N", "NewTab"),
             ("W", "SwitchToMode:RenameTab"),
             ("D", "CloseTab"),
+            ("b", MESSAGE_PLUGIN_ACTION),
+            ("g", MESSAGE_PLUGIN_ACTION),
+            ("G", MESSAGE_PLUGIN_ACTION),
+            ("O", MESSAGE_PLUGIN_ACTION),
             ("v", "NewPane"),
             ("-", "NewPane"),
             ("h", "MoveFocus"),
@@ -243,15 +255,20 @@ mod tests {
     fn prefix_hints_follow_the_actual_bindings() {
         assert_eq!(
             hints(&prefix_keymap()),
-            "N new ws  W rename  D close │ v/- split  hjkl move  z zoom  x close │ w groups  q detach  [ scroll  r resize"
+            "N new ws  W rename  D close │ b sidebar  g focus  G new worktree  O open worktree │ v/- split  hjkl move  z zoom  x close │ w sessions  q detach  [ scroll  r resize"
         );
         let mut keymap = prefix_keymap();
         keymap.bindings.retain(|b| b.key != "z" && b.key != "D" && b.key != "N" && b.key != "W");
         let text = hints(&keymap);
         assert!(!text.contains("zoom") && !text.contains("D close") && !text.starts_with("N "), "{text}");
-        assert!(text.starts_with("v/- split") && text.contains("x close"), "{text}");
+        assert!(text.starts_with("b sidebar") && text.contains("v/- split") && text.contains("x close"), "{text}");
         keymap.bindings.retain(|b| b.key != "h" && b.key != "j");
         assert!(hints(&keymap).contains("kl move"), "only the bound keys are listed");
+        // サイドバーのキーは、`MessagePlugin` に割り当てたときだけ出る（別の操作に割り当て直したキーは出ない）
+        keymap.bindings.retain(|b| b.key != "O");
+        keymap.bindings.push(bind("O", &["NewTab"]));
+        let text = hints(&keymap);
+        assert!(text.contains("G new worktree") && !text.contains("open worktree"), "{text}");
     }
 
     #[test]
@@ -323,7 +340,7 @@ mod tests {
         // 見える文字は、塗り分ける前の文字のまま
         assert!(strip_ansi(&line).contains("ctrl+b prefix"));
         let prefix = render(&prefix_keymap(), None, "", 160);
-        assert_eq!(strip_ansi(&prefix).trim_end().chars().filter(|c| *c == '│').count(), 2, "the separators of the three groups");
+        assert_eq!(strip_ansi(&prefix).trim_end().chars().filter(|c| *c == '│').count(), 3, "the separators of the four groups");
         assert_eq!(strip_ansi(&prefix).matches(CAP_LEFT).count(), 1, "no session, no session pill");
     }
 

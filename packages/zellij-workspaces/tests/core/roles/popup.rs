@@ -34,7 +34,7 @@ fn the_popup_draws_its_title_and_items_inside_a_frame() {
     let shown = screen(&mut popup, height, width);
     assert_eq!(shown.lines.len(), height);
     assert!(shown.lines[0].starts_with('╭') && shown.lines[height - 1].starts_with('╰'));
-    for text in ["t3", "Switch", "Rename tab", "Close tab"] {
+    for text in ["t3", "Switch", "Rename", "Close"] {
         assert!(shown.shows(text), "{text}");
     }
     assert!(popup.take_dirty() && !popup.take_dirty());
@@ -58,7 +58,7 @@ fn closing_a_tab_asks_to_confirm_in_a_next_menu_that_opens_at_the_same_height_an
         result_of(&press_keys(&mut typing, &[Key::Backspace, Key::Backspace, Key::Char('d'), Key::Char('v'), Key::Enter]), FROM_PANE);
     assert_eq!(view.handle(Event::MenuResult(named)), [Fx::RenameTab { tab_id: 3, name: "dv".into() }]);
     assert_eq!(press_keys(&mut Popup::new(spec.clone(), FROM_PANE), &[Key::Esc]), [Fx::ClosePopup], "Escape names nothing");
-    assert!(choose(spec, "Rename tab", Some("x")).is_some());
+    assert!(choose(spec, "Rename", Some("x")).is_some());
 }
 
 #[test]
@@ -73,7 +73,7 @@ fn the_rename_dialog_shows_the_action_the_name_and_three_buttons_that_save_clear
     let dialog = |popup: &mut Popup| screen(popup, height, width);
     let mut popup = Popup::new(spec.clone(), FROM_PANE);
     let shown = dialog(&mut popup);
-    assert!(shown.shows("rename tab") && shown.shows("t3▏"), "{:?}", shown.lines);
+    assert!(shown.lines[1].trim_matches(|c: char| c == '│' || c == ' ') == "rename" && shown.shows("t3▏"), "{:?}", shown.lines);
     assert!(shown.shows("↵ save") && shown.shows("^c clear") && shown.shows("esc cancel"));
     let buttons = shown.line_of("↵ save");
     let column = |label: &str| shown.line(label).find(label).map(|byte| shown.line(label)[..byte].chars().count()).unwrap();

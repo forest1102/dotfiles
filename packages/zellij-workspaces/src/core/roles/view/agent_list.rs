@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use zellij_plugin_kit::core::popup::MenuSpec;
 
-use super::{Action, AgentScreen, View, BADGES_PIPE};
+use super::{Action, AgentScreen, View, AGENT_ROWS, BADGES_PIPE};
 use crate::core::agents::{self, Observation};
 use crate::core::cmd::Cmd;
 use crate::core::keys::RowKey;
@@ -20,13 +20,12 @@ impl View {
             Some(key @ RowKey::Agent { .. }) => self.model.agents.iter().position(|agent| RowKey::of_agent(agent) == *key),
             _ => None,
         };
-        let session = self.model.layout.session.as_deref();
         AgentScreen {
             hint: self.agent_hint.as_deref(),
-            agents: self.model.agents.iter().map(|agent| (agent, agents::in_group(agent, session))).collect(),
+            agents: self.model.agents.iter().collect(),
             // 選択の帯は、フォーカスを借りているあいだだけ
             selected: cursor.filter(|_| self.lease.is_some()),
-            anchor: cursor,
+            anchor: cursor.map(|at| at * AGENT_ROWS),
         }
     }
 
@@ -52,31 +51,20 @@ impl View {
         }
     }
 
-    /// 追加の走査の予定時刻（今から `RESCAN_DELAY_SECS` 後、UNIX ミリ秒）。
-    pub(super) fn rescan_at(&self) -> u64 {
-        self.model.layout.now_ms + (super::RESCAN_DELAY_SECS * 1000.0) as u64
-    }
-
-    /// 追加の走査を `RESCAN_DELAY_SECS` 後に予約する（鳴らす `SetTimeout` は呼び出し側が出す）。
-    pub(super) fn schedule_extra(&mut self) {
-        self.extra_due.push(self.rescan_at());
-    }
-
     /// 前の走査から `SCAN_SECS` 以上たったか。
     pub(super) fn scan_due(&self) -> bool {
         self.last_scan.is_none_or(|last| self.model.layout.now_ms.saturating_sub(last) >= SCAN_SECS * 1000)
     }
 
-    /// セッションを走査する効果。走査した時刻を覚える（追加の走査も数える）。
+    /// セッションを走査する効果。走査した時刻を覚える。
     pub(super) fn scan(&mut self) -> Fx {
         self.last_scan = Some(self.model.layout.now_ms);
         Fx::Ext(Outgoing::RefreshSessions)
     }
 
-    /// 生きているセッションの名前。view が走査で知っているものと、今のセッション。
+    /// 問うセッション。今のセッションだけ（サイドバーに出すのは今のセッションの Claude だけ）。名前が分からなければ空。
     fn live_sessions(&self) -> BTreeSet<String> {
-        let known = self.model.groups.iter().map(|group| group.name.clone());
-        known.chain(self.model.layout.session.clone()).collect()
+        self.session_name().cloned().into_iter().collect()
     }
 
     /// Claude の一覧を問う（2 段の 1 段目）。誰も見ていないセッションと、答え待ちのあいだ（今の段を始めてから `IN_FLIGHT_SECS` まで。段ごとの上限）は問わない。
@@ -101,7 +89,7 @@ impl View {
             self.survey = None;
         }
         let live = self.live_sessions();
-        // 生きているセッションがまだ分からない。分かったときに、次の周期を待たずに問う
+        // 今のセッションの名前がまだ分からない。分かったときに、次の周期を待たずに問う
         self.ask_when_known = live.is_empty();
         if live.is_empty() {
             return effects;
@@ -131,7 +119,7 @@ impl View {
         }
     }
 
-    /// 次の周期を待たずに、生きているセッションが分かった時点で問い始める（`handle` の最後で呼ぶ）。自分のタブがアクティブか分かってから。
+    /// 次の周期を待たずに、今のセッションの名前が分かった時点で問い始める（`handle` の最後で呼ぶ）。自分のタブがアクティブか分かってから。
     pub(super) fn ask_if_waiting_for_sessions(&mut self) -> Vec<Fx> {
         if self.ask_when_known && self.tabs_known && self.model.layout.panes_seen && self.model.layout.is_active_tab() {
             self.refresh_agents()
@@ -166,6 +154,8 @@ impl View {
     fn listed(&mut self, result: Result<Vec<Observation>, String>) -> Vec<Fx> {
         match result {
             Ok(agents) => {
+                // 前の一覧で落ち着かせるのは、それが直前の問い合わせのものとき（`loaded`。タブが前に出た直後の、古い一覧は使わない）
+                let agents = if self.loaded { agents::settle(&self.model.agents, agents) } else { agents::settle(&[], agents) };
                 self.loaded = true;
                 self.set_agent_hint(None);
                 self.dirty |= self.model.agents != agents;
@@ -188,16 +178,15 @@ impl View {
         }
     }
 
-    /// Claude のペインへ移る。別のセッションなら、そのセッションへ切り替える。
+    /// Claude のペインへ移る。一覧に出るのは今のセッションの Claude だけなので、別のセッションのものは見つからない扱い。
     pub(super) fn go_to(&mut self, session: &str, pane_id: u32) -> Vec<Fx> {
         let layout = &self.model.layout;
-        match (layout.session.as_deref() == Some(session), layout.terminal_pane(pane_id)) {
+        match (self.session_name().map(String::as_str) == Some(session), layout.terminal_pane(pane_id)) {
             (true, Some((position, _))) => vec![Fx::FocusTab { position }, Fx::FocusPane { pane_id }],
-            (true, None) => {
+            _ => {
                 self.set_agent_hint(Some("agent pane not found".into()));
                 Vec::new()
             }
-            (false, _) => vec![Fx::SwitchSessionPane { name: session.to_string(), pane_id }],
         }
     }
 

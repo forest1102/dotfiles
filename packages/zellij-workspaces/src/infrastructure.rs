@@ -9,7 +9,7 @@ use zellij_plugin_kit::infrastructure::translate_pipe;
 use zellij_tile::prelude::*;
 
 use crate::core::cmd::Cmd;
-use crate::core::model::{attach_places, sessions_from, Fold, Group, LiveSession, Repos, SavedFolds, SavedRepos, SavedSidebar, SessionTab};
+use crate::core::model::{sessions_from, Fold, Group, LiveSession, Repos, SavedFolds, SavedRepos, SavedSidebar, SessionTab};
 use crate::core::roles::{bar::Bar, daemon::Daemon, view::View, Mode, Popup};
 use crate::core::{pipes, Incoming, Outgoing};
 
@@ -17,7 +17,7 @@ use crate::core::{pipes, Incoming, Outgoing};
 pub fn build(mode: Mode, config: &BTreeMap<String, String>) -> Option<Box<dyn Pane<Cmd, Incoming, Outgoing>>> {
     Some(match mode {
         Mode::View => Box::new(View::new(config)),
-        Mode::Daemon => Box::<Daemon>::default(),
+        Mode::Daemon => Box::new(Daemon::new(config)),
         Mode::Bar => Box::<Bar>::default(),
         Mode::Popup => {
             let (spec, origin) = popup_config(config)?;
@@ -167,18 +167,13 @@ fn set_fold_in_file(dir: &Path, name: &str, fold: Fold, tag: &str) {
     merge_into_file(dir, tag, |saved| saved.set_fold(name, fold));
 }
 
-/// 消えたセッションの名前を忘れる。
-fn forget_in_file(dir: &Path, names: &[String], tag: &str) {
-    merge_into_file(dir, tag, |saved| saved.forget(names));
-}
-
 /// 一時ファイル名に付ける印。plugin id はサーバー内の番号で client どうしで共有されるので、pid と client id も入れる。
 fn writer_tag() -> String {
     let ids = get_plugin_ids();
     format!("{}-{}-{}", ids.zellij_pid, ids.client_id, ids.plugin_id)
 }
 
-/// Zellij のセッションの一覧を、グループと他のセッションのタブにする。
+/// Zellij のセッションの一覧を、セッションの並びと他のセッションのタブにする。
 fn sessions_of(sessions: &[SessionInfo]) -> (Vec<Group>, BTreeMap<String, Vec<SessionTab>>) {
     let live: Vec<LiveSession> = sessions
         .iter()
@@ -193,7 +188,6 @@ fn sessions_of(sessions: &[SessionInfo]) -> (Vec<Group>, BTreeMap<String, Vec<Se
                     tab_id: tab.tab_id as u64,
                     name: tab.name.clone(),
                     active: tab.active,
-                    place: None,
                 })
                 .collect(),
         })
@@ -220,9 +214,6 @@ fn translate_pipe_own(name: &str, payload: Option<&str>) -> Option<crate::core::
         pipes::REPOS => payload.and_then(|p| serde_json::from_str::<Repos>(p).ok()).map(|repos| Ev::Ext(Incoming::Repos(repos))),
         pipes::SIDEBAR => payload.and_then(|p| serde_json::from_str(p).ok()).map(|saved| Ev::Ext(Incoming::Sidebar(saved))),
         pipes::FOLDS => payload.and_then(|p| serde_json::from_str(p).ok()).map(|folds| Ev::Ext(Incoming::Folds(folds))),
-        pipes::SESSIONS => payload
-            .and_then(|p| serde_json::from_str::<(Vec<Group>, BTreeMap<String, Vec<SessionTab>>)>(p).ok())
-            .map(|(groups, tabs)| Ev::Ext(Incoming::SessionPush { groups, tabs })),
         name => translate_pipe(name, payload),
     }
 }
@@ -243,10 +234,6 @@ fn run(out: Outgoing) -> Option<crate::core::Ev> {
             write_saved_sidebar(Path::new(CACHE_DIR), SavedSidebar { collapsed }, &writer_tag());
             None
         }
-        Outgoing::ForgetFolds { names } => {
-            forget_in_file(Path::new(CACHE_DIR), &names, &writer_tag());
-            None
-        }
         Outgoing::SavePlaces { session, repos } => {
             save_places(Path::new(CACHE_DIR), &session, repos, &writer_tag());
             None
@@ -259,21 +246,13 @@ fn run(out: Outgoing) -> Option<crate::core::Ev> {
             forget_places(Path::new(CACHE_DIR), &names, &writer_tag());
             None
         }
-        // 他のセッションのタブには、そのセッションの daemon が保存した git の場所を付ける。
-        // 走査のたびに保存内容（`SavedPlaces`）も view に渡したいが、`run` が返せるイベントは 1 つなので、今は渡していない
         Outgoing::RefreshSessions => Some(Ev::Ext(match get_session_list() {
             Ok(snapshot) => {
-                let places = read_saved_places(Path::new(CACHE_DIR));
-                let (groups, mut tabs) = sessions_of(&snapshot.live_sessions);
-                attach_places(&mut tabs, &places);
+                let (groups, tabs) = sessions_of(&snapshot.live_sessions);
                 Incoming::SessionScan { groups, tabs }
             }
             Err(_) => Incoming::SessionScanFailed,
         })),
-        Outgoing::SwitchSessionWithLayout { name, cwd, layout } => {
-            switch_session_with_layout(Some(&name), LayoutInfo::File(layout, LayoutMetadata::default()), cwd);
-            None
-        }
         // 答えられなかったペインは入れない（知らされた cwd があれば、view がそちらで判断する）
         Outgoing::QueryPaneCwds { root, pane_ids, force } => {
             let cwds = pane_ids.into_iter().filter_map(|id| get_pane_cwd(PaneId::Terminal(id)).ok().map(|cwd| (id, cwd))).collect();
@@ -386,7 +365,7 @@ mod tests {
         for mode in [Mode::Bar, Mode::Popup] {
             assert!(on_load_from(mode, dir.path()).is_empty(), "{mode:?}");
         }
-        let repos = Repos { places: BTreeMap::from([(1, Place { repo: "/r/a".into(), worktree: None })]) };
+        let repos = Repos { places: BTreeMap::from([(1, Place { repo: "/r/a".into(), worktree: None })]), ..Default::default() };
         save_places(dir.path(), "s", repos.clone(), "7");
         assert_eq!(on_load_from(Mode::Daemon, dir.path()), [Ev::Ext(Incoming::SavedPlaces(BTreeMap::from([("s".to_string(), repos)])))]);
     }
@@ -402,7 +381,7 @@ mod tests {
             (3, Place { repo: "/r/a".into(), worktree: None }),
             (4, Place { repo: "/r/a".into(), worktree: Some("/t/feat".into()) }),
         ]);
-        let repos = Repos { places: places.clone() };
+        let repos = Repos { places: places.clone(), ..Default::default() };
         let json = serde_json::to_string(&repos).unwrap();
         assert_eq!(translate_pipe_own(pipes::REPOS, Some(&json)), Some(Ev::Ext(Incoming::Repos(repos.clone()))));
         assert_eq!(translate_pipe_own(pipes::REPOS, Some(r#"{"3":"/r/a"}"#)), None, "the old shape is not read");
@@ -422,13 +401,8 @@ mod tests {
             assert_eq!(sidebar(broken), None, "{broken}");
         }
         assert_eq!(translate_pipe_own(pipes::SIDEBAR, None), None);
-        let listing = (vec![Group { name: "a".into(), current: true }], BTreeMap::new());
-        let json = serde_json::to_string(&listing).unwrap();
-        assert_eq!(
-            translate_pipe_own(pipes::SESSIONS, Some(&json)),
-            Some(Ev::Ext(Incoming::SessionPush { groups: listing.0, tabs: listing.1 }))
-        );
-        assert_eq!(translate_pipe_own(pipes::SESSIONS, Some("nonsense")), None);
+        // セッションの一覧を配り合う pipe（`workspaces-sessions`）はもうない
+        assert_eq!(translate_pipe_own("workspaces-sessions", Some(r#"[[{"name":"a","current":true}],{}]"#)), None);
     }
 
     #[test]
@@ -465,7 +439,7 @@ mod tests {
         let marks: Vec<_> = groups.iter().map(|g| (g.name.as_str(), g.current)).collect();
         assert_eq!(marks, [("a", true), ("b", false)]);
         assert_eq!(tabs.keys().collect::<Vec<_>>(), ["b"]);
-        assert_eq!(tabs["b"], [SessionTab { position: 0, tab_id: 4, name: "x".into(), active: true, place: None }]);
+        assert_eq!(tabs["b"], [SessionTab { position: 0, tab_id: 4, name: "x".into(), active: true }]);
     }
 
     #[test]
@@ -482,16 +456,6 @@ mod tests {
         write_saved_folds(dir.path(), "nonsense", "7");
         assert_eq!(read_saved_folds(dir.path()), None, "a broken file is ignored");
         write_saved_folds(&dir.path().join("missing"), "{}", "7");
-    }
-
-    #[test]
-    fn forgetting_names_merges_into_what_is_in_the_file() {
-        let dir = tempfile::tempdir().unwrap();
-        // 別の view が書いた内容から、消すだけ
-        let other = SavedFolds { closed: ["a".to_string(), "y".to_string()].into() };
-        write_saved_folds(dir.path(), &serde_json::to_string(&other).unwrap(), "2");
-        forget_in_file(dir.path(), &["a".to_string(), "x".to_string()], "1");
-        assert_eq!(read_saved_folds(dir.path()), Some(SavedFolds { closed: ["y".to_string()].into() }));
     }
 
     #[test]
@@ -514,7 +478,7 @@ mod tests {
     fn each_session_replaces_only_its_own_places_and_a_session_without_any_or_forgotten_is_dropped() {
         let dir = tempfile::tempdir().unwrap();
         let place = |repo: &str| Place { repo: repo.into(), worktree: None };
-        let repos = |id, repo: &str| Repos { places: BTreeMap::from([(id, place(repo))]) };
+        let repos = |id, repo: &str| Repos { places: BTreeMap::from([(id, place(repo))]), ..Default::default() };
         assert!(read_saved_places(dir.path()).is_empty(), "no file yet");
         save_places(dir.path(), "a", repos(1, "/r/a"), "t");
         save_places(dir.path(), "b", repos(1, "/r/b"), "t");
@@ -553,7 +517,6 @@ mod tests {
         // 壊れた内容は空として読んで上書きしない
         std::fs::write(dir.path().join(FOLDS_FILE), "nonsense").unwrap();
         set_fold_in_file(dir.path(), "a", Fold::Closed, "t");
-        forget_in_file(dir.path(), &["a".to_string()], "t");
         assert_eq!(std::fs::read_to_string(dir.path().join(FOLDS_FILE)).unwrap(), "nonsense");
     }
 }

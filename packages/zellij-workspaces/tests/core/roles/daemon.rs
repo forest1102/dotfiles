@@ -6,7 +6,7 @@ use zellij_plugin_kit::core::layout::{PaneRef, TabRef};
 use zellij_plugin_kit::core::role::Role;
 use zellij_plugin_kit::testing::{panes, place, plugin, tab, tabs, terminal};
 use zellij_workspaces::core::cmd::Cmd;
-use zellij_workspaces::core::model::{Place, Repos};
+use zellij_workspaces::core::model::{Branch, Place, Repos};
 use zellij_workspaces::core::roles::daemon::Daemon;
 use zellij_workspaces::core::roles::REFRESH_SECS;
 use zellij_workspaces::core::{pipes, Fx, Incoming, Outgoing};
@@ -56,7 +56,6 @@ fn cwd(pane_id: u32, dir: &str) -> Event<Cmd, Incoming> {
 fn the_names_of_the_pipes_shared_with_the_other_views_stay_the_same() {
     assert_eq!(pipes::REPOS, "workspaces-repos");
     assert_eq!(pipes::FOLDS, "workspaces-folds");
-    assert_eq!(pipes::SESSIONS, "workspaces-sessions");
     assert_eq!(pipes::SIDEBAR, "workspaces-sidebar");
 }
 
@@ -98,7 +97,8 @@ fn a_tab_the_user_named_is_left_alone_and_so_is_a_tab_renamed_after_ours() {
         named(&["docs", "Tab #2", "Tab #x", "Tab #"]),
         terminals(&[&[(10, 0, 0)], &[(20, 0, 0)], &[(30, 0, 0)], &[(40, 0, 0)]]),
     );
-    assert_eq!(asked_cwds(&effects), [20], "a named tab is not even asked about, nor one that only looks like Zellij's default name");
+    // cwd は、木の場所のためにどのタブの最初のペインでも問う。名前で決まるのは、付け替えるかどうかだけ
+    assert_eq!(asked_cwds(&effects), [10, 20, 30, 40]);
     assert!(renames(&daemon.handle(cwd(10, "/work/proj"))).is_empty());
 
     daemon.handle(cwd(20, "/work/a"));
@@ -119,17 +119,37 @@ fn a_directory_whose_name_is_only_digits_or_empty_is_not_used() {
 }
 
 #[test]
-fn the_directory_is_asked_again_on_the_timer_up_to_five_times_in_all() {
+fn the_directory_of_a_first_pane_is_asked_at_once_and_again_on_every_timer() {
     let mut daemon = Daemon::default();
     assert_eq!(daemon.handle(Event::Granted), [Fx::SetTimeout(REFRESH_SECS), Fx::Ext(Outgoing::QuerySession)]);
     let effects = place(&mut daemon, "main", 1, named(&["Tab #1"]), terminals(&[&[(10, 0, 0)]]));
-    let mut asked = asked_cwds(&effects).len();
-    for _ in 0..8 {
+    assert_eq!(asked_cwds(&effects), [10], "a new pane is asked at once, and only once");
+    assert!(asked_cwds(&daemon.handle(Event::Panes(terminals(&[&[(10, 0, 0)]])))).is_empty());
+    // 答えがなくても、答えがあっても、タイマーのたびに読み直す（`cd` に追従するため）
+    for answered in [false, false, true, true] {
+        if answered {
+            daemon.handle(cwd(10, "/work/proj"));
+        }
         let effects = daemon.handle(Event::Timer);
         assert_eq!(effects.last(), Some(&Fx::SetTimeout(REFRESH_SECS)), "the timer keeps running");
-        asked += asked_cwds(&effects).len();
+        assert_eq!(asked_cwds(&effects), [10]);
     }
-    assert_eq!(asked, 5);
+}
+
+#[test]
+fn a_tab_the_user_named_still_gets_the_place_of_its_first_pane_and_follows_a_cd_without_being_renamed() {
+    let mut daemon = Daemon::default();
+    let mut layout = terminals(&[&[(10, 0, 0)]]);
+    layout.get_mut(&0).unwrap().push(plugin(8, VIEW_URL));
+    place(&mut daemon, "main", 1, named(&["mine"]), layout);
+    assert!(renames(&daemon.handle(cwd(10, "/r/a"))).is_empty());
+    let told = daemon.handle(git_root_done("/r/a", Ok(&in_main("/r/a"))));
+    assert_eq!(pushed_repos(&told), [(vec![8], [(1, main_place("/r/a"))].into())]);
+    assert_eq!(asked_cwds(&daemon.handle(Event::Timer)), [10]);
+    let moved = daemon.handle(cwd(10, "/r/b"));
+    assert!(renames(&moved).is_empty(), "the name the user gave stays");
+    let told = daemon.handle(git_root_done("/r/b", Ok(&in_main("/r/b"))));
+    assert_eq!(pushed_repos(&told), [(vec![8], [(1, main_place("/r/b"))].into())]);
 }
 
 #[test]
@@ -277,6 +297,36 @@ fn the_place_of_a_tab_follows_the_process_cwd_of_its_first_pane_and_only_that() 
 }
 
 #[test]
+fn the_known_cwd_of_each_first_pane_is_read_again_on_every_timer_so_a_cd_in_it_moves_the_tab() {
+    let mut daemon = Daemon::default();
+    let mut layout = terminals(&[&[(10, 0, 0), (11, 0, 5)], &[(20, 0, 0)]]);
+    layout.get_mut(&0).unwrap().push(plugin(8, VIEW_URL));
+    place(&mut daemon, "main", 1, named(&["a", "b"]), layout);
+    daemon.handle(cwd(10, "/r/a"));
+    daemon.handle(git_root_done("/r/a", Ok(&in_main("/r/a"))));
+    // タブ 2 の cwd はまだ分からないが、それも読み直す。2 つ目のペイン（11）は問わない
+    let tick = daemon.handle(Event::Timer);
+    assert_eq!(asked_cwds(&tick), [10, 20], "the first pane of every tab, known or not");
+    assert_eq!(tick.last(), Some(&Fx::SetTimeout(REFRESH_SECS)));
+
+    // ペインの中で別のリポジトリへ `cd` した。読み直した cwd でその場所を git に問い、答えでタブを移す
+    let moved = daemon.handle(cwd(10, "/r/b/src"));
+    assert_eq!(asked_git_roots(&moved), [PathBuf::from("/r/b/src")]);
+    let told = daemon.handle(git_root_done("/r/b/src", Ok(&in_main("/r/b"))));
+    assert_eq!(pushed_repos(&told), [(vec![8], [(1, main_place("/r/b"))].into())]);
+    assert_eq!(asked_cwds(&daemon.handle(Event::Timer)), [10, 20], "and it keeps being read on every timer");
+}
+
+#[test]
+fn reading_back_the_same_cwd_does_nothing() {
+    let mut daemon = Daemon::default();
+    with_view_pane(&mut daemon);
+    daemon.handle(cwd(10, "/r/a"));
+    daemon.handle(git_root_done("/r/a", Ok(&in_main("/r/a"))));
+    assert!(daemon.handle(cwd(10, "/r/a")).is_empty(), "no git question, no rename, no push");
+}
+
+#[test]
 fn a_worktree_made_again_at_the_same_place_from_another_repository_is_asked_about_again() {
     let mut daemon = Daemon::default();
     let feat = "/h/.worktrees/app/feat";
@@ -378,8 +428,8 @@ fn a_renamed_session_saves_its_places_under_the_new_name_and_forgets_the_old_one
 
 /// 保存済みの `main` の場所（と、別のセッション `other` の場所）。
 fn saved_main(places: &[(u64, Place)]) -> Event<Cmd, Incoming> {
-    let main = Repos { places: places.iter().cloned().collect() };
-    let other = Repos { places: [(1, main_place("/r/zzz"))].into() };
+    let main = Repos { places: places.iter().cloned().collect(), ..Default::default() };
+    let other = Repos { places: [(1, main_place("/r/zzz"))].into(), ..Default::default() };
     Event::Ext(Incoming::SavedPlaces(BTreeMap::from([("main".to_string(), main), ("other".to_string(), other)])))
 }
 
@@ -438,4 +488,163 @@ fn once_git_has_answered_for_a_tab_its_saved_place_is_not_used_again() {
     let asked = daemon.handle(cwd(10, "/r/new"));
     assert_eq!(asked_git_roots(&asked), [PathBuf::from("/r/new")]);
     assert!(pushed_repos(&asked).is_empty(), "nothing to tell: the places stay empty");
+}
+
+fn asked_branches(effects: &[Fx]) -> Vec<PathBuf> {
+    effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Fx::Run(Cmd::BranchStatus { root }) => Some(root.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn asked_fetches(effects: &[Fx]) -> Vec<PathBuf> {
+    effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Fx::Run(Cmd::Fetch { repo }) => Some(repo.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn branch_done(root: &str, out: Result<&str, &str>) -> Event<Cmd, Incoming> {
+    Event::CmdDone { cmd: Cmd::BranchStatus { root: root.into() }, result: out.map(String::from).map_err(String::from) }
+}
+
+fn branch(name: &str, ahead: usize, behind: usize) -> Branch {
+    Branch { name: name.into(), ahead, behind }
+}
+
+/// タブ 1 がメインのチェックアウト `/r/a`、タブ 2 がその linked worktree `/t/x` にいる daemon（view のペインは 8）。
+fn in_two_checkouts(daemon: &mut Daemon) -> Vec<Fx> {
+    let mut layout = terminals(&[&[(10, 0, 0)], &[(20, 0, 0)]]);
+    layout.get_mut(&0).unwrap().push(plugin(8, VIEW_URL));
+    let mut effects = place(daemon, "main", 1, named(&["a", "x"]), layout);
+    effects.extend(daemon.handle(cwd(10, "/r/a")));
+    effects.extend(daemon.handle(cwd(20, "/t/x")));
+    effects.extend(daemon.handle(git_root_done("/r/a", Ok(&in_main("/r/a")))));
+    effects.extend(daemon.handle(git_root_done("/t/x", Ok(&in_linked("/r/a", "/t/x")))));
+    effects
+}
+
+#[test]
+fn the_branch_of_each_checkout_is_asked_for_once_it_is_known_and_again_on_every_timer_but_not_while_asking() {
+    let mut daemon = Daemon::default();
+    let effects = in_two_checkouts(&mut daemon);
+    assert_eq!(asked_branches(&effects), [PathBuf::from("/r/a"), PathBuf::from("/t/x")]);
+    assert!(asked_branches(&daemon.handle(Event::Timer)).is_empty(), "both are still being asked");
+
+    let told = daemon.handle(branch_done("/r/a", Ok("main\n0\t3\n")));
+    let (to, repos) = pushed(&told).pop().expect("the views are told");
+    assert_eq!((to, repos.branches), (vec![8], BTreeMap::from([(PathBuf::from("/r/a"), branch("main", 0, 3))])));
+    let told = daemon.handle(branch_done("/t/x", Ok("feat/x\n2\t0\n")));
+    assert_eq!(pushed(&told).pop().unwrap().1.branches[&PathBuf::from("/t/x")], branch("feat/x", 2, 0));
+
+    // `git switch` は Zellij のイベントにならないので、タイマーのたびに問い直す。変わったときだけ配る
+    assert_eq!(asked_branches(&daemon.handle(Event::Timer)), [PathBuf::from("/r/a"), PathBuf::from("/t/x")]);
+    assert!(pushed(&daemon.handle(branch_done("/r/a", Ok("main\n0\t3\n")))).is_empty(), "nothing changed");
+    let switched = daemon.handle(branch_done("/t/x", Ok("")));
+    assert!(!pushed(&switched).pop().unwrap().1.branches.contains_key(&PathBuf::from("/t/x")), "a detached HEAD has no branch");
+}
+
+#[test]
+fn a_failed_answer_keeps_the_branch_it_had_and_a_checkout_no_tab_uses_is_forgotten() {
+    let mut daemon = Daemon::default();
+    in_two_checkouts(&mut daemon);
+    daemon.handle(branch_done("/r/a", Ok("main\n0\t0\n")));
+    daemon.handle(branch_done("/t/x", Ok("feat/x\n0\t0\n")));
+    daemon.handle(Event::Timer);
+    assert!(pushed(&daemon.handle(branch_done("/r/a", Err("timed out")))).is_empty());
+
+    // タブ 2 を閉じたら、その worktree のブランチは配らない
+    let mut told = daemon.handle(Event::Tabs(named(&["a"])));
+    let mut layout = terminals(&[&[(10, 0, 0)]]);
+    layout.get_mut(&0).unwrap().push(plugin(8, VIEW_URL));
+    told.extend(daemon.handle(Event::Panes(layout)));
+    assert_eq!(pushed(&told).pop().unwrap().1.branches.keys().collect::<Vec<_>>(), [&PathBuf::from("/r/a")]);
+}
+
+#[test]
+fn origin_is_fetched_once_per_repository_every_interval_and_the_branches_of_that_repository_are_asked_again() {
+    let mut daemon = Daemon::new(&BTreeMap::from([("fetch_secs".to_string(), "300".to_string())]));
+    in_two_checkouts(&mut daemon);
+    daemon.layout_mut().now_ms = 1_000_000;
+    // 2 つのチェックアウトは同じリポジトリ。fetch はメインのリポジトリで 1 回
+    assert_eq!(asked_fetches(&daemon.handle(Event::Timer)), [PathBuf::from("/r/a")]);
+    daemon.layout_mut().now_ms += 5_000;
+    assert!(asked_fetches(&daemon.handle(Event::Timer)).is_empty(), "not again before the interval, nor while fetching");
+
+    daemon.handle(branch_done("/r/a", Ok("main\n0\t0\n")));
+    daemon.handle(branch_done("/t/x", Ok("feat/x\n0\t0\n")));
+    let fetched = daemon.handle(Event::CmdDone { cmd: Cmd::Fetch { repo: "/r/a".into() }, result: Ok(String::new()) });
+    assert_eq!(asked_branches(&fetched), [PathBuf::from("/r/a"), PathBuf::from("/t/x")], "what was fetched shows at once");
+
+    daemon.layout_mut().now_ms = 1_000_000 + 299_000;
+    assert!(asked_fetches(&daemon.handle(Event::Timer)).is_empty());
+    daemon.layout_mut().now_ms = 1_000_000 + 300_000;
+    assert_eq!(asked_fetches(&daemon.handle(Event::Timer)), [PathBuf::from("/r/a")]);
+    // 失敗（オフライン、origin がない）も、次の間隔まで待つだけで、何も出さない
+    let failed = daemon.handle(Event::CmdDone { cmd: Cmd::Fetch { repo: "/r/a".into() }, result: Err("exit 128: fatal".into()) });
+    assert!(failed.iter().all(|fx| matches!(fx, Fx::Run(Cmd::BranchStatus { .. }))), "{failed:?}");
+}
+
+#[test]
+fn moving_away_from_a_repository_and_back_within_the_interval_does_not_fetch_it_again() {
+    let mut daemon = Daemon::new(&BTreeMap::from([("fetch_secs".to_string(), "300".to_string())]));
+    let mut layout = terminals(&[&[(10, 0, 0)]]);
+    layout.get_mut(&0).unwrap().push(plugin(8, VIEW_URL));
+    place(&mut daemon, "main", 1, named(&["a"]), layout);
+    daemon.handle(cwd(10, "/r/a"));
+    daemon.handle(git_root_done("/r/a", Ok(&in_main("/r/a"))));
+    daemon.layout_mut().now_ms = 1_000_000;
+    assert_eq!(asked_fetches(&daemon.handle(Event::Timer)), [PathBuf::from("/r/a")]);
+    daemon.handle(Event::CmdDone { cmd: Cmd::Fetch { repo: "/r/a".into() }, result: Ok(String::new()) });
+
+    // ペインの中で `/r/b` へ `cd` して、タイマーのあとで `/r/a` へ戻る。`/r/b` は初めてなので fetch するが、`/r/a` は間隔がたつまでしない
+    daemon.handle(cwd(10, "/r/b"));
+    daemon.handle(git_root_done("/r/b", Ok(&in_main("/r/b"))));
+    daemon.layout_mut().now_ms += 10_000;
+    assert_eq!(asked_fetches(&daemon.handle(Event::Timer)), [PathBuf::from("/r/b")]);
+    daemon.handle(cwd(10, "/r/a"));
+    daemon.handle(git_root_done("/r/a", Ok(&in_main("/r/a"))));
+    daemon.layout_mut().now_ms += 10_000;
+    assert!(asked_fetches(&daemon.handle(Event::Timer)).is_empty(), "back to /r/a within the interval: no fetch");
+    daemon.layout_mut().now_ms = 1_000_000 + 300_000;
+    assert_eq!(asked_fetches(&daemon.handle(Event::Timer)), [PathBuf::from("/r/a")], "once the interval is over, it is fetched again");
+}
+
+#[test]
+fn with_the_interval_at_zero_or_unset_in_the_default_daemon_nothing_is_fetched() {
+    for mut daemon in [Daemon::new(&BTreeMap::from([("fetch_secs".to_string(), "0".to_string())])), Daemon::default()] {
+        in_two_checkouts(&mut daemon);
+        for _ in 0..3 {
+            assert!(asked_fetches(&daemon.handle(Event::Timer)).is_empty());
+        }
+    }
+    // 設定がなければ、5 分ごと
+    let mut daemon = Daemon::new(&BTreeMap::new());
+    in_two_checkouts(&mut daemon);
+    assert_eq!(asked_fetches(&daemon.handle(Event::Timer)), [PathBuf::from("/r/a")]);
+}
+
+#[test]
+fn the_saved_branches_are_told_before_git_answers_even_when_the_name_comes_before_the_tabs() {
+    let mut daemon = Daemon::default();
+    let saved = Repos {
+        places: [(1, main_place("/r/a")), (2, linked_place("/r/a", "/t/x"))].into(),
+        branches: [(PathBuf::from("/r/a"), branch("main", 0, 2)), (PathBuf::from("/t/x"), branch("feat/x", 1, 0))].into(),
+    };
+    daemon.handle(Event::Ext(Incoming::SavedPlaces(BTreeMap::from([("main".to_string(), saved.clone())]))));
+    // 名前が先、タブとペインがあと（Zellij はこの順で届けることがある）
+    daemon.layout_mut().own_id = Some(1);
+    let mut told = daemon.handle(Event::Mode { session: Some("main".into()), keymap: Default::default() });
+    told.extend(daemon.handle(Event::Tabs(named(&["a", "x"]))));
+    let mut layout = terminals(&[&[(10, 0, 0)], &[(20, 0, 0)]]);
+    layout.get_mut(&0).unwrap().push(plugin(8, VIEW_URL));
+    told.extend(daemon.handle(Event::Panes(layout)));
+    let (_, first) = pushed(&told).into_iter().next().expect("the views are told");
+    assert_eq!(first.branches, saved.branches, "the saved branches, not an empty list");
 }

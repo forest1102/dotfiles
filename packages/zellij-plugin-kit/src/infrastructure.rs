@@ -144,8 +144,8 @@ pub fn translate_pipe<C, I>(name: &str, payload: Option<&str>) -> Option<ev::Eve
         pipes::KEYBIND => match payload? {
             "collapse" => Some(ev::Event::Sidebar(SidebarCmd::Collapse)),
             "focus" => Some(ev::Event::Sidebar(SidebarCmd::Focus)),
-            "new_group" => Some(ev::Event::Sidebar(SidebarCmd::NewGroup)),
             "new_worktree" => Some(ev::Event::Sidebar(SidebarCmd::NewWorktree)),
+            "open_worktree" => Some(ev::Event::Sidebar(SidebarCmd::OpenWorktree)),
             _ => None,
         },
         pipes::MENU_RESULT => serde_json::from_str::<MenuResult>(payload?).ok().map(ev::Event::MenuResult),
@@ -162,9 +162,7 @@ pub enum Call {
     SetTimeout(f64),
     SwitchTab(u32),
     FocusTerminalPane(u32),
-    SwitchSession { name: String, tab_position: Option<usize>, pane: Option<u32> },
     RenameTab { tab_id: u64, name: String },
-    RenameSession(String),
     CloseTab(u64),
     NewTab { cwd: Option<String> },
     SetSelectable(bool),
@@ -185,11 +183,7 @@ pub fn plan<C: Command, O>(effect: ev::Effect<C, O>) -> Result<Call, O> {
         E::SetTimeout(secs) => Call::SetTimeout(secs),
         E::FocusTab { position } => Call::SwitchTab(position as u32 + 1),
         E::FocusPane { pane_id } => Call::FocusTerminalPane(pane_id),
-        E::SwitchSession { name } => Call::SwitchSession { name, tab_position: None, pane: None },
-        E::SwitchSessionTab { name, position } => Call::SwitchSession { name, tab_position: Some(position), pane: None },
-        E::SwitchSessionPane { name, pane_id } => Call::SwitchSession { name, tab_position: None, pane: Some(pane_id) },
         E::RenameTab { tab_id, name } => Call::RenameTab { tab_id, name },
-        E::RenameSession { name } => Call::RenameSession(name),
         E::CloseTab { tab_id } => Call::CloseTab(tab_id),
         E::NewTab { cwd } => Call::NewTab { cwd: cwd.map(|c| c.display().to_string()) },
         E::SetSelectable(selectable) => Call::SetSelectable(selectable),
@@ -221,9 +215,7 @@ pub fn execute(call: Call) {
         Call::SetTimeout(secs) => set_timeout(secs),
         Call::SwitchTab(index) => switch_tab_to(index),
         Call::FocusTerminalPane(pane_id) => focus_terminal_pane(pane_id, false, false),
-        Call::SwitchSession { name, tab_position, pane } => switch_session_with_focus(&name, tab_position, pane.map(|id| (id, false))),
         Call::RenameTab { tab_id, name } => rename_tab_with_id(tab_id, name),
-        Call::RenameSession(name) => rename_session(&name),
         Call::CloseTab(tab_id) => close_tab_with_id(tab_id),
         Call::NewTab { cwd } => {
             new_tab(None::<String>, cwd);
@@ -347,13 +339,58 @@ mod tests {
     }
 
     #[test]
+    fn a_message_plugin_keybind_and_a_mode_switch_get_the_names_the_hints_look_for() {
+        let message = actions::Action::KeybindPipe {
+            name: Some("keybind".into()),
+            payload: Some("new_worktree".into()),
+            args: None,
+            plugin: Some("file:/x.wasm".into()),
+            plugin_id: None,
+            configuration: None,
+            launch_new: false,
+            skip_cache: false,
+            floating: None,
+            in_place: None,
+            cwd: None,
+            pane_title: None,
+        };
+        assert_eq!(action_name(&message), crate::core::event::MESSAGE_PLUGIN_ACTION);
+        assert_eq!(action_name(&actions::Action::SwitchToMode { input_mode: InputMode::Tmux }), "SwitchToMode:Tmux");
+        assert_eq!(action_name(&actions::Action::NewTab {
+            tiled_layout: None,
+            floating_layouts: vec![],
+            swap_tiled_layouts: None,
+            swap_floating_layouts: None,
+            tab_name: None,
+            should_change_focus_to_new_tab: true,
+            cwd: None,
+            initial_panes: None,
+            first_pane_unblock_condition: None,
+        }), "NewTab");
+    }
+
+    #[test]
+    fn each_keybind_payload_is_one_sidebar_command_and_an_unknown_one_is_nothing() {
+        let keybind = |payload: &str| translate_pipe::<Cmd, ()>(pipes::KEYBIND, Some(payload));
+        for (payload, cmd) in [
+            ("collapse", SidebarCmd::Collapse),
+            ("focus", SidebarCmd::Focus),
+            ("new_worktree", SidebarCmd::NewWorktree),
+            ("open_worktree", SidebarCmd::OpenWorktree),
+        ] {
+            assert_eq!(keybind(payload), Some(ev::Event::Sidebar(cmd)), "{payload}");
+        }
+        // `new_group`（セッションを作る）はもうない
+        for unknown in ["nope", "new_group"] {
+            assert_eq!(keybind(unknown), None, "{unknown}");
+        }
+    }
+
+    #[test]
     fn focusing_a_tab_by_position_asks_zellij_for_the_one_based_number_and_plugin_effects_are_left_alone() {
         assert_eq!(plan::<Cmd, ()>(ev::Effect::FocusTab { position: 0 }), Ok(Call::SwitchTab(1)));
         assert_eq!(plan::<Cmd, ()>(ev::Effect::FocusTab { position: 4 }), Ok(Call::SwitchTab(5)));
-        assert_eq!(
-            plan::<Cmd, ()>(ev::Effect::SwitchSessionPane { name: "s".into(), pane_id: 7 }),
-            Ok(Call::SwitchSession { name: "s".into(), tab_position: None, pane: Some(7) })
-        );
+        assert_eq!(plan::<Cmd, ()>(ev::Effect::FocusPane { pane_id: 7 }), Ok(Call::FocusTerminalPane(7)));
         assert_eq!(plan::<Cmd, &str>(ev::Effect::NewTab { cwd: Some("/w".into()) }), Ok(Call::NewTab { cwd: Some("/w".into()) }));
         let own: Fx = ev::Effect::Ext("own");
         assert_eq!(plan(own), Err("own"));

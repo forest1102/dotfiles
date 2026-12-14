@@ -40,9 +40,6 @@ impl FocusLease {
                 Effect::FocusTab { .. }
                     | Effect::NewTab { .. }
                     | Effect::FocusPane { .. }
-                    | Effect::SwitchSession { .. }
-                    | Effect::SwitchSessionTab { .. }
-                    | Effect::SwitchSessionPane { .. }
             )
         });
         if key == Some(Key::Esc) && !overlay_before {
@@ -68,10 +65,9 @@ mod tests {
     #[test]
     fn an_action_that_moves_the_focus_ends_the_loan_without_returning_to_the_previous_pane() {
         let lease = FocusLease { previous: Some(4), focused: false };
-        let moving: [Fx; 4] = [
+        let moving: [Fx; 3] = [
             Effect::NewTab { cwd: None },
             Effect::FocusTab { position: 1 },
-            Effect::SwitchSession { name: "x".into() },
             Effect::FocusPane { pane_id: 3 },
         ];
         for effect in moving {

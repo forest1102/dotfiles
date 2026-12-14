@@ -18,13 +18,15 @@ use zellij_workspaces::core::roles::view::View;
 use zellij_workspaces::core::roles::TICK_SECS;
 use zellij_workspaces::core::{Ev, Fx, Outgoing};
 
-/// 高さ 20 の画面で、木の領域は 0〜10 行（`+ New` は 10 行目）、区切りの線は 11 行目、一覧は 12 行目から。
-const FOOTER: usize = 10;
+/// 高さ 20 の画面で、木の領域は 0〜10 行（`TREE_BOTTOM` はその最後の行。`sidebar` の木は 3 行なので空いている）、
+/// 区切りの線は 11 行目、一覧は 12 行目から。Claude 1 つが `AGENT_ROWS`（2）行を占める。
+const TREE_BOTTOM: usize = 10;
 const SEPARATOR: usize = 11;
 const LIST_TOP: usize = 12;
 
+/// 今のセッションの Claude 2 つ（タブ 2 のペイン 7、タブ 3 のペイン 1）。一覧には、タブ id の順にこの順で並ぶ。
 fn two_agents() -> Vec<Observation> {
-    vec![agent("main", 2, 7, AgentState::Working), agent("other", 5, 1, AgentState::Idle)]
+    vec![agent("main", 2, 7, AgentState::Working), agent("main", 3, 1, AgentState::Idle)]
 }
 
 fn refresh() -> Fx {
@@ -75,8 +77,14 @@ fn hover(line: usize) -> Ev {
     Event::Mouse(Mouse::Hover { line })
 }
 
+/// 選択の帯がある行。Claude は 2 行とも帯が出るので、その 1 行目（状態・場所・タブ）を返す。
 fn selected(view: &mut View) -> Option<String> {
-    screen(view, 20, 40).selected_line().map(str::to_string)
+    let shown = screen(view, 20, 40);
+    match shown.selected.as_slice() {
+        [only] => Some(shown.lines[*only].clone()),
+        [first, second] if *second == first + 1 && *first >= LIST_TOP => Some(shown.lines[*first].clone()),
+        _ => None,
+    }
 }
 
 fn selected_is(view: &mut View, text: &str) -> bool {
@@ -93,17 +101,16 @@ fn select_agent(view: &mut View, text: &str, at_ms: u64) {
 // ---- 一覧の中身 ----
 
 #[test]
-fn a_list_arriving_shows_each_agent_with_its_state_and_place_and_no_branch_below_the_tree() {
+fn a_list_arriving_shows_each_agent_on_two_rows_with_its_state_place_and_tab_and_under_them_its_title() {
     let mut view = sidebar();
-    show(&mut view, &two_agents());
+    let mut agents = two_agents();
+    agents[1].title = "\u{2733} Fix the login bug".into();
+    show(&mut view, &agents);
     let screen = screen(&mut view, 20, 40);
 
-    let mine = screen.line("proj7");
-    assert!(mine.contains('●') && mine.contains("proj7") && mine.contains(" - ") && !mine.contains("other"), "{mine}");
-    let other = screen.line("proj1");
-    assert!(other.contains('○') && other.contains("proj1") && other.contains("other"), "{other}");
-    assert!(screen.line_of("proj7") < screen.line_of("proj1"), "ordered by session: main before other");
-    assert_eq!((screen.line_of("proj7"), screen.line_of("proj1")), (LIST_TOP, LIST_TOP + 1), "from the first row of the list's area");
+    // 1 行目は状態の印、場所、タブの名前。2 行目は、印の右にそろえた作業のタイトル（なければ `claude`）
+    assert_eq!(screen.lines[LIST_TOP..LIST_TOP + 4], ["● proj7 \u{b7} tab2", "  claude", "○ proj1 \u{b7} tab3", "  Fix the login bug"]);
+    assert_eq!((screen.line_of("proj7"), screen.line_of("proj1")), (LIST_TOP, LIST_TOP + 2), "from the first row of the list's area, two rows each");
 }
 
 #[test]
@@ -114,16 +121,15 @@ fn without_agents_the_list_says_so() {
 }
 
 #[test]
-fn the_tree_and_the_list_share_the_height_about_60_40_with_a_line_between_and_new_at_the_bottom_of_the_tree() {
+fn the_tree_and_the_list_share_the_height_about_60_40_with_a_line_between() {
     let mut view = sidebar();
     let shown = screen(&mut view, 20, 32);
-    assert_eq!(shown.line_of("+ New"), FOOTER, "the tree's area ends with `+ New`");
+    assert_eq!(shown.lines[..3], ["▌· t1", "· t2", "· t3"]);
+    assert!(shown.lines[3..SEPARATOR].iter().all(String::is_empty), "the rest of the tree's area is blank: {:?}", shown.lines);
     assert_eq!(shown.lines[SEPARATOR], "─".repeat(32), "a line between the two");
     assert!(shown.raw[SEPARATOR].contains(&palette::fg(MUTED)), "in a muted colour");
     assert_eq!(shown.lines[SEPARATOR + 1..].iter().filter(|line| !line.is_empty()).count(), 1, "the list's area holds only `(no agents)`");
     assert!(shown.raw.iter().all(|line| strip_ansi(line).chars().count() == 32), "every row is the width of the pane");
-    // 木の最後の行（`other`）は `+ New` の前に収まる
-    assert!(shown.line_of("▶ other") < FOOTER);
 }
 
 #[test]
@@ -132,12 +138,12 @@ fn both_areas_keep_a_row_when_the_pane_is_short() {
         let mut view = sidebar();
         let shown = screen(&mut view, height, 32);
         assert_eq!(shown.lines.len(), height);
-        assert!(shown.shows("+ New") && shown.shows("(no agents)") && shown.shows(&"─".repeat(32)), "{height}: {:?}", shown.lines);
+        assert!(shown.shows("▌· t1") && shown.shows("(no agents)") && shown.shows(&"─".repeat(32)), "{height}: {:?}", shown.lines);
     }
     // 2 行では区切りの線を省き、1 行では木だけ
     let mut view = sidebar();
-    assert_eq!(screen(&mut view, 2, 32).lines, ["+ New", "(no agents)"]);
-    assert_eq!(screen(&mut view, 1, 32).lines, ["+ New"]);
+    assert_eq!(screen(&mut view, 2, 32).lines, ["▌· t1", "(no agents)"]);
+    assert_eq!(screen(&mut view, 1, 32).lines, ["▌· t1"]);
 }
 
 #[test]
@@ -156,7 +162,7 @@ fn a_list_that_cannot_be_read_keeps_the_rows_shows_why_at_the_top_of_the_list_an
     assert_eq!(shown.line_of("proj7"), LIST_TOP + 1, "the agents stay below it");
     // 次のタイマーでまた問う
     let again = view.handle(Event::Timer);
-    assert_effects(again, [ask_effects(&view, &["main", "other"]), vec![Fx::SetTimeout(TICK_SECS)]].concat());
+    assert_effects(again, [ask_effects(&view, &["main"]), vec![Fx::SetTimeout(TICK_SECS)]].concat());
 
     failed(&mut view, "exit 1: broken");
     assert!(screen(&mut view, 20, 80).shows("zellij list-panes in main: exit 1: broken"));
@@ -227,7 +233,7 @@ fn the_hint_row_of_the_list_opens_nothing_and_changes_no_selection_when_clicked(
 // ---- 問い合わせ ----
 
 #[test]
-fn the_view_asks_each_live_session_on_a_timer_but_never_while_an_answer_is_pending() {
+fn the_view_asks_the_current_session_on_a_timer_but_never_while_an_answer_is_pending() {
     let mut view = View::default();
     // 生きているセッションがまだ 1 つも分からないので、問わない
     assert_effects(view.handle(Event::Granted), vec![Fx::SetSelectable(false), refresh(), Fx::SetTimeout(TICK_SECS)]);
@@ -237,19 +243,40 @@ fn the_view_asks_each_live_session_on_a_timer_but_never_while_an_answer_is_pendi
     view.handle(standard_sessions());
     assert_eq!(view.handle(Event::Timer), [Fx::SetTimeout(TICK_SECS)], "still waiting for the first answer");
     listed(&mut view, &[]);
-    // 次からは、生きているセッションのすべてを問う（`zellij list-sessions` は呼ばない）
+    // 走査で他のセッションが分かっても、問うのは今のセッションだけ（`zellij list-sessions` は呼ばない）
     let effects = view.handle(Event::Timer);
-    assert_effects(effects, [ask_effects(&view, &["main", "other"]), vec![Fx::SetTimeout(TICK_SECS)]].concat());
+    assert_effects(effects, [ask_effects(&view, &["main"]), vec![Fx::SetTimeout(TICK_SECS)]].concat());
 }
 
 #[test]
-fn a_session_that_the_scan_does_not_list_is_not_asked_for_its_panes() {
+fn only_the_current_session_is_surveyed_even_when_the_scan_lists_other_sessions_with_agents() {
     let mut view = View::default();
     view.handle(Event::Granted);
     arrange_with_bar(&mut view, 1);
-    view.handle(sessions(&[("main", true), ("other", false)], &[]));
+    view.handle(sessions(&[("main", true), ("other", false), ("third", false)], &[("other", &[(9, "remote")])]));
     listed(&mut view, &[]);
-    assert_eq!(asked_sessions(&view.handle(Event::Timer)), ["main", "other"]);
+    assert_eq!(asked_sessions(&view.handle(Event::Timer)), ["main"]);
+    assert!(view.outstanding_asks().iter().all(|cmd| matches!(cmd, Cmd::ListPanes { session, .. } if session == "main")));
+    // 2 段目（画面）も、今のセッションのペインだけ。他のセッションの Claude は一覧に出ない
+    let mut seen = Vec::new();
+    crate::common::listed_with(&mut view, |cmd| {
+        seen.push(cmd.clone());
+        match cmd {
+            Cmd::ListPanes { session, .. } => Ok(crate::common::panes_json(session, &[agent("main", 2, 7, AgentState::Idle), agent("other", 9, 4, AgentState::Idle)])),
+            Cmd::DumpScreen { .. } => Ok(crate::common::screen_for(AgentState::Idle).into()),
+            other => panic!("{other:?}"),
+        }
+    });
+    let sessions: Vec<&str> = seen
+        .iter()
+        .map(|cmd| match cmd {
+            Cmd::ListPanes { session, .. } | Cmd::DumpScreen { session, .. } => session.as_str(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert!(!sessions.is_empty() && sessions.iter().all(|session| *session == "main"), "{seen:?}");
+    let shown = screen(&mut view, 20, 40);
+    assert!(shown.shows("proj7") && !shown.shows("proj4"), "{:?}", shown.lines);
 }
 
 #[test]
@@ -291,8 +318,8 @@ fn closing_a_pane_refreshes_the_list_at_once_and_a_failure_is_shown() {
     let close = Cmd::ClosePane { session: "main".into(), pane_id: 7 };
     let mut view = sidebar();
     let refreshed = view.handle(Event::CmdDone { cmd: close.clone(), result: Ok(String::new()) });
-    assert_eq!(asked_sessions(&refreshed), ["main", "other"]);
-    assert_eq!(refreshed.len(), 2, "nothing else: {refreshed:?}");
+    assert_eq!(asked_sessions(&refreshed), ["main"]);
+    assert_eq!(refreshed.len(), 1, "nothing else: {refreshed:?}");
     let mut failing = sidebar();
     failing.handle(Event::CmdDone { cmd: close, result: Err("exit 1: no such pane".into()) });
     assert!(screen(&mut failing, 20, 60).shows("exit 1: no such pane"));
@@ -322,73 +349,6 @@ fn one_timer_asks_zellij_every_time_and_scans_the_sessions_only_when_five_second
         ticks,
         [(102_000, false), (104_000, false), (104_999, false), (105_000, true), (107_000, false), (109_000, false), (110_000, true)]
     );
-}
-
-#[test]
-fn a_rescan_after_a_kill_is_an_extra_timer_that_only_scans_and_it_counts_as_the_previous_scan() {
-    let mut view = sidebar();
-    clock(&mut view, 100_000);
-    let kill = Event::CmdDone { cmd: Cmd::KillSession { name: "other".into() }, result: Ok(String::new()) };
-    assert_eq!(view.handle(kill), [refresh(), Fx::SetTimeout(1.5)]);
-
-    clock(&mut view, 101_500);
-    assert_eq!(view.handle(Event::Timer), [refresh()], "the extra timer scans, neither asks zellij nor re-arms");
-    clock(&mut view, 103_000);
-    let tick = view.handle(Event::Timer);
-    assert!(tick.contains(&Fx::SetTimeout(TICK_SECS)) && asks(&tick), "{tick:?}");
-    listed(&mut view, &[]);
-    clock(&mut view, 105_000);
-    assert!(!scans(&view.handle(Event::Timer)), "5 seconds have not passed since the extra scan at 101.5");
-    listed(&mut view, &[]);
-    clock(&mut view, 107_000);
-    assert!(scans(&view.handle(Event::Timer)));
-}
-
-#[test]
-fn a_periodic_tick_that_comes_before_the_extra_timer_does_not_take_its_place() {
-    // kill のあと: 追加の予定は 101.5 秒。その前に周期のタイマーが鳴っても、あとから鳴る追加のタイマーで走査する
-    let mut view = sidebar();
-    clock(&mut view, 100_000);
-    let kill = Event::CmdDone { cmd: Cmd::KillSession { name: "other".into() }, result: Ok(String::new()) };
-    view.handle(kill);
-    clock(&mut view, 100_900);
-    let early = view.handle(Event::Timer);
-    assert!(early.contains(&Fx::SetTimeout(TICK_SECS)), "a periodic tick re-arms: {early:?}");
-    clock(&mut view, 101_500);
-    assert_eq!(view.handle(Event::Timer), [refresh()], "the 1.5 second scan still happens, once");
-    clock(&mut view, 103_000);
-    let tick = view.handle(Event::Timer);
-    assert!(tick.contains(&Fx::SetTimeout(TICK_SECS)) && !scans(&tick), "and the chain is still one: {tick:?}");
-
-    // 走査で group が無かったあと: 確かめの走査の予定は 200.0 + 1.5 秒
-    let mut view = sidebar();
-    clock(&mut view, 200_000);
-    let effects = view.handle(sessions(&[("main", true)], &[]));
-    assert!(effects.contains(&Fx::SetTimeout(1.5)));
-    clock(&mut view, 200_900);
-    assert!(view.handle(Event::Timer).contains(&Fx::SetTimeout(TICK_SECS)), "a periodic tick");
-    clock(&mut view, 201_500);
-    assert_eq!(view.handle(Event::Timer), [refresh()], "the confirming scan still happens, once");
-}
-
-#[test]
-fn a_confirming_scan_keeps_its_gap_of_1_5_seconds_when_an_earlier_reservation_is_about_to_fire() {
-    // kill のあと: 追加の予定は 101.5 秒。その直前（101.4 秒）の走査が group を見失っても、確かめの走査は今から 1.5 秒あけた 102.9 秒に予約する
-    let mut view = sidebar();
-    clock(&mut view, 100_000);
-    let kill = Event::CmdDone { cmd: Cmd::KillSession { name: "other".into() }, result: Ok(String::new()) };
-    assert_eq!(view.handle(kill), [refresh(), Fx::SetTimeout(1.5)]);
-    clock(&mut view, 101_400);
-    let missed = view.handle(sessions(&[("main", true)], &[]));
-    assert_eq!(missed.iter().filter(|fx| **fx == Fx::SetTimeout(1.5)).count(), 1, "a new reservation, paired with its timer: {missed:?}");
-
-    clock(&mut view, 101_500);
-    assert_eq!(view.handle(Event::Timer), [refresh()], "the first reservation fires");
-    clock(&mut view, 102_800);
-    let tick = view.handle(Event::Timer);
-    assert!(tick.contains(&Fx::SetTimeout(TICK_SECS)) && !scans(&tick), "100 ms early: a periodic tick, not the confirming scan: {tick:?}");
-    clock(&mut view, 102_900);
-    assert_eq!(view.handle(Event::Timer), [refresh()], "the confirming scan comes 1.5 seconds after the scan that found the group missing");
 }
 
 // ---- タブの印と、バーへの文字 ----
@@ -456,22 +416,23 @@ fn badges_wait_for_the_first_list_so_they_cannot_wipe_another_views_marks() {
 }
 
 #[test]
-fn the_marks_from_the_list_are_put_on_the_tab_rows_of_the_same_view_and_go_when_the_list_does() {
+fn the_states_from_the_list_lead_the_tab_rows_of_the_same_view_and_go_when_the_list_does() {
     let mut view = sidebar();
     show(
         &mut view,
         &[agent("main", 2, 7, AgentState::Blocked), agent("main", 3, 9, AgentState::Working), agent("other", 1, 1, AgentState::Idle)],
     );
+    // 行の頭の印は、そのタブでいちばん急ぐ Claude の状態（Claude のいないタブは薄い `·`）
     let shown = screen(&mut view, 20, 32);
-    assert!(shown.line("t2").ends_with("t2 !"), "{:?}", shown.lines);
-    assert!(shown.line("t3").ends_with("t3 ●"));
-    assert_eq!(shown.line("t1"), "  ◆ t1", "an agent of another session marks nothing here");
+    assert_eq!(shown.line("t2"), "! t2", "{:?}", shown.lines);
+    assert_eq!(shown.line("t3"), "● t3");
+    assert_eq!(shown.line("t1"), "▌· t1", "an agent of another session marks nothing here");
 
     show(&mut view, &[agent("main", 2, 7, AgentState::Idle)]);
     let shown = screen(&mut view, 20, 32);
-    assert!(shown.line("t2").ends_with("t2 ○") && shown.line("t3").ends_with("t3"));
+    assert_eq!((shown.line("t2"), shown.line("t3")), ("○ t2", "· t3"));
     show(&mut view, &[]);
-    assert_eq!(screen(&mut view, 20, 32).line("t2"), "  ◇ t2");
+    assert_eq!(screen(&mut view, 20, 32).line("t2"), "· t2");
 }
 
 // ---- 1 本の選択 ----
@@ -482,13 +443,13 @@ fn j_and_k_move_one_selection_from_the_last_row_of_the_tree_to_the_first_agent_a
     show(&mut view, &[agent("main", 2, 7, AgentState::Working), agent("main", 2, 8, AgentState::Idle)]);
     assert_eq!(selected(&mut view), None, "nothing is selected at first");
 
-    // 木の選べる行は 6 つ（Groups、main、t1、t2、t3、other）。借りたときの始まりは今のタブ（t2）の行
+    // 木の選べる行は 3 つ（t1、t2、t3）
     focus_top(&mut view);
-    assert!(selected_is(&mut view, "Groups"));
-    for _ in 0..5 {
+    assert!(selected_is(&mut view, "t1"));
+    for _ in 0..2 {
         view.handle(press('j'));
     }
-    assert!(selected_is(&mut view, "▶ other"), "the last row of the tree");
+    assert!(selected_is(&mut view, "t3"), "the last row of the tree");
     view.handle(press('j'));
     assert!(selected_is(&mut view, "proj7"), "the first agent");
     view.handle(key(Key::Down));
@@ -499,12 +460,12 @@ fn j_and_k_move_one_selection_from_the_last_row_of_the_tree_to_the_first_agent_a
     view.handle(press('k'));
     assert!(selected_is(&mut view, "proj7"));
     view.handle(key(Key::Up));
-    assert!(selected_is(&mut view, "▶ other"), "back to the tree");
+    assert!(selected_is(&mut view, "t3"), "back to the tree");
     assert_eq!(screen(&mut view, 20, 40).selected.len(), 1, "there is only one selection");
 }
 
 #[test]
-fn enter_goes_to_the_selected_agent_in_this_session_or_switches_to_the_other_session() {
+fn enter_goes_to_the_selected_agent_in_this_session() {
     let mut view = sidebar();
     show(&mut view, &two_agents());
     assert!(view.handle(key(Key::Enter)).is_empty(), "nothing is selected");
@@ -513,12 +474,18 @@ fn enter_goes_to_the_selected_agent_in_this_session_or_switches_to_the_other_ses
         view.handle(key(Key::Enter)),
         vec![Fx::FocusTab { position: 1 }, Fx::FocusPane { pane_id: 7 }, Fx::SetSelectable(false)],
     );
-    select_agent(&mut view, "proj7", 3000);
-    view.handle(press('j'));
-    assert_effects(
-        view.handle(key(Key::Enter)),
-        vec![Fx::SwitchSessionPane { name: "other".into(), pane_id: 1 }, Fx::SetSelectable(false)],
-    );
+}
+
+#[test]
+fn focusing_an_agent_of_another_session_says_its_pane_is_not_found_and_switches_nowhere() {
+    use zellij_workspaces::core::keys::RowKey;
+    let mut view = sidebar();
+    show(&mut view, &two_agents());
+    // 他のセッションの Claude は一覧に出ないが、古いメニューの結果などで届いても、セッションを移らない
+    let target = serde_json::to_string(&RowKey::Agent { session: "other".into(), pane_id: 7 }).unwrap();
+    let result = MenuResult { target, item: "focus".into(), text: None, next: None };
+    assert!(view.handle(Event::MenuResult(result)).is_empty());
+    assert_eq!(screen(&mut view, 20, 40).line_of("agent pane not found"), LIST_TOP);
 }
 
 #[test]
@@ -556,13 +523,13 @@ fn a_click_goes_to_the_area_under_it_with_rows_counted_from_the_start_of_that_ar
     let mut view = sidebar();
     show(&mut view, &[agent("main", 2, 7, AgentState::Working), agent("main", 2, 8, AgentState::Idle)]);
     let shown = screen(&mut view, 20, 40);
-    assert_eq!((shown.line_of("+ New"), shown.line_of("proj7")), (FOOTER, LIST_TOP));
+    assert_eq!((shown.line_of("proj7"), shown.line_of("proj8")), (LIST_TOP, LIST_TOP + 2));
 
-    // 一覧の領域の 2 行目。1 回目は選ぶだけ、素早い 2 回目はそのペインへ移る
-    assert!(view.handle(left_click(LIST_TOP + 1, 1000)).is_empty());
+    // 一覧の領域の 3 行目は、2 番目の Claude。1 回目は選ぶだけ、素早い 2 回目はそのペインへ移る
+    assert!(view.handle(left_click(LIST_TOP + 2, 1000)).is_empty());
     assert_eq!(selected(&mut view), None, "the row is clicked, but there is no band while the focus is not borrowed");
-    assert_effects(view.handle(left_click(LIST_TOP + 1, 1100)), vec![Fx::FocusTab { position: 1 }, Fx::FocusPane { pane_id: 8 }]);
-    assert!(view.handle(left_click(LIST_TOP + 1, 5000)).is_empty(), "a slow second click is a new first click");
+    assert_effects(view.handle(left_click(LIST_TOP + 2, 1100)), vec![Fx::FocusTab { position: 1 }, Fx::FocusPane { pane_id: 8 }]);
+    assert!(view.handle(left_click(LIST_TOP + 2, 5000)).is_empty(), "a slow second click is a new first click");
 
     // 木の領域の同じ番号の行は、木の行
     let t2 = screen(&mut view, 20, 40).line_of("t2");
@@ -574,25 +541,43 @@ fn a_click_goes_to_the_area_under_it_with_rows_counted_from_the_start_of_that_ar
 }
 
 #[test]
+fn both_rows_of_an_agent_stand_for_it_a_click_on_either_selects_it_and_both_carry_the_band() {
+    let mut view = sidebar();
+    show(&mut view, &[agent("main", 2, 7, AgentState::Working), agent("main", 2, 8, AgentState::Idle)]);
+    focus(&mut view);
+    // 2 番目の Claude の 2 行目（タイトルの行）を押す
+    assert!(view.handle(left_click(LIST_TOP + 3, 1000)).is_empty());
+    let shown = screen(&mut view, 20, 40);
+    assert_eq!(shown.selected, [LIST_TOP + 2, LIST_TOP + 3], "the band covers both rows of the agent: {:?}", shown.lines);
+    assert!(shown.lines[LIST_TOP + 2].contains("proj8"));
+    assert!(view.handle(key(Key::Enter)).contains(&Fx::FocusPane { pane_id: 8 }));
+
+    // 1 行目のあとに素早く 2 行目を押すのは、同じ Claude のダブルクリック
+    focus(&mut view);
+    assert!(view.handle(left_click(LIST_TOP, 5000)).is_empty());
+    assert_effects(
+        view.handle(left_click(LIST_TOP + 1, 5100)),
+        vec![Fx::FocusTab { position: 1 }, Fx::FocusPane { pane_id: 7 }, Fx::SetSelectable(false)],
+    );
+    // キーの移動も、Claude ごと（2 行ずつ）
+    focus_top(&mut view);
+    for _ in 0..4 {
+        view.handle(press('j'));
+    }
+    assert_eq!(screen(&mut view, 20, 40).selected, [LIST_TOP + 2, LIST_TOP + 3]);
+}
+
+#[test]
 fn the_line_between_the_areas_and_the_blank_rows_around_it_do_nothing() {
     let mut view = sidebar();
     show(&mut view, &two_agents());
     select_agent(&mut view, "proj7", 1000);
     let before = selected(&mut view);
-    for line in [SEPARATOR, FOOTER - 1, LIST_TOP + 2, 19, 40] {
+    for line in [SEPARATOR, TREE_BOTTOM, 3, LIST_TOP + 4, 19, 40] {
         assert!(view.handle(left_click(line, 2000)).is_empty(), "left {line}");
         assert!(view.handle(right_click(line)).is_empty(), "right {line}");
         assert_eq!(selected(&mut view), before, "{line}");
     }
-}
-
-#[test]
-fn new_at_the_bottom_of_the_tree_opens_the_group_dialog_and_a_row_of_the_list_never_does() {
-    let mut view = sidebar();
-    show(&mut view, &two_agents());
-    let spec = opened_menu(&view.handle(left_click(FOOTER, 1000))).expect("the dialog");
-    assert!(spec.dialog && spec.title == "Groups");
-    assert!(opened_menu(&view.handle(left_click(LIST_TOP, 1100))).is_none());
 }
 
 #[test]
@@ -618,7 +603,7 @@ fn scrolling_moves_the_selection_in_the_area_the_pointer_is_in() {
     for _ in 0..4 {
         view.handle(Event::Mouse(Mouse::ScrollUp));
     }
-    assert!(selected_is(&mut view, "Groups"), "and it stops at the first row of the tree");
+    assert!(selected_is(&mut view, "t1"), "and it stops at the first row of the tree");
 }
 
 #[test]
@@ -639,7 +624,7 @@ fn a_scroll_before_any_pointer_is_seen_goes_to_the_area_of_the_selection_and_the
     let mut in_list = sidebar();
     show(&mut in_list, &[agent("main", 2, 7, AgentState::Working), agent("main", 2, 8, AgentState::Idle)]);
     focus_top(&mut in_list);
-    for _ in 0..6 {
+    for _ in 0..3 {
         in_list.handle(key(Key::Down));
     }
     assert!(selected_is(&mut in_list, "proj7"));
@@ -661,18 +646,22 @@ fn right_clicking_an_agent_opens_its_menu_beside_the_sidebar_at_that_row() {
     assert_eq!((*origin, url.as_str(), *column), (9, URL, 32), "this pane opens it, in its own plugin, right of the sidebar");
     assert_eq!((*width, *height), spec.popup_size());
     assert_eq!(*at, 1 + line, "the sidebar starts one row down, and the row is counted from the top of the pane");
-    assert_eq!(spec.title, "tab5", "the menu is named after the tab: there is no branch");
+    assert_eq!(spec.title, "tab3", "the menu is named after the tab: there is no branch");
     assert_eq!(spec.items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["Focus", "Close pane"]);
     assert_eq!(selected(&mut view), None, "no band while the focus is not borrowed");
+    // 2 行目（タイトルの行）でも、同じ Claude のメニュー
+    let second = opened_menu(&view.handle(right_click(line + 1))).expect("a menu on the second row");
+    assert_eq!(&second, spec);
 }
 
 #[test]
 fn a_menu_near_the_bottom_is_moved_up_to_fit_and_a_blank_line_opens_nothing() {
     let mut view = sidebar();
-    let agents: Vec<Observation> = (7..=10).map(|pane| agent("main", 2, pane, AgentState::Idle)).collect();
+    let agents: Vec<Observation> = (7..=8).map(|pane| agent("main", 2, pane, AgentState::Idle)).collect();
     show(&mut view, &agents);
+    // 高さ 12 では、一覧の領域は 4 行（Claude 2 つ）
     let shown = screen(&mut view, 12, 32);
-    let effects = view.handle(right_click(shown.line_of("proj10")));
+    let effects = view.handle(right_click(shown.line_of("proj8") + 1));
     let Some(Fx::OpenPopup { line, height, .. }) = effects.into_iter().next() else { panic!("no popup") };
     assert_eq!(line + height, 1 + 12, "it ends where the sidebar ends");
 
@@ -702,8 +691,10 @@ fn choosing_from_the_menu_focuses_or_closes_the_pane() {
         view.handle(Event::MenuResult(result))
     };
     assert_effects(pick(&mut view, "proj7", "Focus"), vec![Fx::FocusTab { position: 1 }, Fx::FocusPane { pane_id: 7 }]);
-    assert_eq!(pick(&mut view, "proj1", "Focus"), [Fx::SwitchSessionPane { name: "other".into(), pane_id: 1 }]);
-    assert_eq!(pick(&mut view, "proj1", "Close pane"), [Fx::Run(Cmd::ClosePane { session: "other".into(), pane_id: 1 })]);
+    assert_eq!(pick(&mut view, "proj1", "Close pane"), [Fx::Run(Cmd::ClosePane { session: "main".into(), pane_id: 1 })]);
+    // ペイン 1 は今のレイアウトにない（閉じられた）。移らずに、そう伝える
+    assert!(pick(&mut view, "proj1", "Focus").is_empty());
+    assert!(screen(&mut view, 20, 32).shows("agent pane not found"));
 }
 
 #[test]
@@ -743,7 +734,7 @@ fn the_collapse_keybind_hides_the_whole_pane_of_the_active_tabs_view() {
     assert!(collapsed.raw.iter().all(|line| line.starts_with(&palette::bg(palette::PANEL)) && strip_ansi(line).chars().count() == 40));
     assert_eq!(view.handle(Event::Sidebar(SidebarCmd::Collapse))[0], Fx::SetCollapsed(false));
     let shown = screen(&mut view, 20, 40);
-    assert!(shown.shows("proj7") && shown.shows("▼ main"), "both come back");
+    assert!(shown.shows("proj7") && shown.shows("▌· t1"), "both come back");
 
     let mut background = sidebar();
     background.handle(Event::Tabs(tabs(2)));
@@ -778,24 +769,58 @@ fn the_focus_keybind_selects_the_row_of_the_current_tab_in_the_tree_and_borrows_
 }
 
 #[test]
-fn the_focus_keybind_selects_the_group_when_the_tab_is_hidden_in_a_closed_group() {
+fn the_focus_keybind_selects_the_current_worktree_tab_even_when_its_repository_is_folded() {
     let mut view = sidebar();
-    let line = screen(&mut view, 20, 32).line_of("▼ main");
-    view.handle(left_click(line, 1000));
-    assert!(screen(&mut view, 20, 32).shows("▶ main"), "the current group is folded");
+    // タブ 1（今のタブ）は `/r/a` の linked worktree `/t/x`、タブ 2 はメインのチェックアウト（親）
+    use zellij_workspaces::core::model::{Place, Repos};
+    let places = [(1, Place { repo: "/r/a".into(), worktree: Some("/t/x".into()) }), (2, Place { repo: "/r/a".into(), worktree: None })].into();
+    view.handle(Event::Ext(zellij_workspaces::core::Incoming::Repos(Repos { places, ..Default::default() })));
+    // 親の行の右端の畳む印を押して畳む。今のタブは隠れず、最後の子として残る
+    let line = screen(&mut view, 20, 40).line_of("t2");
+    view.handle(Event::Mouse(Mouse::LeftClick { line, col: 39, at_ms: 1000 }));
+    let shown = screen(&mut view, 20, 40);
+    assert_eq!(shown.lines[..3], ["· a · t2 ▸", "▌  └─ · x · t1", "· t3"], "{:?}", shown.lines);
     view.handle(Event::Sidebar(SidebarCmd::Focus));
-    assert!(selected_is(&mut view, "▶ main"));
+    assert!(selected_is(&mut view, "└─ · x · t1"), "{:?}", screen(&mut view, 20, 40).lines);
+}
+
+#[test]
+fn a_folded_parent_tab_shows_the_most_urgent_state_of_its_whole_group_and_its_own_again_when_opened() {
+    use zellij_workspaces::core::model::{Place, Repos};
+    let mut view = sidebar();
+    // タブ 1（今のタブ）は `/r/a` のメインのチェックアウト（親）、タブ 2 と 3 はその linked worktree（子）
+    let place = |worktree: Option<&str>| Place { repo: "/r/a".into(), worktree: worktree.map(Into::into) };
+    let places = [(1, place(None)), (2, place(Some("/t/x"))), (3, place(Some("/t/y")))].into();
+    view.handle(Event::Ext(zellij_workspaces::core::Incoming::Repos(Repos { places, ..Default::default() })));
+    show(&mut view, &[agent("main", 1, 10, AgentState::Idle), agent("main", 2, 7, AgentState::Blocked), agent("main", 3, 1, AgentState::Working)]);
+    let shown = screen(&mut view, 20, 40);
+    assert_eq!(shown.lines[..3], ["▌○ a · t1 ▾", "  ├─ ! x · t2", "  └─ ● y · t3"], "each row shows its own tab: {:?}", shown.lines);
+    // 畳むと子は隠れ、親は隠れた子も含めたグループでいちばん急ぐもの（待っている `!`）を知らせる
+    let line = shown.line_of("t1");
+    view.handle(Event::Mouse(Mouse::LeftClick { line, col: 39, at_ms: 1000 }));
+    assert_eq!(screen(&mut view, 20, 40).lines[..2], ["▌! a · t1 ▸", ""]);
+    // 開くと、親は自分のタブの状態に戻る
+    view.handle(Event::Mouse(Mouse::LeftClick { line, col: 39, at_ms: 5000 }));
+    assert_eq!(screen(&mut view, 20, 40).lines[0], "▌○ a · t1 ▾");
+}
+
+/// タブ 1 がリポジトリ `/r/a` にある。
+fn repo_of_t1() -> Ev {
+    use zellij_workspaces::core::model::{Place, Repos};
+    let places = [(1, Place { repo: "/r/a".into(), worktree: None })].into();
+    Event::Ext(zellij_workspaces::core::Incoming::Repos(Repos { places, ..Default::default() }))
 }
 
 #[test]
 fn the_other_keybinds_still_belong_to_the_tree() {
     let mut view = sidebar();
-    let spec = opened_menu(&view.handle(Event::Sidebar(SidebarCmd::NewGroup))).expect("the group dialog");
+    view.handle(repo_of_t1());
+    let spec = opened_menu(&view.handle(Event::Sidebar(SidebarCmd::NewWorktree))).expect("the branch dialog");
     assert!(spec.dialog);
-    // 同じ名前のグループがなくても、まだ「あるか」を知らない一覧では開かない
+    // 今のタブのリポジトリがまだ分からないうちは開かない
     let mut early = View::default();
     arrange_with_bar(&mut early, 1);
-    assert!(early.handle(Event::Sidebar(SidebarCmd::NewGroup)).is_empty());
+    assert!(early.handle(Event::Sidebar(SidebarCmd::NewWorktree)).is_empty());
 }
 
 #[test]
@@ -881,14 +906,15 @@ fn with_an_unknown_height_the_rows_of_the_list_still_answer_to_clicks() {
     let mut view = sidebar();
     show(&mut view, &[agent("main", 2, 7, AgentState::Working), agent("main", 2, 8, AgentState::Idle)]);
     let shown = screen(&mut view, 0, 40);
-    let (footer, separator, first) = (shown.line_of("+ New"), shown.line_of(&"─".repeat(40)), shown.line_of("proj7"));
-    assert_eq!((separator, first), (footer + 1, footer + 2), "the list follows the tree: {:?}", shown.lines);
-    assert!(view.handle(left_click(first + 1, 1000)).is_empty());
+    let (separator, first) = (shown.line_of(&"─".repeat(40)), shown.line_of("proj7"));
+    assert_eq!((separator, first), (3, 4), "the list follows the tree's 3 rows: {:?}", shown.lines);
+    // 2 番目の Claude の 2 行目
+    assert!(view.handle(left_click(first + 3, 1000)).is_empty());
     // 高さは 0 のまま見る（`selected_is` は高さを 20 にしてしまう）。フォーカスを借りていないので、選んだ行の帯は出ない
-    assert_eq!(screen(&mut view, 0, 40).selected_line(), None);
-    assert_effects(view.handle(left_click(first + 1, 1100)), vec![Fx::FocusTab { position: 1 }, Fx::FocusPane { pane_id: 8 }]);
+    assert!(screen(&mut view, 0, 40).selected.is_empty());
+    assert_effects(view.handle(left_click(first + 3, 1100)), vec![Fx::FocusTab { position: 1 }, Fx::FocusPane { pane_id: 8 }]);
     assert!(view.handle(left_click(separator, 5000)).is_empty());
-    assert!(opened_menu(&view.handle(left_click(footer, 6000))).is_some_and(|spec| spec.dialog));
+    assert_eq!(view.handle(left_click(1, 6000)), [], "a tree row is still a tree row");
 }
 
 #[test]
@@ -924,17 +950,18 @@ fn other_views_marks(tabs: &[(u64, &str)]) -> Ev {
 }
 
 #[test]
-fn marks_received_from_another_view_are_replaced_by_the_own_list_and_not_doubled() {
+fn marks_another_view_sends_for_the_agents_are_not_drawn_since_the_own_list_gives_the_state_mark() {
     let mut view = sidebar();
+    // 一覧の印（送り主 `agents`）は、行の後ろには出さない。状態は自分の一覧から行の頭に出る
     view.handle(other_views_marks(&[(2, "!")]));
-    assert!(screen(&mut view, 20, 32).line("t2").ends_with("t2 !"));
+    assert_eq!(screen(&mut view, 20, 32).line("t2"), "· t2");
     show(&mut view, &[agent("main", 2, 7, AgentState::Blocked)]);
-    assert!(screen(&mut view, 20, 32).line("t2").ends_with("t2 !"), "the same source: one mark, not two");
+    assert_eq!(screen(&mut view, 20, 32).line("t2"), "! t2", "one mark, not two");
     show(&mut view, &[agent("main", 2, 7, AgentState::Working)]);
-    assert!(screen(&mut view, 20, 32).line("t2").ends_with("t2 ●"));
-    // 空の一覧で、自分の印（と、他の view から受け取った同じ送り主の印）は消える
+    assert_eq!(screen(&mut view, 20, 32).line("t2"), "● t2");
+    // 空の一覧で、自分の印は消える
     show(&mut view, &[]);
-    assert_eq!(screen(&mut view, 20, 32).line("t2"), "  ◇ t2");
+    assert_eq!(screen(&mut view, 20, 32).line("t2"), "· t2");
 }
 
 #[test]
@@ -945,7 +972,7 @@ fn a_view_in_a_background_tab_marks_its_own_tree_but_hands_the_marks_to_no_one()
     view.handle(standard_sessions());
     let effects = listed(&mut view, &[agent("main", 2, 7, AgentState::Blocked)]);
     assert!(pushes(&effects).is_empty(), "only the view of the active tab hands the marks out: {effects:?}");
-    assert!(screen(&mut view, 20, 32).line("t2").ends_with("t2 !"), "but its own tree has them");
+    assert_eq!(screen(&mut view, 20, 32).line("t2"), "▌! t2", "but its own tree has them");
     // 前に出たら、最初の一覧で配る
     view.handle(Event::Tabs(tabs(1)));
     assert_eq!(pushes(&listed(&mut view, &[agent("main", 2, 7, AgentState::Blocked)])).len(), 1);
@@ -963,9 +990,7 @@ fn without_a_pointer_event_a_scroll_after_a_click_in_the_tree_moves_the_tree_sel
     view.handle(Event::Mouse(Mouse::ScrollDown));
     assert!(selected_is(&mut view, "t3"));
     view.handle(Event::Mouse(Mouse::ScrollDown));
-    assert!(selected_is(&mut view, "▶ other"), "it stays in the tree");
-    view.handle(Event::Mouse(Mouse::ScrollDown));
-    assert!(selected_is(&mut view, "▶ other"), "and stops at its last row");
+    assert!(selected_is(&mut view, "t3"), "it stays in the tree and stops at its last row");
 }
 
 #[test]
@@ -993,7 +1018,7 @@ fn a_scroll_into_the_other_area_only_picks_the_start_there_in_both_directions() 
 }
 
 #[test]
-fn without_the_borrowed_focus_every_notch_scrolls_the_list_by_one_row_until_its_end() {
+fn without_the_borrowed_focus_every_notch_scrolls_the_list_by_one_agent_until_its_end() {
     let agents: Vec<Observation> = (1..=12).map(|pane| agent("main", 2, pane, AgentState::Idle)).collect();
     let mut view = sidebar();
     show(&mut view, &agents);
@@ -1010,7 +1035,7 @@ fn without_the_borrowed_focus_every_notch_scrolls_the_list_by_one_row_until_its_
     }
     assert_eq!(seen[0], 1);
     let moving: Vec<u32> = seen.windows(2).map(|w| w[1].saturating_sub(w[0])).take_while(|d| *d > 0).collect();
-    assert!(moving.len() >= 3 && moving.iter().all(|d| *d == 1), "each notch moves the view by one row: {seen:?}");
+    assert!(moving.len() >= 3 && moving.iter().all(|d| *d == 1), "each notch moves the view by one agent (its two rows): {seen:?}");
     assert_eq!(seen.last(), seen.get(seen.len() - 2), "and it stops at the end: {seen:?}");
     assert_eq!(selected(&mut view), None, "no band while the focus is not borrowed");
     let mut back = vec![*seen.last().unwrap()];
@@ -1020,4 +1045,18 @@ fn without_the_borrowed_focus_every_notch_scrolls_the_list_by_one_row_until_its_
     }
     assert!(back.windows(2).take(3).all(|w| w[1] + 1 == w[0]), "and back, one row per notch: {back:?}");
     assert_eq!(*back.last().unwrap(), 1);
+}
+
+#[test]
+fn in_a_list_area_of_two_rows_the_selected_agent_shows_both_its_rows() {
+    let mut view = sidebar();
+    show(&mut view, &[agent("main", 2, 7, AgentState::Working), agent("main", 2, 8, AgentState::Idle)]);
+    focus_top(&mut view);
+    for _ in 0..4 {
+        view.handle(press('j'));
+    }
+    // 高さ 5: 木 2 行、区切りの線、一覧 2 行（Claude 1 つぶん）
+    let shown = screen(&mut view, 5, 40);
+    assert!(shown.lines[3].contains("proj8"), "{:?}", shown.lines);
+    assert_eq!(shown.selected, [3, 4], "both rows of the selected agent: {:?}", shown.lines);
 }

@@ -154,14 +154,17 @@ impl Survey {
                     return Answer::Waiting;
                 }
                 if let (Ok(screen), Some(pane)) = (result, panes.get(&key)) {
+                    let detection = MANIFEST.detect(&pane.title, &screen);
                     seen.push(Observation {
                         zellij_session: session.clone(),
                         tab_id: pane.tab_id,
                         tab_name: pane.tab_name.clone(),
                         pane_id: pane.id,
                         cwd: pane.pane_cwd.clone().unwrap_or_default(),
-                        state: MANIFEST.classify(&pane.title, &screen),
+                        state: detection.state,
                         title: pane.title.clone(),
+                        evidence: detection.evidence,
+                        held: false,
                     });
                 }
                 if waiting.is_empty() {
@@ -275,10 +278,12 @@ mod tests {
             [
                 ("alpha", 3, 9, AgentState::Idle),
                 ("work", 1, 2, AgentState::Blocked),
-                ("work", 1, 5, AgentState::Unknown),
+                // どの規則にも当たらない Claude のペインは、herdr と同じく待機中（画面の証拠はない）
+                ("work", 1, 5, AgentState::Idle),
                 ("work", 2, 1, AgentState::Working)
             ]
         );
+        assert_eq!(found[2].evidence, crate::core::detect::Evidence::Plain);
         assert_eq!((found[0].tab_name.as_str(), found[0].title.as_str(), found[0].cwd.as_path()), ("tab3", "t9", "/w/p9".as_ref()));
     }
 

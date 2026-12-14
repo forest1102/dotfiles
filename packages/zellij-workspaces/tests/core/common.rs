@@ -3,37 +3,33 @@
 use zellij_plugin_kit::testing::{panes, place, plugin, tabs, terminal, Screen};
 use zellij_workspaces::core::agents::{AgentState, Observation};
 use zellij_workspaces::core::cmd::Cmd;
-use zellij_workspaces::core::model::{Group, SavedFolds, SessionTab};
+use zellij_workspaces::core::model::{Group, SessionTab};
 use zellij_workspaces::core::roles::view::{split_height, View};
-use zellij_workspaces::core::roles::view::{ARROW_CLOSED, ARROW_OPEN, PAD_COLS};
+use zellij_workspaces::core::roles::view::{FOLD_CLOSED, FOLD_OPEN, PAD_COLS};
 use zellij_workspaces::core::{Ev, Fx, Incoming};
 use zellij_workspaces::infrastructure::Workspaces;
-use zellij_workspaces::presentation::roles::view::{REPO_ICON, TAB_ICON, WORKTREE_ICON};
 
 use zellij_plugin_kit::core::event::{Event, Key, SidebarCmd};
 use zellij_plugin_kit::core::role::Role;
 use zellij_plugin_kit::presentation::Draw;
 
-/// 描かれた画面。アイコン（Nerd Font の字は、読んでも見分けがつかない）と今のタブの棒を、テストが読める字に置き換える:
-/// 左端の余白は落とす（余白のある行だけ。木の行と一覧の Claude の行）。開いた矢印は `▼`、畳んだ矢印は `▶`、リポジトリのアイコンは消し、worktree のアイコンは `⎇`、タブのアイコンはアクティブなタブ（左端の棒 `▌` か foam のアイコンがある行）なら `◆`、それ以外は `◇`。
+/// 描かれた画面を、テストが読みやすい形にする:
+/// 左端の余白（`PAD_COLS` 桁の空白）は落とす（余白のある行だけ。木の行と一覧の Claude の行）。今のタブの行は、余白の桁が棒 `▌` なので、それは残す。
+/// 親の行の右端の畳む印（`▾` / `▸`）は、名前との間の空白を 1 つに詰める。
+/// 例: 今のタブ `▌· a ▾`、その子 `  ├─ · feat/x`、ほかのタブ `· t2`。
 /// 色（帯やカーソル）は `raw` と `selected` に残るので、それは別のテストで見る。
 pub fn screen<C, I, O>(role: &mut (impl Role<C, I, O> + Draw), rows: usize, cols: usize) -> Screen {
     let mut shown = zellij_plugin_kit::testing::screen(role, rows, cols);
-    let foam_icon = format!("{}{TAB_ICON}", zellij_plugin_kit::presentation::palette::fg(zellij_plugin_kit::presentation::palette::FOAM));
-    for (line, raw) in shown.lines.iter_mut().zip(&shown.raw) {
-        // 今のタブは左端の棒、他のセッションのアクティブなタブは foam のアイコン
-        let active = line.starts_with('\u{258c}') || raw.contains(&foam_icon);
-        let tab_mark = if active { "\u{25c6} " } else { "\u{25c7} " };
-        // 左端の余白（`PAD_COLS` 桁）は、テストの読みやすさのために落とす。今のタブでは、余白の桁が棒になっている。
-        // 余白のない行（区切りの線）はそのまま。一覧の Claude の行にも余白があるので、落ちる（余白は `raw` の描画で確かめる）
-        let padded = line.starts_with([' ', '\u{258c}']);
-        let unpadded: String = line.chars().skip(if padded { PAD_COLS } else { 0 }).collect();
-        *line = unpadded
-            .replace(TAB_ICON, tab_mark)
-            .replace(ARROW_OPEN, "\u{25bc} ")
-            .replace(ARROW_CLOSED, "\u{25b6} ")
-            .replace(REPO_ICON, "")
-            .replace(WORKTREE_ICON, "\u{2387} ");
+    for line in shown.lines.iter_mut() {
+        // 余白のない行（区切りの線）はそのまま
+        let padded = line.starts_with(' ');
+        let mut unpadded: String = line.chars().skip(if padded { PAD_COLS } else { 0 }).collect();
+        for marker in [FOLD_OPEN, FOLD_CLOSED] {
+            if let Some(name) = unpadded.trim_end().strip_suffix(marker) {
+                unpadded = format!("{} {marker}", name.trim_end());
+            }
+        }
+        *line = unpadded;
     }
     shown
 }
@@ -100,7 +96,6 @@ pub fn session_update(groups: &[(&str, bool)], tabs: &[(&str, &[(u64, &str)])]) 
                         tab_id: *tab_id,
                         name: name.to_string(),
                         active: position == 0,
-                        place: None,
                     })
                     .collect();
                 (session.to_string(), tabs)
@@ -110,23 +105,16 @@ pub fn session_update(groups: &[(&str, bool)], tabs: &[(&str, &[(u64, &str)])]) 
     })
 }
 
-/// 今のセッション `main` と、生きている `other`（タブ `remote` が 1 つ）。
+/// 今のセッション `main` と、生きている `other`（タブ `remote` が 1 つ）。サイドバーに出るのは `main` だけ。
 pub fn standard_sessions() -> Ev {
     sessions(&[("main", true), ("other", false)], &[("other", &[(9, "remote")])])
 }
 
-/// 前の起動で畳んであった `other` を、起動時に読んだ保存内容として届ける。group は、畳んでいなければどのセッションでも開いて見える。
-/// 多くのテストは `other` が畳まれた木から始める（開いた木は、それを確かめるテストが自分で作る）。
-pub fn fold_other(view: &mut View) {
-    view.handle(Event::Ext(Incoming::SavedFolds(SavedFolds { closed: ["other".to_string()].into() })));
-}
-
-/// `standard_sessions` が届いた、動き始めたサイドバー。`other` は畳まれている（`fold_other`）。
+/// `standard_sessions` が届いた、動き始めたサイドバー。
 pub fn running(view: View, active: u64) -> View {
     let mut view = view;
     view.handle(Event::Granted);
     arrange(&mut view, active);
-    fold_other(&mut view);
     view.handle(standard_sessions());
     view
 }
@@ -136,7 +124,7 @@ pub fn focus(view: &mut View) -> Vec<Fx> {
     view.handle(Event::Sidebar(SidebarCmd::Focus))
 }
 
-/// フォーカスを借りて、選択を木の最初の選べる行（`Groups`）まで上げる。
+/// フォーカスを借りて、選択を木の最初の選べる行まで上げる。
 pub fn focus_top(view: &mut View) {
     focus(view);
     for _ in 0..60 {
@@ -160,6 +148,7 @@ pub fn agent(session: &str, tab_id: u64, pane_id: u32, state: AgentState) -> Obs
         cwd: format!("/work/proj{pane_id}").into(),
         state,
         title: String::new(),
+        ..Observation::default()
     }
 }
 
@@ -180,13 +169,14 @@ pub fn panes_json(session: &str, agents: &[Observation]) -> String {
     serde_json::to_string(&panes).unwrap()
 }
 
-/// 判定の規則が `state` と読む画面。
+/// 判定の規則が `state` と読む画面。`Unknown` は、状態を変えない画面（transcript の表示）で、前の状態がない Claude のもの。
+/// どの規則にも当たらない画面は、herdr と同じく待機中になるので、`Unknown` には使えない。
 pub fn screen_for(state: AgentState) -> &'static str {
     match state {
         AgentState::Working => "✻ Pondering… (3s · esc to interrupt)\n──────────\n❯ \n──────────\n",
         AgentState::Blocked => "Do you want to proceed?\n❯ 1. Yes\n  2. No\n",
         AgentState::Idle => "old output\n──────────\n❯ \n──────────\n  ? for shortcuts\n",
-        AgentState::Unknown => "user@host ~ % ls\n",
+        AgentState::Unknown => "Showing detailed transcript · ctrl+o to toggle\n",
     }
 }
 
@@ -226,6 +216,11 @@ fn claude_reply(agents: &[Observation]) -> impl FnMut(&Cmd) -> Result<String, St
 /// 問い合わせが出ていなければ、始める。
 pub fn listed(view: &mut View, agents: &[Observation]) -> Vec<Fx> {
     answer_with(view, true, claude_reply(agents))
+}
+
+/// `listed` と同じだが、Zellij の答えを `reply` で作る。
+pub fn listed_with(view: &mut View, reply: impl FnMut(&Cmd) -> Result<String, String>) -> Vec<Fx> {
+    answer_with(view, true, reply)
 }
 
 /// `listed` と同じだが、問い合わせを自分では始めない（出ていなければ失敗する）。
@@ -292,12 +287,11 @@ pub fn arrange_with_bar(view: &mut View, active: u64) -> Vec<Fx> {
     )
 }
 
-/// 一覧が空の、動き始めたサイドバー。木は今のセッション `main`（タブ 3 つ）と、畳んだ `other`。
+/// 一覧が空の、動き始めたサイドバー。木は今のセッション `main` のタブ 3 つ。
 pub fn sidebar() -> View {
     let mut view = View::default();
     view.handle(Event::Granted);
     arrange_with_bar(&mut view, 1);
-    fold_other(&mut view);
     view.handle(standard_sessions());
     listed(&mut view, &[]);
     view

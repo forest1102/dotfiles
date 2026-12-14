@@ -43,6 +43,12 @@ let
   ribbon = bg: style c.base bg c.love c.gold c.iris c.foam;
 
   launcher = config.agentLauncher;
+
+  # サイドバーのタブ名の下に出す origin との差（`↑N` / `↓N`）を新しくするため、daemon が origin から fetch する間隔（秒）。
+  # リポジトリごとに、この間隔で `git fetch origin` を走らせる（尋ねずに、60 秒で打ち切る）。0 にすると fetch しない
+  # （そのときの差は、手で fetch / pull した時点のもの）。
+  fetchSecs = 300;
+
   # KDL のノード名・MessagePlugin の URL は、プラグインの絶対パスから作る
   workspacesUrl = "file:${launcher.plugins.workspaces}";
 
@@ -166,6 +172,7 @@ in
     load_plugins {
         "${workspacesUrl}" {
             mode "daemon"
+            fetch_secs "${toString fetchSecs}"
         }
     }
 
@@ -202,12 +209,12 @@ in
             bind "T" { SwitchToMode "RenameTab"; TabNameInput 0; }
             bind "X" { CloseTab; SwitchToMode "Normal"; }
 
-            // ワークスペース（herdr: shift+n / shift+w / shift+d）。Zellij のセッションを「グループ」、タブを「ワークスペース」として扱う
+            // ワークスペース（herdr: shift+n / shift+w / shift+d）。Zellij のタブを「ワークスペース」として扱い、サイドバーはリポジトリごとにまとめる
             bind "N" { NewTab; SwitchToMode "Normal"; }
             bind "W" { SwitchToMode "RenameTab"; TabNameInput 0; }
             bind "D" { CloseTab; SwitchToMode "Normal"; }
 
-            // セッション（herdr: q / w）。w はセッションマネージャーを開く
+            // セッション（herdr: q / w）。w はセッションマネージャーを開く（サイドバーは今のセッションだけを出す）
             bind "q" { Detach; }
             bind "w" {
                 LaunchOrFocusPlugin "session-manager" {
@@ -227,13 +234,14 @@ in
                 ${viewMessage workspacesUrl "focus"}
                 SwitchToMode "Normal"
             }
-            // G: 新しい worktree（workspaces が、ブランチ名を尋ねて今のタブの場所から作る）/ o: 新しいグループ（workspaces が名前を尋ねる）
+            // G: 新しい worktree（workspaces が、ブランチ名を尋ねて今のタブの場所から作る）
             bind "G" {
                 ${viewMessage workspacesUrl "new_worktree"}
                 SwitchToMode "Normal"
             }
-            bind "o" {
-                ${viewMessage workspacesUrl "new_group"}
+            // O: 既にある worktree を開く（herdr の open_worktree。今のタブのリポジトリの worktree を一覧から選ぶ）
+            bind "O" {
+                ${viewMessage workspacesUrl "open_worktree"}
                 SwitchToMode "Normal"
             }
         }

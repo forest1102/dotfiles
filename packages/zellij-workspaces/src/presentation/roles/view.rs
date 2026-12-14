@@ -1,87 +1,137 @@
 use anodized::spec;
 use zellij_plugin_kit::presentation::list::{draw_list, Line};
-use zellij_plugin_kit::presentation::palette::{CURRENT, FOAM, GOLD, IRIS, LOVE, MUTED, PANEL, SUBTLE};
-use zellij_plugin_kit::presentation::text::{blank, paint, Seg, Style};
+use zellij_plugin_kit::presentation::palette::{CURRENT, FOAM, GOLD, LOVE, MUTED, PANEL, SUBTLE};
+use zellij_plugin_kit::presentation::text::{blank, paint, sanitise, truncate_width, Seg, Style};
 use zellij_plugin_kit::presentation::Draw;
 
-use crate::core::agents::{work_title, AgentState, Observation};
-use crate::core::roles::view::{body_height, group_label, split_height, AgentScreen, Screen, View, NEW_LABEL, PAD_COLS};
-use crate::core::tree::{Row, RowKind};
+use unicode_width::UnicodeWidthStr;
 
-/// リポジトリ（Nerd Font の repo）。アイコンのあとの空白 1 桁まで含む。
-pub const REPO_ICON: &str = "\u{f401} ";
-/// タブ（Nerd Font の git-branch）。アイコンのあとの空白 1 桁まで含む。今のタブは、アイコンではなく帯で見分ける。
-pub const TAB_ICON: &str = "\u{e725} ";
-/// リンクした worktree（Nerd Font の git-branch。`TAB_ICON` とは別の字）。アイコンのあとの空白 1 桁まで含む。
-pub const WORKTREE_ICON: &str = "\u{f418} ";
+use crate::core::agents::{work_title, AgentState, Observation};
+use crate::core::model::Branch;
+use crate::core::roles::view::{agent_anchor, split_height, AgentScreen, Screen, View, AGENT_ROWS, FOLD_CLOSED, FOLD_COLS, FOLD_OPEN, PAD_COLS};
+use crate::core::tree::{Nest, Row, RowKind, TabRow};
+
 /// 今のタブの左端に立てる棒。
 const ACCENT_BAR: &str = "▌";
+/// 子の行の枝（herdr と同じ字。左の余白と合わせて、印が親の行より 4 桁右に来る）。最後の子は `└─`。
+pub const CHILD_MID: &str = "  \u{251c}\u{2500} ";
+pub const CHILD_LAST: &str = "  \u{2514}\u{2500} ";
+/// Claude のいないタブの印（herdr の Unknown と同じ）。
+pub const NO_AGENT: &str = "\u{b7}";
 
 /// どの行も左端に空ける余白（`PAD_COLS` 桁）。
 fn pad() -> Seg {
     Seg::new(" ".repeat(PAD_COLS), Style::Plain)
 }
 
-/// 行の左の余白と字下げ。`accent` のときは、その左端を棒にする（行の桁は変えない）。
-fn lead(depth: usize, accent: bool) -> Vec<Seg> {
-    let cols = PAD_COLS + 2 * depth;
-    match (accent, cols) {
-        (true, 1..) => vec![Seg::new(ACCENT_BAR, Style::Fg(FOAM)), Seg::new(" ".repeat(cols - 1), Style::Plain)],
-        _ => vec![Seg::new(" ".repeat(cols), Style::Plain)],
+/// 行の左の余白。`accent` のときは、その桁を棒にする（行の桁は変えない）。
+fn lead(accent: bool) -> Seg {
+    if accent && PAD_COLS > 0 {
+        Seg::new(format!("{ACCENT_BAR}{}", " ".repeat(PAD_COLS - 1)), Style::Fg(FOAM))
+    } else {
+        pad()
     }
 }
 
-/// 行を描画の部品にする。`selected` は選択の帯を出す行の位置（フォーカスを借りているあいだだけ）。
+/// `segs` を `max` 桁に収める（はみ出す字は `…` で切る）。描くときと同じく ANSI のエスケープを除き、制御文字を空白にしてから数える（タブ名の中の文字で、後ろの印がずれない）。
+fn fit(segs: Vec<Seg>, max: usize) -> Vec<Seg> {
+    let mut left = max;
+    let mut out = Vec::new();
+    for seg in segs {
+        if left == 0 {
+            break;
+        }
+        let text = truncate_width(&sanitise(&seg.text), left);
+        left = left.saturating_sub(text.width());
+        out.push(Seg::new(text, seg.style));
+    }
+    out
+}
+
+/// タブの行のすぐ下の行が、そのタブのブランチの行か。ブランチの行は、タブの行の帯と選択の帯を引き継ぐ。
+fn is_branch_of_previous(rows: &[Row], i: usize) -> bool {
+    i > 0 && matches!(rows[i].kind, RowKind::Branch(_))
+}
+
+/// push する数（`↑N`）は foam、pull する数（`↓N`）は love。0 の数は出さない。
+fn counts(branch: &Branch) -> Vec<Seg> {
+    let mut segs = Vec::new();
+    if branch.ahead > 0 {
+        segs.push(Seg::new(format!(" ↑{}", branch.ahead), Style::Fg(FOAM)));
+    }
+    if branch.behind > 0 {
+        segs.push(Seg::new(format!(" ↓{}", branch.behind), Style::Fg(LOVE)));
+    }
+    segs
+}
+
+/// 親の行の下に出すブランチの行の中身（herdr の 2 行目の `branch` と `git_status`）。ブランチ名は灰色で薄い。
+fn branch_segs(branch: &Branch) -> Vec<Seg> {
+    let mut segs = vec![Seg::new(branch.name.clone(), Style::Fg(MUTED))];
+    segs.extend(counts(branch));
+    segs
+}
+
+/// 行の頭の、状態の印。Claude がいなければ薄い `·`。
+fn state_seg(state: Option<AgentState>) -> Seg {
+    match state {
+        Some(state) => Seg::new(state.glyph(), state_style(state)),
+        None => Seg::new(NO_AGENT, Style::Fg(MUTED)),
+    }
+}
+
+/// タブの行（herdr の 1 行目の `[state_icon, workspace]`）。子の行は枝を付け、ブランチの行を持たないので、push と pull の数を名前の後ろに出す。
+/// 畳む印を持つ親の行は、印を最後の桁に置き、名前をその手前（`FOLD_COLS` 桁）で切る。
+fn tab_segs(row: &TabRow, cols: usize) -> Vec<Seg> {
+    let tab = row.tab;
+    let style = if tab.active { Style::Bold } else { Style::Plain };
+    let mut segs = vec![lead(tab.active)];
+    match row.nest {
+        Nest::Top => {}
+        Nest::Child { last } => segs.push(Seg::new(if last { CHILD_LAST } else { CHILD_MID }, Style::Fg(MUTED))),
+    }
+    segs.extend([state_seg(row.state), Seg::new(" ", Style::Plain), Seg::new(row.title.clone(), style)]);
+    if let Some(note) = &row.note {
+        segs.push(Seg::new(SEPARATOR, Style::Fg(MUTED)));
+        segs.push(Seg::new(note.clone(), Style::Fg(SUBTLE)));
+    }
+    if matches!(row.nest, Nest::Child { .. }) {
+        segs.extend(tab.branch.as_ref().map(counts).unwrap_or_default());
+    }
+    if !tab.badge.is_empty() {
+        segs.push(Seg::new(format!(" {}", tab.badge), Style::Fg(GOLD)));
+    }
+    let Some(expanded) = row.fold.filter(|_| cols > FOLD_COLS) else { return segs };
+    let mut segs = fit(segs, cols - FOLD_COLS);
+    let used: usize = segs.iter().map(|seg| seg.text.width()).sum();
+    segs.push(Seg::new(" ".repeat(cols - 1 - used), Style::Plain));
+    segs.push(Seg::new(if expanded { FOLD_OPEN } else { FOLD_CLOSED }, Style::Fg(FOAM)));
+    segs
+}
+
+/// 行を描画の部品にする。`selected` は選択の帯を出す行の位置（フォーカスを借りているあいだだけ）。`cols` は畳む印を置く幅。
+/// 選択の帯は、選んだタブの行のすぐ下のブランチの行にも出る（2 行で 1 つのタブ）。
 #[spec(
     ensures: |ref out| [
         out.len() == rows.len(),
-        out.iter().enumerate().all(|(i, line)| line.selected == (selected == Some(i))),
+        out.iter().enumerate().all(|(i, line)| {
+            line.selected == (selected == Some(i) || (is_branch_of_previous(rows, i) && selected == Some(i - 1)))
+        }),
     ],
 )]
-pub fn lines(rows: &[Row], selected: Option<usize>) -> Vec<Line> {
+pub fn lines(rows: &[Row], selected: Option<usize>, cols: usize) -> Vec<Line> {
     rows.iter()
         .enumerate()
-        .map(|(i, row)| {
-            let mut band = None;
-            let segs = match &row.kind {
-                RowKind::GroupsHeader => vec![pad(), Seg::new("Groups", Style::Fg(SUBTLE))],
-                RowKind::Group(group) => {
-                    let style = if group.current { Style::BoldFg(FOAM) } else { Style::Plain };
-                    vec![pad(), Seg::new(group_label(group.expanded, &group.name), style)]
-                }
-                RowKind::Gap => Vec::new(),
-                RowKind::Repo(name) => {
-                    let mut segs = lead(row.depth, false);
-                    segs.push(Seg::new(format!("{REPO_ICON}{name}"), Style::Bold));
-                    segs
-                }
-                // リポジトリより一段軽く見せるので、太字にしない
-                RowKind::Worktree(name) => {
-                    let mut segs = lead(row.depth, false);
-                    segs.push(Seg::new(format!("{WORKTREE_ICON}{name}"), Style::Fg(IRIS)));
-                    segs
-                }
-                RowKind::OtherHeader => {
-                    let mut segs = lead(row.depth, false);
-                    segs.push(Seg::new("other", Style::Dim));
-                    segs
-                }
-                RowKind::Tab(tab) => {
-                    // 帯と棒は、今いるタブ（今のセッションのアクティブなタブ）だけ。他のセッションのアクティブなタブは、アイコンを foam にする
-                    let here = tab.active && tab.session.is_none();
-                    let style = if tab.active { Style::Bold } else { Style::Plain };
-                    let icon_style = if tab.active && !here { Style::Fg(FOAM) } else { style };
-                    band = here.then_some(CURRENT);
-                    let mut segs = lead(row.depth, here);
-                    segs.push(Seg::new(TAB_ICON, icon_style));
-                    segs.push(Seg::new(tab.name.clone(), style));
-                    if !tab.badge.is_empty() {
-                        segs.push(Seg::new(format!(" {}", tab.badge), Style::Fg(GOLD)));
-                    }
-                    segs
-                }
-            };
-            Line::new(segs, selected == Some(i)).banded(band)
+        .map(|(i, row)| match &row.kind {
+            // 帯と棒は、今いるタブ（アクティブなタブ）だけ
+            RowKind::Tab(line) => Line::new(tab_segs(line, cols), selected == Some(i)).banded(line.tab.active.then_some(CURRENT)),
+            RowKind::Branch(tab) => {
+                let marked = is_branch_of_previous(rows, i) && selected == Some(i - 1);
+                // 名前の頭（印と空白の 2 桁のあと）にそろえる
+                let mut segs = vec![lead(tab.active), Seg::new(" ".repeat(NO_AGENT.width() + 1), Style::Plain)];
+                segs.extend(tab.branch.as_ref().map(branch_segs).unwrap_or_default());
+                Line::new(segs, marked).banded(tab.active.then_some(CURRENT))
+            }
         })
         .collect()
 }
@@ -99,53 +149,50 @@ fn state_style(state: AgentState) -> Style {
     }
 }
 
-/// 一覧の Claude の 1 行。`current` は今のセッションの Claude か。
-fn agent_line(agent: &Observation, current: bool, selected: bool) -> Line {
+/// herdr の区切り（` · `）。トークンの間に、薄い色で置く。
+const SEPARATOR: &str = " \u{b7} ";
+
+/// 一覧の Claude 1 つの行（`AGENT_ROWS` 行。herdr の既定の `[state_icon, workspace, tab] / [agent]`）。
+/// 1 行目は状態の印、場所（cwd の最後の名前）、タブの名前。2 行目は、印の右にそろえたエージェントの行で、
+/// 作業のタイトルがあればそれ、なければ `claude`（herdr の agent のラベル）を薄く出す。選択の帯は 2 行ともに出る。
+fn agent_lines(agent: &Observation, selected: bool) -> [Line; AGENT_ROWS] {
     let place = agent.cwd.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-    let mut segs = vec![pad(), Seg::new(agent.state.glyph(), state_style(agent.state))];
-    // 幅が足りないときは右から切れるので、タイトルが最後まで残る
-    match work_title(&agent.title) {
-        Some(title) => segs.push(Seg::new(format!(" {title}"), Style::Plain)),
-        None => segs.push(Seg::new(" -", Style::Plain)),
+    let mut first = vec![pad(), Seg::new(agent.state.glyph(), state_style(agent.state)), Seg::new(" ", Style::Plain)];
+    let tokens: Vec<Seg> = [Seg::new(place, Style::Plain), Seg::new(agent.tab_name.clone(), Style::Fg(SUBTLE))]
+        .into_iter()
+        .filter(|seg| !seg.text.is_empty())
+        .collect();
+    for (i, token) in tokens.into_iter().enumerate() {
+        if i > 0 {
+            first.push(Seg::new(SEPARATOR, Style::Fg(MUTED)));
+        }
+        first.push(token);
     }
-    if !place.is_empty() {
-        segs.push(Seg::new(format!(" {place}"), Style::Dim));
-    }
-    if !current {
-        segs.push(Seg::new(format!(" {}", agent.zellij_session), Style::Dim));
-    }
-    Line::new(segs, selected)
+    let label = work_title(&agent.title).unwrap_or_else(|| "claude".to_string());
+    let indent = PAD_COLS + agent.state.glyph().width() + 1;
+    let second = vec![Seg::new(" ".repeat(indent), Style::Plain), Seg::new(label, Style::Fg(SUBTLE))];
+    [Line::new(first, selected), Line::new(second, selected)]
 }
 
-/// 木の領域。ちょうど `height` 行（0 なら行のぶんだけ）で、`+ New` は一番下。
-fn draw_tree(hint: Option<&str>, tree: &[Row], selected: Option<usize>, anchor: Option<usize>, footer: bool, height: usize, cols: usize) -> Vec<String> {
-    let panel = Some(PANEL);
+/// 木の領域。ちょうど `height` 行（0 なら行のぶんだけ）。ヒントは先頭に固定する。
+fn draw_tree(hint: Option<&str>, tree: &[Row], selected: Option<usize>, anchor: Option<usize>, height: usize, cols: usize) -> Vec<String> {
     let header: Vec<Line> = hint.map(dim_line).into_iter().collect();
-    let mut body = lines(tree, selected);
+    let mut body = lines(tree, selected, cols);
     if body.is_empty() {
         body.push(dim_line("(no tabs)"));
     }
-    let (room, show) = body_height(height, footer);
-    let mut out = if show { draw_list(&header, &body, anchor, room, cols, panel) } else { Vec::new() };
-    if footer {
-        // `+ New` は領域の一番下に固定する。高さが分からないときだけ、本文の後ろに続ける
-        if height > 0 {
-            out.resize(height - 1, blank(cols, panel));
-        }
-        out.push(paint(&[pad(), Seg::new(NEW_LABEL, Style::Fg(SUBTLE))], cols, panel));
-    }
-    out
+    draw_list(&header, &body, anchor, height, cols, Some(PANEL))
 }
 
 /// 一覧の領域。ちょうど `height` 行（0 なら行のぶんだけ）。ヒントは先頭に固定する。
 fn draw_agents(agents: &AgentScreen, height: usize, cols: usize) -> Vec<String> {
     let header: Vec<Line> = agents.hint.map(dim_line).into_iter().collect();
     let mut body: Vec<Line> =
-        agents.agents.iter().enumerate().map(|(i, (agent, current))| agent_line(agent, *current, agents.selected == Some(i))).collect();
+        agents.agents.iter().enumerate().flat_map(|(i, agent)| agent_lines(agent, agents.selected == Some(i))).collect();
     if body.is_empty() {
         body.push(dim_line("(no agents)"));
     }
-    draw_list(&header, &body, agents.anchor, height, cols, Some(PANEL))
+    draw_list(&header, &body, agent_anchor(agents.anchor, header.len(), height), height, cols, Some(PANEL))
 }
 
 impl Draw for View {
@@ -155,9 +202,9 @@ impl Draw for View {
         let panel = Some(PANEL);
         self.with_screen(|screen| match screen {
             Screen::Collapsed | Screen::Pending => vec![blank(cols, panel); rows],
-            Screen::Tree { hint, rows: tree, selected, anchor, footer } => {
+            Screen::Tree { hint, rows: tree, selected, anchor } => {
                 let split = split_height(rows);
-                let mut out = draw_tree(hint, tree, selected, anchor, footer, split.map_or(0, |split| split.tree), cols);
+                let mut out = draw_tree(hint, tree, selected, anchor, split.map_or(0, |split| split.tree), cols);
                 if split.is_none_or(|split| split.separator) {
                     out.push(paint(&[Seg::new("─".repeat(cols), Style::Fg(MUTED))], cols, panel));
                 }
@@ -175,8 +222,13 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::core::roles::view::{group_label_width, ARROW_COLS, ARROW_OPEN};
-    use crate::core::tree::{build, GroupLine, TabLine};
+    use std::collections::BTreeSet;
+
+    use zellij_plugin_kit::presentation::text::strip_ansi;
+
+    use crate::core::model::Branch;
+    use crate::core::roles::view::on_fold;
+    use crate::core::tree::{build, fold_name, TabLine};
 
     fn tab(position: usize, id: u64) -> TabLine {
         TabLine {
@@ -184,11 +236,20 @@ mod tests {
             tab_id: id,
             name: format!("t{id}"),
             active: position == 0,
-            session: None,
             repo: Some(PathBuf::from("/r/a")),
             worktree: None,
             badge: String::new(),
+            branch: None,
+            state: None,
         }
+    }
+
+    fn child(position: usize, id: u64, root: &str) -> TabLine {
+        TabLine { worktree: Some(PathBuf::from(root)), name: root.rsplit('/').next().unwrap().into(), ..tab(position, id) }
+    }
+
+    fn branched(tab: TabLine, ahead: usize, behind: usize) -> TabLine {
+        TabLine { branch: Some(Branch { name: "feat/x".into(), ahead, behind }), ..tab }
     }
 
     fn agent(session: &str, pane_id: u32, state: AgentState) -> Observation {
@@ -200,6 +261,7 @@ mod tests {
             cwd: format!("/work/proj{pane_id}").into(),
             state,
             title: String::new(),
+            ..Observation::default()
         }
     }
 
@@ -208,65 +270,108 @@ mod tests {
         line.segs[1..].iter().map(|seg| seg.text.clone()).collect()
     }
 
+    /// 描いた行の字（色を除く）。
+    fn shown(line: &Line, cols: usize) -> String {
+        strip_ansi(&paint(&line.segs, cols, None))
+    }
+
     #[test]
-    fn a_line_shows_the_state_the_end_of_the_path_and_the_session_unless_it_is_the_current_one() {
-        let mut a = agent("far", 7, AgentState::Blocked);
+    fn an_agent_takes_two_rows_the_state_place_and_tab_and_under_them_its_title_or_claude() {
+        let mut a = agent("g", 7, AgentState::Blocked);
         a.cwd = "/work/some/proj".into();
-        assert_eq!(text(&agent_line(&a, true, false)), "! - proj", "no title and no branch: `-` and the end of the path");
-        assert_eq!(text(&agent_line(&a, false, false)), "! - proj far");
-        a.cwd = "/".into();
-        assert_eq!(text(&agent_line(&a, true, false)), "! -", "a path with no name adds nothing");
-    }
-
-    #[test]
-    fn the_title_comes_first_and_the_place_follows_it_dimly() {
-        let mut a = agent("g", 7, AgentState::Working);
-        a.title = "⠋ Fix the login bug".into();
-        let line = agent_line(&a, true, false);
-        assert_eq!(text(&line), "● Fix the login bug proj7");
-        assert!(line.segs[3..].iter().all(|seg| seg.style == Style::Dim));
+        let [first, second] = agent_lines(&a, false);
+        assert_eq!(text(&first), "! proj \u{b7} t", "herdr's first row: state, workspace, tab");
+        assert_eq!(text(&second), "claude", "no title: the agent's name");
+        assert_eq!(second.segs[0].text, " ".repeat(PAD_COLS + 2), "under the place, right of the state");
+        assert!(second.segs[1].style == Style::Fg(SUBTLE), "the second row is faint");
+        a.title = "\u{280b} Fix the login bug".into();
+        assert_eq!(text(&agent_lines(&a, false)[1]), "Fix the login bug", "the work title takes the agent's row");
         a.title = "claude".into();
-        assert_eq!(text(&agent_line(&a, true, false)), "● - proj7", "a command string is not a title");
-        a.title = "✳ Fix".into();
-        assert_eq!(text(&agent_line(&a, true, false)), "● Fix proj7");
+        assert_eq!(text(&agent_lines(&a, false)[1]), "claude", "a command string is not a title");
+        a.cwd = "/".into();
+        assert_eq!(text(&agent_lines(&a, false)[0]), "! t", "a path with no name adds nothing, and no separator");
+        assert!(agent_lines(&a, true).iter().all(|line| line.selected), "the cursor covers both rows");
     }
 
     #[test]
-    fn the_label_of_a_group_is_as_wide_as_the_clicks_on_it_are_counted_in() {
-        use unicode_width::UnicodeWidthStr;
-        for expanded in [true, false] {
-            assert_eq!(group_label(expanded, "").width(), ARROW_COLS);
-            for name in ["g", "日本語", "main"] {
-                assert_eq!(group_label(expanded, name).width(), group_label_width(name));
-            }
-        }
-        let group = GroupLine { name: "g".into(), current: false, expanded: true };
-        let rows = build(&[group], &[], &[]);
-        let group_line = &lines(&rows, None)[1];
-        assert!(group_line.segs[1].text.starts_with(&format!("{ARROW_OPEN}g")));
+    fn a_parent_with_worktree_children_keeps_its_fold_marker_on_the_last_column_even_with_a_long_name() {
+        let cols = 16;
+        let mut tabs = [tab(0, 1), child(1, 2, "/t/x")];
+        let rows = build(&tabs, &BTreeSet::new());
+        let drawn = shown(&lines(&rows, None, cols)[0], cols);
+        assert_eq!(drawn.width(), cols);
+        assert!(drawn.ends_with(&format!(" {FOLD_OPEN}")), "{drawn:?}");
+        assert!(on_fold(cols - 1, cols) && on_fold(cols - FOLD_COLS, cols) && !on_fold(cols - FOLD_COLS - 1, cols), "a click on the marker folds");
+        assert!(!on_fold(0, 0), "no width known: nothing folds");
+        tabs[0].name = "a very long tab name indeed".into();
+        let rows = build(&tabs, &BTreeSet::new());
+        let drawn = shown(&lines(&rows, None, cols)[0], cols);
+        assert!(drawn.ends_with(&format!("\u{2026} {FOLD_OPEN}")) && drawn.width() == cols, "the name is cut before the marker: {drawn:?}");
+        tabs[0].name = "\x1b[31mred".into();
+        let rows = build(&tabs, &BTreeSet::new());
+        let drawn = shown(&lines(&rows, None, cols)[0], cols);
+        assert!(drawn.ends_with(FOLD_OPEN) && drawn.width() == cols, "an escape in the name takes no column, as drawn: {drawn:?}");
+        let closed: BTreeSet<String> = [fold_name(std::path::Path::new("/r/a"))].into();
+        let rows = build(&tabs, &closed);
+        assert!(shown(&lines(&rows, None, cols)[0], cols).ends_with(FOLD_CLOSED));
+        let lone = [tab(0, 1)];
+        assert!(!shown(&lines(&build(&lone, &BTreeSet::new()), None, cols)[0], cols).contains(FOLD_OPEN), "no children: no marker");
+    }
+
+    #[test]
+    fn a_row_starts_with_its_state_and_children_hang_on_branches_with_their_counts_after_the_name() {
+        let tabs = [
+            TabLine { state: Some(AgentState::Working), ..tab(0, 1) },
+            branched(child(1, 2, "/t/x"), 1, 2),
+            TabLine { state: Some(AgentState::Blocked), ..child(2, 3, "/t/y") },
+        ];
+        let rows = build(&tabs, &BTreeSet::new());
+        let drawn = lines(&rows, None, 0);
+        assert_eq!(shown(&drawn[0], 40).trim_end(), "\u{258c}\u{25cf} a \u{b7} t1");
+        assert_eq!(shown(&drawn[1], 40).trim_end(), format!(" {CHILD_MID}{NO_AGENT} feat/x \u{2191}1 \u{2193}2"), "a child names its branch");
+        assert_eq!(shown(&drawn[2], 40).trim_end(), format!(" {CHILD_LAST}! y"));
+        let style = |line: &Line, text: &str| line.segs.iter().find(|seg| seg.text == text).unwrap().style;
+        assert!(style(&drawn[0], "\u{25cf}") == Style::Fg(FOAM) && style(&drawn[2], "!") == Style::BoldFg(LOVE));
+        assert!(style(&drawn[1], NO_AGENT) == Style::Fg(MUTED) && style(&drawn[1], CHILD_MID) == Style::Fg(MUTED), "no agent and the branches are faint");
+        assert!(style(&drawn[0], "t1") == Style::Fg(SUBTLE), "the tab name added to the repo name is faint");
     }
 
     #[test]
     fn the_row_at_the_selected_position_is_marked_and_no_other() {
         let tabs = [tab(0, 1), tab(1, 2)];
-        let rows = build(&[], &tabs, &[]);
-        let marked = |selected| lines(&rows, selected).iter().map(|l| l.selected).collect::<Vec<_>>();
-        assert_eq!(marked(Some(2)), [false, false, true]);
-        assert_eq!(marked(None), [false, false, false]);
+        let rows = build(&tabs, &BTreeSet::new());
+        let marked = |selected| lines(&rows, selected, 20).iter().map(|l| l.selected).collect::<Vec<_>>();
+        assert_eq!(marked(Some(1)), [false, true]);
+        assert_eq!(marked(None), [false, false]);
     }
 
     #[test]
-    fn the_active_tab_has_a_band_and_an_accent_bar_and_the_others_have_neither() {
-        use zellij_plugin_kit::presentation::text::strip_ansi;
-        let group = GroupLine { name: "g".into(), current: true, expanded: true };
+    fn the_branch_shows_dimly_under_a_parent_with_what_to_push_and_pull_and_shares_the_tabs_band_and_cursor() {
+        let tabs = [branched(tab(0, 1), 2, 3), branched(tab(1, 2), 0, 0), branched(tab(2, 3), 0, 4)];
+        let rows = build(&tabs, &BTreeSet::new());
+        // タブ 1、そのブランチ、タブ 2、そのブランチ、タブ 3、そのブランチ
+        let drawn = lines(&rows, Some(0), 40);
+        assert_eq!(shown(&drawn[1], 40).trim_end(), "\u{258c}  feat/x \u{2191}2 \u{2193}3", "under the name");
+        assert_eq!(shown(&drawn[3], 40).trim_end(), "   feat/x", "no counts when even with origin");
+        assert_eq!(shown(&drawn[5], 40).trim_end(), "   feat/x \u{2193}4");
+        let name = drawn[1].segs.iter().find(|seg| seg.text.contains("feat/x")).unwrap();
+        assert!(name.style == Style::Fg(MUTED), "grey and faint");
+        let colour = |marker: &str| drawn[1].segs.iter().find(|seg| seg.text.contains(marker)).unwrap().style;
+        assert!(colour("\u{2191}") == Style::Fg(FOAM) && colour("\u{2193}") == Style::Fg(LOVE), "push in the accent colour, pull in red, as herdr");
+        // 今のタブの帯と棒、キーボードの選択の帯は、ブランチの行にも続く
+        assert_eq!((drawn[0].band, drawn[1].band, drawn[3].band), (Some(CURRENT), Some(CURRENT), None));
+        assert_eq!(drawn.iter().map(|l| l.selected).collect::<Vec<_>>(), [true, true, false, false, false, false]);
+    }
+
+    #[test]
+    fn the_active_tab_has_a_band_an_accent_bar_and_a_bold_name_and_the_others_have_none() {
         let tabs = [tab(0, 1), tab(1, 2)];
-        let rows = build(&[group], &tabs, &[]);
-        let drawn = lines(&rows, None);
-        // 見出し、グループ、リポジトリ、アクティブなタブ、もう 1 つのタブ
-        assert_eq!(drawn.iter().map(|l| l.band).collect::<Vec<_>>(), [None, None, None, Some(CURRENT), None]);
-        let text = |line: &Line| strip_ansi(&paint(&line.segs, 20, None));
-        assert!(text(&drawn[3]).starts_with(&format!("{ACCENT_BAR}    {TAB_ICON}t1")), "{:?}", text(&drawn[3]));
-        assert!(text(&drawn[4]).starts_with(&format!("     {TAB_ICON}t2")), "{:?}", text(&drawn[4]));
-        assert!(matches!(drawn[1].segs[1].style, Style::BoldFg(FOAM)), "the current group has the accent colour");
+        let rows = build(&tabs, &BTreeSet::new());
+        let drawn = lines(&rows, None, 20);
+        assert_eq!(drawn.iter().map(|l| l.band).collect::<Vec<_>>(), [Some(CURRENT), None]);
+        assert!(shown(&drawn[0], 20).starts_with("\u{258c}\u{b7} a"), "{:?}", shown(&drawn[0], 20));
+        assert!(shown(&drawn[1], 20).starts_with(" \u{b7} a"), "{:?}", shown(&drawn[1], 20));
+        let title = |line: &Line| line.segs.iter().find(|seg| seg.text == "a").unwrap().style;
+        assert!(title(&drawn[0]) == Style::Bold && title(&drawn[1]) == Style::Plain);
     }
 }

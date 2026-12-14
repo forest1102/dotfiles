@@ -90,11 +90,26 @@ impl<K: Clone + PartialEq> ListState<K> {
             Some(Click::Single(key))
         }
     }
+
+    /// 前のクリックを忘れる。次のクリックは、同じ行をすぐ押してもダブルクリックにならない（間に別の操作が入ったとき）。
+    pub fn forget_click(&mut self) {
+        self.last_click = None;
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_forgotten_click_does_not_make_the_next_one_a_double_click() {
+        let keys = ["a"];
+        let mut list = ListState::<&str>::default();
+        assert_eq!(list.click(Some("a"), 1000, &keys), Some(Click::Single("a")));
+        list.forget_click();
+        assert_eq!(list.click(Some("a"), 1100, &keys), Some(Click::Single("a")));
+        assert_eq!(list.click(Some("a"), 1200, &keys), Some(Click::Double("a")), "a click that was not forgotten still counts");
+    }
 
     #[test]
     fn stepping_moves_within_the_list_and_clamps() {

@@ -42,10 +42,15 @@ pub enum Mouse {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidebarCmd {
     Collapse,
-    NewGroup,
     NewWorktree,
+    /// 今のタブのリポジトリの、既にある worktree を選んで開く（herdr の open_worktree）。
+    OpenWorktree,
     Focus,
 }
+
+/// `Binding::actions` での、keybind の `MessagePlugin` の名前。Zellij はこれを `Action::KeybindPipe` にするので、KDL の名前とは違う。
+/// どの plugin へ、どの payload を送るかは読めない（キーで見分ける）。
+pub const MESSAGE_PLUGIN_ACTION: &str = "KeybindPipe";
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Keymap {
@@ -92,11 +97,7 @@ pub enum Effect<C, O> {
     SetTimeout(f64),
     FocusTab { position: usize },
     FocusPane { pane_id: u32 },
-    SwitchSession { name: String },
-    SwitchSessionTab { name: String, position: usize },
-    SwitchSessionPane { name: String, pane_id: u32 },
     RenameTab { tab_id: u64, name: String },
-    RenameSession { name: String },
     CloseTab { tab_id: u64 },
     NewTab { cwd: Option<PathBuf> },
     SetSelectable(bool),

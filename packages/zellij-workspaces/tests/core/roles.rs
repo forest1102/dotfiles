@@ -32,7 +32,7 @@ fn every_role_ignores_events_meant_for_the_others_and_a_popup_needs_its_menu() {
 fn the_bar_and_the_daemon_ignore_the_folds_the_views_send_each_other() {
     for mode in [Mode::Bar, Mode::Daemon] {
         let mut role = build(mode, &BTreeMap::new()).unwrap_or_else(|| panic!("{mode:?}"));
-        let folds = Folds { seq: 3, from: 9, sender: 9, closed: ["main".to_string()].into() };
+        let folds = Folds { seq: 3, from: 9, sender: 9, closed: ["/r/a".to_string()].into() };
         assert!(role.handle(Event::Ext(Incoming::Folds(folds))).is_empty(), "{mode:?}");
         assert!(!role.take_dirty(), "{mode:?}: nothing to redraw");
     }
@@ -55,7 +55,7 @@ fn the_bar_and_the_daemon_ignore_the_sessions_the_views_send_each_other() {
     for mode in [Mode::Bar, Mode::Daemon] {
         let mut role = build(mode, &BTreeMap::new()).unwrap_or_else(|| panic!("{mode:?}"));
         let groups = vec![zellij_workspaces::core::model::Group { name: "a".into(), current: true }];
-        for sessions in [Incoming::Sessions { groups: groups.clone(), tabs: BTreeMap::new(), clients: None }, Incoming::SessionPush { groups, tabs: BTreeMap::new() }] {
+        for sessions in [Incoming::Sessions { groups: groups.clone(), tabs: BTreeMap::new(), clients: None }, Incoming::SessionScan { groups, tabs: BTreeMap::new() }] {
             assert!(role.handle(Event::Ext(sessions)).is_empty(), "{mode:?}");
         }
         assert!(!role.take_dirty(), "{mode:?}: nothing to redraw");
